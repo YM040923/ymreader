@@ -22,11 +22,13 @@ plans/
 *.db-wal
 *.db-shm
 data/
-# 例外：Flutter App 的数据层（providers/api/models）必须入库
+# 例外：Flutter 客户端的数据层（providers/api/models）是源码
 !flutter_app/lib/data/
 !flutter_app/lib/data/**
 !flutter_app/test/data/
 !flutter_app/test/data/**
+!zhejiao_app/lib/data/
+!zhejiao_app/lib/data/**
 
 # Local config and history (may contain paths, API keys)
 site-config.json
@@ -64,7 +66,7 @@ err*.txt
 
 # Release artifacts (APK / SHA256SUMS / 镜像 tar 等都通过 gh release upload 发布,
 # 不进入 git 仓库)
-dist/
+/dist/
 
 # IDE
 .idea/

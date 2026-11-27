@@ -51,7 +51,7 @@ class AppShell extends StatelessWidget {
         ],
       );
     }
-    return ColoredBox(
+    return Material(
       color: Theme.of(context).scaffoldBackgroundColor,
       child: Stack(
         children: [

@@ -263,35 +263,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         child: CustomScrollView(
           controller: _scrollController,
           slivers: [
-            SliverToBoxAdapter(
-              child: _LibraryHeader(
-                horizontal: horizontal,
-                desktop: desktop,
-                total: state.total,
-                directoryMode: _directoryMode,
-                canBrowseDirectory: activeLibraryId != null,
-                onSearch: () => context.push('/search'),
-                onDirectory: activeLibraryId == null
-                    ? null
-                    : () => _toggleDirectoryMode(activeLibraryId),
-                onUpload: () => context.push('/upload'),
-                onMenu: (value) {
-                  if (value == 'view') {
-                    ref.read(viewModeProvider.notifier).state =
-                        viewMode == ViewMode.grid
-                            ? ViewMode.list
-                            : ViewMode.grid;
-                    return;
-                  }
-                  final order = value == 'title' ? 'asc' : 'desc';
-                  ref.read(workListProvider.notifier).load(
-                        query: state.query.copyWith(
-                          sortBy: value,
-                          sortOrder: order,
-                        ),
-                      );
-                },
-                viewMode: viewMode,
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _HomeHeaderDelegate(
+                height: 58,
+                child: _LibraryHeader(
+                  horizontal: horizontal,
+                  desktop: desktop,
+                  directoryMode: _directoryMode,
+                  canBrowseDirectory: activeLibraryId != null,
+                  onSearch: () => context.push('/search'),
+                  onDiscover: () => context.go('/discover'),
+                  onDirectory: activeLibraryId == null
+                      ? null
+                      : () => _toggleDirectoryMode(activeLibraryId),
+                  onUpload: () => context.push('/upload'),
+                  onMenu: (value) {
+                    if (value == 'view') {
+                      ref.read(viewModeProvider.notifier).state =
+                          viewMode == ViewMode.grid
+                              ? ViewMode.list
+                              : ViewMode.grid;
+                      return;
+                    }
+                    final order = value == 'title' ? 'asc' : 'desc';
+                    ref.read(workListProvider.notifier).load(
+                          query: state.query.copyWith(
+                            sortBy: value,
+                            sortOrder: order,
+                          ),
+                        );
+                  },
+                  viewMode: viewMode,
+                ),
               ),
             ),
             SliverToBoxAdapter(
@@ -428,6 +432,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
     );
   }
+}
+
+class _HomeHeaderDelegate extends SliverPersistentHeaderDelegate {
+  _HomeHeaderDelegate({required this.height, required this.child});
+
+  final double height;
+  final Widget child;
+
+  @override
+  double get minExtent => height;
+
+  @override
+  double get maxExtent => height;
+
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) =>
+      child;
+
+  @override
+  bool shouldRebuild(covariant _HomeHeaderDelegate oldDelegate) =>
+      oldDelegate.child != child || oldDelegate.height != height;
 }
 
 class _ErrorState extends StatelessWidget {

@@ -199,6 +199,55 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
     }
   }
 
+  Future<void> _showManageSheet() async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.merge_type_rounded),
+              title: const Text('合并作品'),
+              onTap: () => Navigator.pop(sheetContext, 'merge'),
+            ),
+            if (work.units.length > 1)
+              ListTile(
+                leading: const Icon(Icons.call_split_rounded),
+                title: const Text('拆分单元'),
+                onTap: () => Navigator.pop(sheetContext, 'split'),
+              ),
+            if (work.manualMembership)
+              ListTile(
+                leading: const Icon(Icons.undo_rounded),
+                title: const Text('撤销上次整理'),
+                onTap: () => Navigator.pop(sheetContext, 'undo'),
+              ),
+            if (work.manualMembership)
+              ListTile(
+                leading: const Icon(Icons.settings_backup_restore_rounded),
+                title: const Text('恢复自动分组'),
+                onTap: () => Navigator.pop(sheetContext, 'restore'),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    switch (action) {
+      case 'merge':
+        await _mergeWork();
+      case 'split':
+        await _splitWork();
+      case 'undo':
+        await _undoLastOperation();
+      case 'restore':
+        await _restoreAutoGrouping();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -235,92 +284,6 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
                 icon: const Icon(Icons.arrow_back_rounded, size: 22),
               ),
             ),
-            actions: [
-              if (canManage)
-                PopupMenuButton<String>(
-                  tooltip: '整理作品',
-                  icon: Icon(
-                    Icons.more_horiz_rounded,
-                    color: colors.onSurface,
-                  ),
-                  style: IconButton.styleFrom(
-                    backgroundColor: colors.surface.withValues(alpha: 0.72),
-                  ),
-                  onSelected: (value) {
-                    switch (value) {
-                      case 'merge':
-                        _mergeWork();
-                      case 'split':
-                        _splitWork();
-                      case 'restore':
-                        _restoreAutoGrouping();
-                      case 'undo':
-                        _undoLastOperation();
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    const PopupMenuItem(
-                      value: 'merge',
-                      child: ListTile(
-                        leading: Icon(Icons.merge_type_rounded),
-                        title: Text('合并作品'),
-                        contentPadding: EdgeInsets.zero,
-                      ),
-                    ),
-                    if (work.units.length > 1)
-                      const PopupMenuItem(
-                        value: 'split',
-                        child: ListTile(
-                          leading: Icon(Icons.call_split_rounded),
-                          title: Text('拆分单元'),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                    if (work.manualMembership)
-                      const PopupMenuItem(
-                        value: 'undo',
-                        child: ListTile(
-                          leading: Icon(Icons.undo_rounded),
-                          title: Text('撤销上次整理'),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                    if (work.manualMembership)
-                      const PopupMenuItem(
-                        value: 'restore',
-                        child: ListTile(
-                          leading: Icon(Icons.settings_backup_restore_rounded),
-                          title: Text('恢复自动分组'),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                  ],
-                ),
-              const SizedBox(width: 6),
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: IconButton(
-                  tooltip: work.isFavorite ? '取消收藏' : '收藏',
-                  onPressed: () async {
-                    await ref
-                        .read(workApiProvider)
-                        .setFavorite(work.id, !work.isFavorite);
-                    ref.invalidate(workDetailProvider(work.id));
-                  },
-                  style: IconButton.styleFrom(
-                    backgroundColor: colors.surface.withValues(alpha: 0.72),
-                    foregroundColor: work.isFavorite
-                        ? colors.error
-                        : colors.onSurface,
-                  ),
-                  icon: Icon(
-                    work.isFavorite
-                        ? Icons.favorite_rounded
-                        : Icons.favorite_border_rounded,
-                  ),
-                ),
-              ),
-            ],
             flexibleSpace: FlexibleSpaceBar(
               collapseMode: CollapseMode.parallax,
               background: _DetailHero(
@@ -346,9 +309,9 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
                           ? null
                           : () => _openReader(work.readerRoute()),
                       style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 48),
+                        minimumSize: const Size(0, 52),
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(24),
+                          borderRadius: BorderRadius.circular(26),
                         ),
                       ),
                       child: Text(
@@ -360,18 +323,48 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
                       ),
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      _CircleAction(
+                        tooltip: work.isFavorite ? '取消收藏' : '收藏',
+                        icon: work.isFavorite
+                            ? Icons.favorite_rounded
+                            : Icons.favorite_border_rounded,
+                        highlighted: work.isFavorite,
+                        onTap: () async {
+                          await ref
+                              .read(workApiProvider)
+                              .setFavorite(work.id, !work.isFavorite);
+                          ref.invalidate(workDetailProvider(work.id));
+                        },
+                      ),
+                      if (canManage) ...[
+                        const SizedBox(width: 12),
+                        _CircleAction(
+                          tooltip: '整理作品',
+                          icon: Icons.more_horiz_rounded,
+                          onTap: () => _showManageSheet(),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (work.tags.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final tag in work.tags)
+                          _MetaChip(tag.name),
+                      ],
+                    ),
+                  ],
                   if (work.description.isNotEmpty) ...[
                     const SizedBox(height: 20),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 760),
-                      child: Text(
-                        work.description,
-                        style: TextStyle(
-                          fontSize: 14,
-                          height: 1.55,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
+                      child: _WorkDescription(text: work.description),
                     ),
                   ],
                   const SizedBox(height: 24),
@@ -420,7 +413,7 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
             )
           else if (_directoryMode == _DirectoryViewMode.list)
             SliverPadding(
-              padding: EdgeInsets.symmetric(horizontal: horizontal),
+              padding: EdgeInsets.fromLTRB(horizontal, 4, horizontal, 8),
               sliver: SliverList.builder(
                 itemCount: work.units.length,
                 itemBuilder: (_, index) {
@@ -429,58 +422,91 @@ class _WorkDetailBodyState extends ConsumerState<_WorkDetailBody> {
                   final label = unit.displayLabel.isEmpty
                       ? unit.title
                       : unit.displayLabel;
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () => _openReader(
-                      work.readerRoute(
-                        target: WorkReadingTarget(
-                          unit: unit,
-                          absolutePage: unit.startPage,
-                          isContinue: false,
+                  final radius = BorderRadius.vertical(
+                    top: Radius.circular(index == 0 ? 18 : 0),
+                    bottom: Radius.circular(
+                        index == work.units.length - 1 ? 18 : 0),
+                  );
+                  return Material(
+                    color: colors.surfaceContainerLow,
+                    borderRadius: radius,
+                    child: InkWell(
+                      borderRadius: radius,
+                      onTap: () => _openReader(
+                        work.readerRoute(
+                          target: WorkReadingTarget(
+                            unit: unit,
+                            absolutePage: unit.startPage,
+                            isContinue: false,
+                          ),
                         ),
                       ),
-                    ),
-                    child: SizedBox(
-                      height: 56,
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 14,
-                            child: isCurrent
-                                ? Center(
-                                    child: Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: colors.primary,
-                                        shape: BoxShape.circle,
-                                      ),
-                                    ),
-                                  )
-                                : null,
-                          ),
-                          Expanded(
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: isCurrent
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
+                      child: SizedBox(
+                        height: 72,
+                        child: Row(
+                          children: [
+                            const SizedBox(width: 14),
+                            Container(
+                              width: 36,
+                              height: 36,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: isCurrent
+                                    ? colors.primary
+                                    : colors.primaryContainer,
+                                shape: BoxShape.circle,
+                              ),
+                              child: Text(
+                                '${index + 1}',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: isCurrent
+                                      ? colors.onPrimary
+                                      : colors.onPrimaryContainer,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            '${unit.pageCount} 页',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colors.tertiary,
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: isCurrent
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    isCurrent && unit.lastReadPage > 0
+                                        ? '上次读到第${unit.lastReadPage + 1}页 · 共${unit.pageCount}页'
+                                        : '${unit.pageCount} 页',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                        ),
                       ),
                     ),
                   );
@@ -641,7 +667,7 @@ class _DetailHero extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
-    final coverWidth = wide ? 140.0 : 112.0;
+    final coverWidth = wide ? 168.0 : 140.0;
     final coverHeight = coverWidth * 4 / 3;
     final coverUrl = work.resolvedCoverUrl(serverUrl);
     return Stack(
@@ -706,7 +732,7 @@ class _DetailHero extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: text.headlineSmall?.copyWith(
-                        fontSize: wide ? 30 : 26,
+                        fontSize: wide ? 30 : 28,
                         fontWeight: FontWeight.w700,
                         height: 1.15,
                       ),
@@ -786,6 +812,102 @@ class _MetaChip extends StatelessWidget {
               fontWeight: FontWeight.w600,
             ),
       ),
+    );
+  }
+}
+
+class _CircleAction extends StatelessWidget {
+  const _CircleAction({
+    required this.tooltip,
+    required this.icon,
+    required this.onTap,
+    this.highlighted = false,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onTap;
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color:
+            highlighted ? colors.primaryContainer : colors.surfaceContainerLowest,
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Icon(
+              icon,
+              size: 22,
+              color: highlighted ? colors.primary : colors.onSurface,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 简介默认三行，超出后显示「展开」。
+class _WorkDescription extends StatefulWidget {
+  const _WorkDescription({required this.text});
+
+  final String text;
+
+  @override
+  State<_WorkDescription> createState() => _WorkDescriptionState();
+}
+
+class _WorkDescriptionState extends State<_WorkDescription> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final style = TextStyle(
+      fontSize: 14,
+      height: 1.55,
+      color: colors.onSurfaceVariant,
+    );
+    final collapsible = widget.text.length > 90;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        AnimatedSize(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: Text(
+            widget.text,
+            maxLines: _expanded ? null : 3,
+            overflow: _expanded ? TextOverflow.visible : TextOverflow.ellipsis,
+            style: style,
+          ),
+        ),
+        if (collapsible) ...[
+          const SizedBox(height: 6),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Text(
+              _expanded ? '收起' : '展开',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: colors.primary,
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

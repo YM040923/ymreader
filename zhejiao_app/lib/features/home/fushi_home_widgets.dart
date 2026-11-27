@@ -4,10 +4,10 @@ class _LibraryHeader extends StatelessWidget {
   const _LibraryHeader({
     required this.horizontal,
     required this.desktop,
-    required this.total,
     required this.directoryMode,
     required this.canBrowseDirectory,
     required this.onSearch,
+    required this.onDiscover,
     required this.onDirectory,
     required this.onUpload,
     required this.onMenu,
@@ -16,10 +16,10 @@ class _LibraryHeader extends StatelessWidget {
 
   final double horizontal;
   final bool desktop;
-  final int total;
   final bool directoryMode;
   final bool canBrowseDirectory;
   final VoidCallback onSearch;
+  final VoidCallback onDiscover;
   final VoidCallback? onDirectory;
   final VoidCallback onUpload;
   final ValueChanged<String> onMenu;
@@ -28,71 +28,203 @@ class _LibraryHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final text = Theme.of(context).textTheme;
     return Padding(
-      padding: EdgeInsets.fromLTRB(horizontal, 24, horizontal, 0),
+      padding: EdgeInsets.fromLTRB(horizontal, 14, horizontal, 0),
       child: Row(
         children: [
-          Text(
-            '书架',
-            style: text.displaySmall?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(width: 10),
-          Text(
-            '$total 本',
-            style: text.labelMedium?.copyWith(color: colors.onSurfaceVariant),
+          _SegmentedCapsule(
+            items: const ['书架', '在线'],
+            selectedIndex: 0,
+            onTap: (index) {
+              if (index == 1) onDiscover();
+            },
           ),
           const Spacer(),
           if (desktop)
             _SearchBox(onTap: onSearch)
           else
-            IconButton(
-              tooltip: '搜索',
-              onPressed: onSearch,
-              icon: const Icon(PhosphorIconsRegular.magnifyingGlass, size: 24),
+            _IconCapsule(
+              children: [
+                _CapsuleIcon(
+                  tooltip: '搜索',
+                  icon: PhosphorIconsRegular.magnifyingGlass,
+                  onTap: onSearch,
+                ),
+                _CapsuleIcon(
+                  tooltip: directoryMode ? '退出目录浏览' : '按目录浏览',
+                  icon: directoryMode
+                      ? PhosphorIconsFill.folderSimple
+                      : PhosphorIconsRegular.folderSimple,
+                  color: directoryMode ? colors.primary : null,
+                  onTap: canBrowseDirectory ? onDirectory : null,
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '视图与排序',
+                  onSelected: onMenu,
+                  splashRadius: 20,
+                  padding: EdgeInsets.zero,
+                  position: PopupMenuPosition.under,
+                  offset: const Offset(0, 6),
+                  constraints: const BoxConstraints(
+                    minWidth: 40,
+                    minHeight: 40,
+                  ),
+                  icon: const Icon(PhosphorIconsRegular.dotsThree, size: 21),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'view',
+                      child: Text(viewMode == ViewMode.grid ? '列表视图' : '封面墙'),
+                    ),
+                    const PopupMenuItem(value: 'title', child: Text('按标题')),
+                    const PopupMenuItem(
+                        value: 'addedAt', child: Text('最近添加')),
+                    const PopupMenuItem(
+                        value: 'lastReadAt', child: Text('最近阅读')),
+                    const PopupMenuItem(value: 'rating', child: Text('评分')),
+                  ],
+                ),
+              ],
             ),
-          IconButton(
-            tooltip: directoryMode ? '退出目录浏览' : '按目录浏览',
-            onPressed: canBrowseDirectory ? onDirectory : null,
-            icon: Icon(
-              directoryMode
-                  ? PhosphorIconsFill.folderSimple
-                  : PhosphorIconsRegular.folderSimple,
-              size: 23,
-              color: directoryMode ? colors.primary : null,
-            ),
+          const SizedBox(width: 8),
+          _HeaderCircle(
+            icon: Icons.add_rounded,
+            background: colors.primary,
+            foreground: colors.onPrimary,
+            tooltip: '导入',
+            onTap: onUpload,
           ),
-          PopupMenuButton<String>(
-            tooltip: '视图与排序',
-            icon: const Icon(PhosphorIconsRegular.dotsThree, size: 23),
-            onSelected: onMenu,
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                value: 'view',
-                child: Text(viewMode == ViewMode.grid ? '列表视图' : '封面墙'),
-              ),
-              const PopupMenuDivider(),
-              const PopupMenuItem(value: 'title', child: Text('按标题')),
-              const PopupMenuItem(value: 'addedAt', child: Text('最近添加')),
-              const PopupMenuItem(value: 'lastReadAt', child: Text('最近阅读')),
-              const PopupMenuItem(value: 'rating', child: Text('评分')),
-            ],
-          ),
-          if (desktop) ...[
-            const SizedBox(width: 8),
-            _HeaderCircle(
-              icon: Icons.add_rounded,
-              background: colors.primary,
-              foreground: colors.onPrimary,
-              tooltip: '导入',
-              onTap: onUpload,
-            ),
-          ],
         ],
       ),
     );
   }
 }
+
+/// Fushi 顶部的浮动分段胶囊：整条一个白底胶囊，选中段填主色。
+class _SegmentedCapsule extends StatelessWidget {
+  const _SegmentedCapsule({
+    required this.items,
+    required this.selectedIndex,
+    required this.onTap,
+  });
+
+  final List<String> items;
+  final int selectedIndex;
+  final ValueChanged<int> onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: _zChromeShadow(colors),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < items.length; i++)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onTap(i),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                height: 36,
+                padding: const EdgeInsets.symmetric(horizontal: 18),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: i == selectedIndex
+                      ? colors.primary
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Text(
+                  items[i],
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: i == selectedIndex
+                        ? colors.onPrimary
+                        : colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 一组图标共用一个浮动胶囊。
+class _IconCapsule extends StatelessWidget {
+  const _IconCapsule({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: _zChromeShadow(colors),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: children),
+    );
+  }
+}
+
+class _CapsuleIcon extends StatelessWidget {
+  const _CapsuleIcon({
+    required this.tooltip,
+    required this.icon,
+    this.color,
+    this.onTap,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final Color? color;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: Icon(
+            icon,
+            size: 21,
+            color: onTap == null
+                ? colors.onSurfaceVariant.withValues(alpha: 0.4)
+                : (color ?? colors.onSurface),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+List<BoxShadow> _zChromeShadow(ColorScheme colors) => [
+      BoxShadow(
+        color: colors.primary.withValues(alpha: 0.10),
+        blurRadius: 18,
+        offset: const Offset(0, 6),
+      ),
+    ];
 
 class _SearchBox extends StatelessWidget {
   const _SearchBox({required this.onTap});
@@ -107,11 +239,12 @@ class _SearchBox extends StatelessWidget {
       onTap: onTap,
       child: Container(
         width: 360,
-        height: 52,
+        height: 44,
         padding: const EdgeInsets.symmetric(horizontal: 18),
         decoration: BoxDecoration(
-          color: colors.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(26),
+          color: colors.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(22),
+          boxShadow: _zChromeShadow(colors),
         ),
         child: Row(
           children: [
@@ -186,25 +319,19 @@ class _FilterPill extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: Material(
-        color:
-            selected ? colors.primaryContainer : colors.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? colors.primaryContainer : colors.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(20),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(20),
           onTap: onTap,
           child: Container(
             height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 18),
             alignment: Alignment.center,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border:
-                  selected ? null : Border.all(color: colors.outlineVariant),
-            ),
             child: Text(
               label,
               style: text.labelLarge?.copyWith(
-                color: selected ? colors.primary : colors.onSurface,
+                color: selected ? colors.onPrimaryContainer : colors.onSurface,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -282,10 +409,10 @@ class _FushiContinueBannerState extends ConsumerState<_FushiContinueBanner> {
           child: Row(
             children: [
               SizedBox(
-                width: desktop ? 72 : 64,
-                height: desktop ? 96 : 88,
+                width: desktop ? 96 : 88,
+                height: desktop ? 128 : 120,
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(12),
                   child: AuthenticatedImage(
                     imageUrl: work.resolvedCoverUrl(serverUrl),
                     fit: BoxFit.cover,
