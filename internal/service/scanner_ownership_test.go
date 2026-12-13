@@ -197,6 +197,38 @@ func TestSyncLibraryByIDRemovesStaleRecordsAfterCompleteScan(t *testing.T) {
 	}
 }
 
+func TestEmptyMountDoesNotEraseMultiRootLibrary(t *testing.T) {
+	setupScannerTestDB(t)
+	a, b := t.TempDir(), t.TempDir()
+	lib := &model.Library{ID: "nas-roots", Name: "NAS", Type: "comic", RootPath: a, RootPaths: []string{a, b}, Enabled: true, ScanEnabled: true}
+	if err := store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	for path, name := range map[string]string{a: "one.cbz", b: "two.cbz"} {
+		if err := os.WriteFile(filepath.Join(path, name), []byte("book"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if added, _, err := SyncLibraryByID(lib.ID); err != nil || added != 2 {
+		t.Fatalf("initial scan: added=%d err=%v", added, err)
+	}
+	if err := os.Remove(filepath.Join(a, "one.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b, "three.cbz"), []byte("book"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if added, removed := quickSync(); added != 1 || removed != 0 {
+		t.Fatalf("quick scan: added=%d removed=%d", added, removed)
+	}
+	if _, removed, err := SyncLibraryByID(lib.ID); err != nil || removed != 0 {
+		t.Fatalf("manual scan: removed=%d err=%v", removed, err)
+	}
+	if ids, err := store.GetComicIDsByLibraryID(lib.ID); err != nil || len(ids) != 3 {
+		t.Fatalf("retained=%d err=%v", len(ids), err)
+	}
+}
+
 func TestSyncLibraryByIDKeepsRecordsWhenRootIsUnavailable(t *testing.T) {
 	setupScannerTestDB(t)
 	parent := t.TempDir()

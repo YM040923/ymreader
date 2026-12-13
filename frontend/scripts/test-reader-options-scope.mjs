@@ -65,10 +65,14 @@ const navbarSource = fs.readFileSync(
   new URL("../src/components/Navbar.tsx", import.meta.url),
   "utf8",
 );
-assert.match(
-  navbarSource,
-  /fixed top-0 left-0 right-0[^"]*lg:left-\[220px\][^"]*xl:left-\[240px\]/,
-);
+const source = (path) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
+const styles = source("../src/app/globals.css");
+assert.match(navbarSource, /fixed top-0 left-0 right-0[^"]*lg:left-\[var\(--shell-sidebar-width\)\]/);
+assert.match(source("../src/components/DesktopSidebar.tsx"), /w-\[var\(--shell-sidebar-width\)\]/);
+assert.match(source("../src/main.tsx"), /lg:ml-\[var\(--shell-sidebar-width\)\]/);
+assert.match(styles, /:root\s*\{[^}]*--shell-sidebar-width:\s*220px/);
+assert.match(styles, /@media\s*\(min-width:\s*1280px\)\s*\{\s*:root\s*\{[^}]*--shell-sidebar-width:\s*240px/);
+assert.match(styles, /html\[data-sidebar-collapsed="true"\]\s*\{[^}]*--shell-sidebar-width:\s*64px/);
 assert.match(
   navbarSource,
   /href="\/"[\s\S]{0,160}className="[^"]*lg:hidden/,

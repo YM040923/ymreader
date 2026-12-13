@@ -66,7 +66,7 @@ function visit(node) {
     const callback = node.arguments[0].getText(ast);
     if (callback.includes("history.replaceState")) {
       if (callback.includes('params.set("page"')) pageEffect = callback;
-      else searchEffect = callback;
+      else if (callback.includes('params.set("search"')) searchEffect = callback;
     }
   }
   ts.forEachChild(node, visit);
@@ -76,7 +76,7 @@ assert.ok(pageInitializer && pageEffect && searchEffect);
 
 function makePage(url, savedPage = "18", favoritesView = false) {
   const location = new URL(url, "http://localhost");
-  const key = favoritesView ? "favoritesPage" : "homePage";
+  const key = "homePage";
   const storage = new Map([[key, savedPage]]);
   const state = { idx: 4, key: "list-entry", usr: { previous: "kept" } };
   const history = {
@@ -87,7 +87,7 @@ function makePage(url, savedPage = "18", favoritesView = false) {
     },
   };
   const context = vm.createContext({
-    URLSearchParams, window: { location, history }, favoritesView,
+    URLSearchParams, window: { location, history }, pageResetGuardRef: { current: false },
     sessionStorage: {
       getItem: (name) => storage.get(name) ?? null,
       setItem: (name, value) => storage.set(name, value),

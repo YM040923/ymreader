@@ -466,7 +466,8 @@ func quickSyncInto(changedOut *[]string) (added, removed int) {
 				continue
 			}
 			files, walkComplete := walkDirRecursive(lib.ID, rootPath, useFolderComics, ownership, matcher)
-			if !walkComplete {
+			// An unmounted NAS share can still look like an empty, readable directory.
+			if !walkComplete || (len(rootPaths) > 1 && len(files) == 0) {
 				complete = false
 			}
 			for i := range files {
@@ -480,7 +481,7 @@ func quickSyncInto(changedOut *[]string) (added, removed int) {
 		}
 	}
 
-	if len(completeLibraries) == 0 {
+	if len(completeLibraries) == 0 && len(filesOnDisk) == 0 {
 		return 0, 0
 	}
 
@@ -525,6 +526,7 @@ func quickSyncInto(changedOut *[]string) (added, removed int) {
 		relPath := f.Filename
 		if _, err := insertStmt.Exec(f.ID, f.Filename, f.Title, f.FileSize, f.Source, f.LibraryID, relPath); err != nil {
 			log.Printf("[quick-sync] Failed to insert temp file: %v", err)
+			return 0, 0
 		}
 	}
 
@@ -966,8 +968,7 @@ func shouldAutoDetectEbookType(absPath string) bool {
 // repairMisclassifiedFolderComics 修复历史上被错误折叠为"图片文件夹漫画"
 // 的目录条目。判定为"误折叠"的条件（满足任一即删除该目录条目）：
 //  1. 目录实际位于"电子书目录"中——这类目录下的 .txt/.epub 应作为独立小说入库
-//  2. 目录在磁盘上不再存在
-//  3. 目录里实际包含 novel 文件（.txt/.epub/.mobi/.azw3/.html）——
+//  2. 目录里实际包含 novel 文件（.txt/.epub/.mobi/.azw3/.html）——
 //     说明里面是小说而非图片漫画，被早期版本错误吞并
 //
 // 删除的只是数据库条目，不会触碰磁盘文件。删除后下次 quickSync 会把目录里的
@@ -1002,10 +1003,10 @@ func repairMisclassifiedFolderComics() {
 		shouldDelete := false
 		reason := ""
 		if foundPath == "" {
-			// 磁盘上找不到——可能用户已经移走或重命名，旧记录无意义
-			shouldDelete = true
-			reason = "directory not found on disk"
-		} else if config.ClassifyPathSource(foundPath) == "novels" {
+			// NAS 挂载失联不能证明目录已删除，交给完整扫描处理。
+			continue
+		}
+		if config.ClassifyPathSource(foundPath) == "novels" {
 			// 位于电子书目录——绝不应该是"图片文件夹漫画"
 			shouldDelete = true
 			reason = "directory is in novels source"
@@ -1609,7 +1610,7 @@ func SyncLibraryByID(libraryID string) (added, removed int, err error) {
 			continue
 		}
 		files, walkComplete := walkDirRecursive(libraryID, rootPath, useFolderComics, ownership, matcher)
-		if !walkComplete {
+		if !walkComplete || (len(rootPaths) > 1 && len(files) == 0) {
 			scanComplete = false
 		}
 		allFiles = append(allFiles, files...)
