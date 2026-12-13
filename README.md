@@ -28,6 +28,9 @@
   <a href="./docs/FAQ.md">FAQ</a>
 </p>
 
+> **[项目演变与接手指南](docs/PROJECT_HISTORY.md)** · 想继续开发作品书库、OPDS 连读、Komga 兼容或折角 Android 客户端，请先切到 [sync/upstream-deploy](https://github.com/YM040923/ymreader/tree/sync/upstream-deploy)。默认的 main 不是这条线。
+
+
 ---
 
 > **问题反馈 QQ 群：`1093473044`**
