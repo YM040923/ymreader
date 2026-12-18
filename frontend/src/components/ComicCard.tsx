@@ -4,30 +4,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { memo, useState } from "react";
 import { Comic } from "@/types/comic";
-import { BookOpen, Heart, Star, Info, GripVertical, Globe } from "lucide-react";
+import { BookOpen, Heart, Star, Info, GripVertical, Globe, Check, Loader2 } from "lucide-react";
 import NSFWCoverGuard from "@/components/NSFWCoverGuard";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
 import { isNSFW } from "@/lib/nsfw";
 import { useTranslation } from "@/lib/i18n";
 import type { ApiComicTag } from "@/hooks/useComicTypes";
-
-// Check if file is a novel type: prioritize DB type field, fallback to filename extension
-function isNovelFile(filename?: string): boolean {
-  if (!filename) return false;
-  const ext = filename.toLowerCase();
-  return ext.endsWith(".txt") || ext.endsWith(".epub") || ext.endsWith(".mobi") || ext.endsWith(".azw3") || ext.endsWith(".html") || ext.endsWith(".htm");
-}
-
-function getReaderUrl(comic: Comic): string {
-  if (comic.readHref) return comic.readHref;
-  // 优先使用数据库中的 type 字段判断（支持 mobi 漫画等特殊情况）
-  if (comic.type === "comic") return `/reader/${comic.id}`;
-  if (comic.type === "novel") return `/novel/${comic.id}`;
-  // fallback: 按文件后缀判断
-  return isNovelFile(comic.filename)
-    ? `/novel/${comic.id}`
-    : `/reader/${comic.id}`;
-}
+import "./shelf-work-card.css";
 
 function getDetailUrl(comic: Comic): string {
   return comic.detailHref || `/comic/${comic.id}`;
@@ -66,11 +49,15 @@ function getTagStyle(tag: string | ApiComicTag): { className?: string; style?: R
   return { className: cls };
 }
 
+export type ShelfView = "grid" | "flat" | "list";
+
 interface ComicCardProps {
   comic: Comic;
+  fileBadge?: string;
+  shelf?: { cloud?: boolean; unitCount: number; unitLabel: string; formats: string[]; onFavorite: (id: string) => Promise<void> };
   onClick?: (comic: Comic) => void;
   isReal?: boolean;
-  viewMode?: "grid" | "list";
+  viewMode?: ShelfView;
   batchMode?: boolean;
   isSelected?: boolean;
   onSelect?: (id: string) => void;
@@ -124,6 +111,8 @@ function TagChip({ tag, tagObj }: { tag: string; tagObj?: ApiComicTag }) {
 
 const ComicCard = memo(function ComicCard({
   comic,
+  fileBadge,
+  shelf,
   onClick,
   isReal,
   viewMode = "grid",
@@ -160,6 +149,7 @@ const ComicCard = memo(function ComicCard({
   const t = useTranslation();
   const { enabled: privacyEnabled, blurNSFW } = usePrivacyMode();
   const [coverLoaded, setCoverLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   // Detect landscape cover: aspect ratio > 1.3 means wide cover
   const isLandscape = (comic.coverAspectRatio ?? 0) > 1.3;
@@ -183,6 +173,112 @@ const ComicCard = memo(function ComicCard({
     e.stopPropagation();
     onContextMenu(e, comic);
   };
+
+  if (shelf) {
+    const list = viewMode === "list";
+    const flat = viewMode === "flat";
+    const author = flat ? comic.author?.trim() : undefined;
+    const finished = comic.readingStatus === "finished";
+    const rawProgress = Number.isFinite(comic.progress) ? comic.progress ?? 0 : 0;
+    const progress = finished ? 100 : Math.min(99, Math.max(0, Math.round(rawProgress)));
+    const started = finished || !!comic.lastReadAt || comic.readingStatus === "reading" || rawProgress > 0;
+    const progressLabel = finished ? t.home.statusFinished : started ? `${progress}%` : t.dashboard.unread;
+    const meter = list && (
+      <div className={`shelf-work-meter ${started ? "" : "is-unread"}`} role="progressbar"
+        aria-label={t.comicDetail.readProgress} aria-valuenow={progress} aria-valuetext={progressLabel} title={progressLabel}>
+        <span className="shelf-work-rail"><span style={{ width: `${progress}%` }} /></span>
+        <span>{progressLabel}</span>
+      </div>
+    );
+
+    const unit = shelf.unitCount === 1 && shelf.unitLabel === "chapters" ? "chapter" : shelf.unitLabel;
+    const quantity = shelf.unitCount > 0 && (
+      <span className="shelf-work-quantity"><BookOpen aria-hidden="true" /><span><b>{shelf.unitCount}</b> {unit}</span></span>
+    );
+    const external = (comic.externalRating ?? 0) > 0;
+    const rating = external ? comic.externalRating : comic.rating;
+    const score = rating && rating > 0 ? (
+      <span className="shelf-work-score" title={external ? comic.externalRatingSource : t.comicDetail.rating}>
+        <Star fill="currentColor" aria-hidden="true" /><span className="sr-only">{t.comicDetail.rating} </span>{rating}
+      </span>
+    ) : null;
+    const tags = list && showTags ? comic.tags?.filter(tag => tag?.trim()).slice(0, 2) : undefined;
+    const description = list && comic.description?.trim();
+    const detail = getDetailUrl(comic);
+    const detailLabel = `${t.comicCard.detail} ${comic.title}`;
+    const title = (
+      <h3 className="shelf-work-title" title={comic.title}>
+        {batchMode ? <span>{comic.title}</span> : <Link href={detail} aria-label={detailLabel}>{comic.title}</Link>}
+      </h3>
+    );
+    const favoriteLabel = comic.isFavorite ? t.batch.unfavorite : t.batch.favorite;
+    const action = batchMode ? (
+      <button type="button" className="shelf-work-select" aria-pressed={!!isSelected} aria-label={comic.title} onClick={handleClick}>
+        <span>{isSelected && <Check size={16} />}</span>
+      </button>
+    ) : list && (
+      <button type="button" className="shelf-work-favorite" title={favoriteLabel} aria-label={`${favoriteLabel} ${comic.title}`}
+        disabled={saving} aria-pressed={!!comic.isFavorite}
+        onClick={async () => { setSaving(true); try { await shelf.onFavorite(comic.id); } finally { setSaving(false); } }}>
+        <span>{saving ? <Loader2 className="animate-spin" /> : <Heart fill={comic.isFavorite ? "currentColor" : "none"} />}</span>
+      </button>
+    );
+    const cover = (
+      <NSFWCoverGuard src={comic.coverUrl} alt={comic.title} isNSFW={isNSFW(comic)} blurEnabled={privacyEnabled && blurNSFW}
+        fill unoptimized={isReal} className={`object-contain transition-opacity ${coverLoaded ? "opacity-100" : "opacity-0"}`}
+        sizes={list ? "(max-width: 550px) 128px, 174px" : "(max-width: 639px) 50vw, 300px"}
+        onLoad={() => setCoverLoaded(true)} onError={() => setCoverLoaded(true)} />
+    );
+    const volume = (
+      <div className="shelf-work-volume">
+        {viewMode === "grid" && <div className="shelf-work-binding" aria-hidden="true"><span /></div>}
+        <div className="shelf-work-leaf">
+          {batchMode ? <div className="shelf-work-cover">{cover}</div> : (
+            <Link className="shelf-work-cover" href={detail} onClick={() => onClick?.(comic)} aria-label={detailLabel}>{cover}</Link>
+          )}
+          {draggable && !batchMode && <GripVertical className="shelf-work-grip" aria-hidden="true" />}
+        </div>
+      </div>
+    );
+    return (
+      <article className={`shelf-work shelf-work--${viewMode} ${isSelected && batchMode ? "is-selected" : ""} ${isDragOver ? "drag-over-target" : ""} ${isDragging ? "drag-active" : ""} ${isRemoving ? "animate-item-remove" : ""}`}
+        draggable={draggable} onContextMenu={handleContextMenu}
+        onDragStart={e => { e.dataTransfer.effectAllowed = "move"; onDragStart?.(comic.id); }}
+        onDragOver={e => { if (draggable) { e.preventDefault(); onDragOver?.(comic.id); } }}
+        onDrop={e => { e.preventDefault(); onDragEnd?.(); }}>
+        {list ? (
+          <div className="shelf-work-row">
+            {volume}
+            <div className="shelf-work-copy">
+              <div>
+                <div className="shelf-work-heading">{title}{action}</div>
+                {(score || !!tags?.length) && (
+                  <div className="shelf-work-bits">
+                    {score}
+                    {!!tags?.length && <div className="shelf-work-tags">
+                      {tags.map((tag, index) => <span key={index} title={tag}>{tag}</span>)}
+                    </div>}
+                  </div>
+                )}
+              </div>
+              {description && <p className="shelf-work-synopsis">{description}</p>}
+              <div className="shelf-work-reading">{quantity}{meter}</div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {volume}
+            {batchMode && action}
+            <div className="shelf-work-caption">
+              {title}
+              {author && <p className="shelf-work-author" title={author}>{author}</p>}
+              {!flat && (quantity || score) && <div className="shelf-work-facts">{quantity}{score}</div>}
+            </div>
+          </>
+        )}
+      </article>
+    );
+  }
 
   if (viewMode === "list") {
     return (
@@ -289,6 +385,7 @@ const ComicCard = memo(function ComicCard({
               {/* Info */}
               <div className="min-w-0 flex-1">
                 <h3 className="truncate text-sm font-medium text-foreground/90 group-hover:text-foreground text-balance">{comic.title}</h3>
+                {fileBadge && <p className="mt-1 truncate text-xs text-muted" title={fileBadge}>{fileBadge}</p>}
                 {/* 作者（如果有） */}
                 {comic.author && (
                   <p className="mt-0.5 truncate text-[11px] text-muted/60 sm:hidden">{comic.author}</p>
@@ -428,7 +525,6 @@ const ComicCard = memo(function ComicCard({
           )}
 
           <div className={`motion-cover relative overflow-hidden rounded-xl bg-card/70 backdrop-blur-sm border border-white/[0.04] group-hover:shadow-accent/10 group-hover:border-white/[0.08] ${compact ? "shadow-sm" : ""}`}>
-            {/* Cover Image — 点击进入阅读 */}
             <Link
               href={getDetailUrl(comic)}
               className="block"
@@ -456,6 +552,7 @@ const ComicCard = memo(function ComicCard({
 
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
 
+                {fileBadge && <span title={fileBadge} className="absolute bottom-2 left-2 max-w-[90%] truncate rounded-md bg-black/65 px-1.5 py-1 text-[10px] text-white">{fileBadge}</span>}
                 {comic.isFavorite && (
                   <div className="absolute top-2 right-2 z-10">
                     <Heart className="h-4 w-4 fill-rose-500 text-rose-500 drop-shadow-lg" />

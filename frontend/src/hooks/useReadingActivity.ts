@@ -13,6 +13,7 @@ interface ReadingActivityOptions {
   workId?: string;
   unitId?: string;
   relativePage?: number;
+  positionRatio?: number;
 }
 
 interface ActiveReadingSession {
@@ -28,6 +29,7 @@ interface ActiveReadingSession {
   workId?: string;
   unitId?: string;
   relativePage?: number;
+  positionRatio?: number;
 }
 
 function createClientSessionId(): string {
@@ -42,6 +44,7 @@ function buildPayload(session: ActiveReadingSession, finalize: boolean): Reading
   return {
     clientSessionId: session.clientSessionId,
     page: session.page,
+    positionRatio: session.positionRatio,
     totalPages: session.totalPages,
     activeSeconds: session.activeSeconds,
     sequence: session.sequence,
@@ -67,12 +70,14 @@ export function useReadingActivity({
   workId,
   unitId,
   relativePage,
+  positionRatio,
 }: ReadingActivityOptions) {
   const hasPages = totalPages > 0;
   const sessionRef = useRef<ActiveReadingSession | null>(null);
   const session = sessionRef.current;
-  if (session?.comicId === comicId && session?.sessionKey === sessionKey) {
+  if (enabled && session?.comicId === comicId && session?.sessionKey === sessionKey) {
     session.page = page;
+    session.positionRatio = positionRatio;
     session.totalPages = totalPages;
     session.trackProgress = trackProgress;
     session.workId = workId;
@@ -107,6 +112,7 @@ export function useReadingActivity({
       workId,
       unitId,
       relativePage,
+      positionRatio,
     };
     sessionRef.current = current;
 
@@ -144,7 +150,7 @@ export function useReadingActivity({
     if (!enabled || !sessionRef.current || sessionRef.current.finalized) return;
     const timer = window.setTimeout(() => { void flush(); }, 600);
     return () => window.clearTimeout(timer);
-  }, [enabled, flush, page, relativePage, totalPages, trackProgress, unitId, workId]);
+  }, [enabled, flush, page, positionRatio, relativePage, totalPages, trackProgress, unitId, workId]);
 
   const finish = useCallback(() => flush(true), [flush]);
   const flushNow = useCallback(() => flush(false), [flush]);

@@ -364,3 +364,39 @@ func TestApplyAutomaticLogicalWorkMetadataPreservesLockedCover(t *testing.T) {
 		t.Fatalf("missing metadata was not filled: author=%q", author)
 	}
 }
+
+func TestAIWorkTagsAppendWithoutChangingManualFields(t *testing.T) {
+	newRefreshLibrary(t)
+	id := workmodel.StableWorkID("updates", "山海手记")
+	if err := store.UpsertDetectedLogicalWorks([]store.LogicalWorkSeed{{ID: id, LibraryID: "updates", RootPath: "山海手记", Title: "山海手记"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceLogicalWorkTags(id, []string{"手工"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE LogicalWork SET author='林岚',metadataSource='manual',metadataLocked=1 WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	job := workScrapeJob{Work: Work{ID: id, MetadataHostID: id, MetadataHostType: "work"}, SkipCover: true}
+	meta := ComicMetadata{Author: "其他作者", Genre: "冒险", ExtraTags: "手工，日常,日常", Source: "ai_complete"}
+	for i := 0; i < 2; i++ {
+		if err := applyAutomaticWorkMetadata(job, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work, err := store.GetLogicalWork(id)
+	if err != nil || work == nil || work.MetadataSource != "manual" || work.Author != "林岚" || work.Genre != "冒险" {
+		t.Fatalf("manual metadata changed: %+v, %v", work, err)
+	}
+	tags, err := store.GetLogicalWorkTags(id)
+	if err != nil || len(tags) != 3 {
+		t.Fatalf("tags=%v, err=%v", tags, err)
+	}
+	want := map[string]bool{"手工": true, "冒险": true, "日常": true}
+	for _, tag := range tags {
+		delete(want, tag.Name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing tags %v", want)
+	}
+}

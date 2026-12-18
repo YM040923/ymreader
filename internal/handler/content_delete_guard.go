@@ -15,12 +15,33 @@ import (
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
+// Require the whole selection to be local before creating tombstones or unlinking files.
+func allowLocalDelete(c *gin.Context, ids []string) bool {
+	if err := service.CheckLocalDeleteSources(ids); err != nil {
+		if err == service.ErrDrive115ReadOnly {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		} else {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "无法核对删除来源，未执行删除"})
+		}
+		return false
+	}
+	return true
+}
+
 // recordOnlySingleDeleteGuard records the source identity before a single
 // record-only deletion. For physical deletion it closes pooled archive readers
 // before the existing handler removes the database row.
 func recordOnlySingleDeleteGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Query("deleteFiles") == "true" {
+		if !allowLocalDelete(c, []string{c.Param("id")}) {
+			return
+		}
+		query := c.Request.URL.Query()
+		if query.Get("deleteFiles") == "true" {
+			// Resolve only once. A second lookup after unlink could select a
+			// different file with the same relative path on another mount.
+			query.Del("deleteFiles")
+			c.Request.URL.RawQuery = query.Encode()
 			comicID := c.Param("id")
 			resolved, err := service.GlobalFileResolver.ResolveContentPath(comicID)
 			if err != nil {
@@ -35,18 +56,16 @@ func recordOnlySingleDeleteGuard() gin.HandlerFunc {
 				})
 				return
 			}
+			cleanup := service.NewSourceDirCleanup()
 			if resolved.AbsolutePath != "" {
-				if err := service.RemoveContentFile(comicID, resolved.AbsolutePath); err != nil {
+				if err := cleanup.RemoveResolvedFile(comicID, resolved); err != nil {
 					c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 						"error": "Failed to delete physical file: " + err.Error(),
 					})
 					return
 				}
 			}
-
-			// The physical file is gone now. The existing handler will resolve an
-			// empty path, delete the database record, and return the normal response.
-			c.Next()
+			finishPhysicalDelete(c, cleanup, []string{comicID})
 			return
 		}
 
@@ -66,6 +85,13 @@ func recordOnlySingleDeleteGuard() gin.HandlerFunc {
 				log.Printf("[delete-guard] failed to roll back single delete tombstone: %v", err)
 			}
 		}
+	}
+}
+
+func finishPhysicalDelete(c *gin.Context, cleanup *service.SourceDirCleanup, ids []string) {
+	c.Next()
+	if !c.IsAborted() && c.Writer.Status() == http.StatusOK {
+		cleanup.PruneAfterDelete(ids)
 	}
 }
 
@@ -93,8 +119,15 @@ func recordOnlyBatchDeleteGuard() gin.HandlerFunc {
 			DeleteFiles           bool     `json:"deleteFiles"`
 			ConfirmExpandedDelete bool     `json:"confirmExpandedDelete"`
 		}
-		if json.Unmarshal(body, &payload) != nil || payload.Action != "delete" || len(payload.ComicIDs) == 0 {
+		if json.Unmarshal(body, &payload) != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+			return
+		}
+		if payload.Action != "delete" || len(payload.ComicIDs) == 0 {
 			c.Next()
+			return
+		}
+		if !allowLocalDelete(c, payload.ComicIDs) {
 			return
 		}
 
@@ -121,17 +154,30 @@ func recordOnlyBatchDeleteGuard() gin.HandlerFunc {
 				return
 			}
 
+			// Resolve before the first unlink: a read-only source is not a missing file.
+			files := make([]service.ResolvedFile, len(payload.ComicIDs))
+			for i, comicID := range payload.ComicIDs {
+				resolved, resolveErr := service.GlobalFileResolver.ResolveContentPath(comicID)
+				if resolveErr == service.ErrDrive115ReadOnly {
+					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": resolveErr.Error()})
+					return
+				}
+				if resolveErr == nil {
+					files[i] = resolved
+				}
+			}
+			cleanup := service.NewSourceDirCleanup()
 			deletedIDs := make([]string, 0, len(payload.ComicIDs))
 			var failures []string
-			for _, comicID := range payload.ComicIDs {
-				resolved, resolveErr := service.GlobalFileResolver.ResolveContentPath(comicID)
-				if resolveErr != nil || resolved.AbsolutePath == "" {
+			for i, comicID := range payload.ComicIDs {
+				resolved := files[i]
+				if resolved.AbsolutePath == "" {
 					// The file is already absent or cannot be resolved. Removing the
 					// database record remains the correct cleanup action.
 					deletedIDs = append(deletedIDs, comicID)
 					continue
 				}
-				if err := service.RemoveContentFile(comicID, resolved.AbsolutePath); err != nil {
+				if err := cleanup.RemoveResolvedFile(comicID, resolved); err != nil {
 					failures = append(failures, fmt.Sprintf("%s: %v", resolved.AbsolutePath, err))
 					continue
 				}
@@ -173,7 +219,7 @@ func recordOnlyBatchDeleteGuard() gin.HandlerFunc {
 			}
 			c.Request.Body = io.NopCloser(bytes.NewReader(rewritten))
 			c.Request.ContentLength = int64(len(rewritten))
-			c.Next()
+			finishPhysicalDelete(c, cleanup, payload.ComicIDs)
 			return
 		}
 

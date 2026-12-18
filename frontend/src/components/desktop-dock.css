@@ -1,0 +1,92 @@
+.desktop-sidebar { display: none; }
+
+@media (min-width: 1024px) {
+  .desktop-sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    width: var(--shell-sidebar-width);
+    background: var(--theme-background);
+    color: var(--theme-foreground);
+  }
+
+  /* 版心、书标、页头同时换列，避免正文在切换的 300ms 内被侧栏遮住。 */
+  .desktop-sidebar + div {
+    margin-left: var(--shell-sidebar-width);
+    transition: none;
+  }
+}
+
+.desktop-brand {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 9px;
+  height: 64px;
+  padding-inline: 18px 10px;
+}
+.desktop-brand-full { height: var(--shell-topbar-height); }
+
+/* 整列可滚动，短屏也能到达设置和展开按钮；留白是唯一的分组标记。 */
+.sidebar-navigation {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-block: 24px max(18px, env(safe-area-inset-bottom));
+  gap: 32px;
+}
+.sidebar-navigation > div { flex: none; }
+.sidebar-footer { margin-top: auto; }
+.sidebar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 6px 6px 23px;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.sidebar-row svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  stroke-width: 1.7;
+}
+.sidebar-row span { overflow-wrap: anywhere; }
+.sidebar-toggle { color: var(--theme-muted); }
+.sidebar-row:hover, .sidebar-row[aria-current="page"] { color: var(--color-accent); }
+.sidebar-row[aria-current="page"] { font-weight: 700; }
+.sidebar-row[aria-current="page"] svg { stroke-width: 2.35; }
+.desktop-sidebar :is(a, button):focus-visible { outline-offset: -4px; }
+
+html[data-sidebar-collapsed="true"] :is(.desktop-brand, .sidebar-row) {
+  justify-content: center;
+  padding-inline: 0;
+}
+.sidebar-tooltip {
+  position: absolute;
+  left: 100%;
+  transform: translateY(-50%);
+  width: max-content;
+  max-width: 240px;
+  padding: 6px 10px;
+  background: var(--theme-foreground);
+  color: var(--theme-background);
+  font-size: 13px;
+  line-height: 20px;
+  pointer-events: none;
+}
+@media (max-height: 620px) {
+  .sidebar-navigation { padding-block: 8px; gap: 16px; }
+  .sidebar-row { min-height: 38px; }
+}

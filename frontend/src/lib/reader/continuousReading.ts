@@ -7,6 +7,7 @@ export interface ContinuousPage {
   unitId: string;
   comicId: string;
   unitTitle: string;
+  unitTotal: number;
   relativePage: number;
   absolutePage: number;
 }
@@ -22,16 +23,22 @@ export function buildContinuousPages(
   units: Array<Pick<WorkUnit, "id" | "comicId" | "title" | "startPage">>,
   pagesByUnit: Record<string, string[]>,
 ): ContinuousPage[] {
-  return units.flatMap((unit) =>
-    (pagesByUnit[unit.id] || []).map((url, relativePage) => ({
+  const pages: ContinuousPage[] = [];
+  for (const unit of units) {
+    const urls = pagesByUnit[unit.id];
+    // A slow or failed chapter must not let a later chapter slide into its place.
+    if (!urls?.length) break;
+    urls.forEach((url, relativePage) => pages.push({
       url,
       unitId: unit.id,
       comicId: unit.comicId,
       unitTitle: unit.title,
+      unitTotal: urls.length,
       relativePage,
       absolutePage: unit.startPage + relativePage,
-    })),
-  );
+    }));
+  }
+  return pages;
 }
 
 export function anchorFromContinuousPage(
@@ -102,14 +109,10 @@ export function getContinuousUnitProgress(
 ): ContinuousUnitProgress | null {
   const current = locateContinuousPage(pages, pageIndex);
   if (!current) return null;
-  const totalPages = pages.reduce(
-    (count, page) => count + (page.unitId === current.unitId ? 1 : 0),
-    0,
-  );
   return {
     unitId: current.unitId,
     page: current.relativePage,
-    totalPages,
+    totalPages: current.unitTotal,
   };
 }
 
@@ -125,7 +128,7 @@ export function shouldAutoAdvanceChapter(
   );
 }
 
-function spreadStart(
+export function spreadStart(
   currentPage: number,
   coverAlone: boolean,
 ): number {
@@ -136,6 +139,18 @@ function spreadStart(
   return currentPage % 2 === 0 ? currentPage : currentPage - 1;
 }
 
+export function adjacentReaderPage(
+  mode: ContinuousReaderMode,
+  page: number,
+  direction: 1 | -1,
+  coverAlone: boolean,
+): number {
+  if (mode !== "double") return page + direction;
+  const first = spreadStart(page, coverAlone);
+  if (direction < 0) return Math.max(0, first - 2);
+  return first + (coverAlone && first === 0 ? 1 : 2);
+}
+
 export function isAtForwardBoundary(
   mode: ContinuousReaderMode,
   currentPage: number,
@@ -144,12 +159,8 @@ export function isAtForwardBoundary(
 ): boolean {
   if (totalPages <= 0) return true;
   if (mode !== "double") return currentPage >= totalPages - 1;
-  const currentSpread = spreadStart(
-    Math.max(0, Math.min(totalPages - 1, Math.trunc(currentPage))),
-    coverAlone,
-  );
-  const step = coverAlone && currentSpread === 0 ? 1 : 2;
-  return currentSpread + step >= totalPages;
+  const page = Math.max(0, Math.min(totalPages - 1, Math.trunc(currentPage)));
+  return adjacentReaderPage(mode, page, 1, coverAlone) >= totalPages;
 }
 
 export function isAtBackwardBoundary(

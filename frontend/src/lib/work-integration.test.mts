@@ -9,7 +9,7 @@ const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 const routes = read("main.tsx");
 assert.doesNotMatch(routes, /path="\/collections"/);
 assert.doesNotMatch(routes, /path="\/group/);
-assert.match(routes, /path="\/work\/:id"/);
+assert.match(routes, /path="\/?work\/:id" element=\{<WorkDetail/);
 assert.match(routes, /path="\*"/);
 
 for (const file of [
@@ -63,7 +63,8 @@ assert.match(worksApi, /action:\s*operation/);
 assert.match(worksApi, /getWorkComicIds/);
 assert.match(worksApi, /\/api\/comics\/batch/);
 assert.match(worksApi, /\/api\/comics\/reorder/);
-assert.doesNotMatch(worksApi, /\/api\/works\/batch|\/api\/works\/reorder/);
+assert.match(worksApi, /if \(operation === "delete"\)[\s\S]*?\/api\/works\/batch[\s\S]*?workIds,/);
+assert.doesNotMatch(worksApi, /\/api\/works\/reorder/);
 
 const detail = read("app/work/[id]/page.tsx");
 assert.match(detail, /canManageWorkLibrary/);
@@ -73,13 +74,15 @@ assert.match(detail, /setWorkCategories/);
 assert.match(detail, /uploadWorkCover/);
 assert.match(detail, /SimilarComics/);
 assert.match(detail, /localStorage\.getItem\("work:unitView"\)/);
-assert.match(detail, /setViewMode\("list"\)/);
-assert.match(detail, /setViewMode\("grid"\)/);
-assert.match(detail, /整部进度/);
-assert.match(detail, /完成比例/);
-assert.match(detail, /阅读时长/);
-assert.match(detail, /阅读单元/);
-assert.match(detail, /上次读到这里/);
+const catalog = read('app/work/[id]/ChapterCatalog.tsx');
+assert.match(detail, /setView=\{setViewMode\}/);
+assert.match(catalog, /'list', en \? 'List'/);
+assert.match(catalog, /'grid', en \? 'Covers'/);
+assert.match(catalog, /整部进度/);
+assert.match(detail, /percent=\{overallProgress\}/);
+assert.match(detail, /formatDuration\(work.totalReadTime\)/);
+assert.match(detail, /units=\{sortedUnits\} volumes=\{volumes\}/);
+assert.match(catalog, /上次读到这里/);
 assert.match(detail, /buildWorkReaderPath\(work, unit/);
 assert.match(detail, /WorkMetadataSearch/);
 assert.doesNotMatch(detail, /href=\{`\/reader\/\$\{unit\.comicId\}`\}/);
@@ -101,8 +104,13 @@ for (const statsFile of ["app/stats/page.tsx", "components/StatsPanel.tsx"]) {
 
 for (const recommendationFile of ["app/recommendations/page.tsx", "components/Recommendations.tsx"]) {
   const source = read(recommendationFile);
-  assert.match(source, /fetchAllWorks/);
-  assert.match(source, /isNovel/);
+  assert.match(source, /usePersonalRecommendations\(/);
+  assert.match(source, /PersonalRecommendationCard/);
+  if (recommendationFile === 'components/Recommendations.tsx') {
+    assert.match(source, /view: "work"/);
+    assert.match(source, /item\.type !== "novel" && !item\.workId/);
+    assert.match(source, /previousIds/);
+  }
   assert.doesNotMatch(source, /pageSize:\s*10000/);
 }
 
@@ -124,15 +132,16 @@ assert.match(continueReading, /comic\.readHref \|\| comic\.detailHref/);
 assert.doesNotMatch(continueReading, /`\/reader\/\$\{comic\.id\}`/);
 
 const reader = read("app/reader/[id]/page.tsx");
-assert.match(reader, /fetchWork\(readerNavigation\.workId\)/);
+assert.match(reader, /fetchWork\(readerNavigation\.workId, \{ unitId: readerNavigation.unitId, comicId \}/);
 assert.match(reader, /findActiveWorkUnit/);
 assert.match(reader, /slicePagesForUnit/);
-assert.match(reader, /absolutePageForUnit\(activeUnit, currentPage\)/);
-assert.match(reader, /sessionKey:\s*activeUnit\?\.id \|\| comicId/);
+assert.match(reader, /visiblePage\?\.absolutePage \?\? \(activeUnit\?\.startPage \?\? 0\) \+ currentPage/);
+assert.match(reader, /sessionKey:\s*navigationUnitId \|\| visibleComicId/);
 assert.match(reader, /volume\.id === activeUnit\?\.id/);
 assert.match(reader, /buildUnitReaderPath\(readerNavigation\.workId/);
-assert.match(reader, /relativePageForUnit\(activeUnit, readerNavigation\.startPage\)/);
-assert.match(reader, /router\.replace\(`\/work\/\$\{encodeURIComponent\(readerNavigation\.workId\)\}`\)/);
+assert.match(reader, /requested - \(activeUnit\?\.startPage \?\? 0\)/);
+assert.match(reader, /const detail = `\/work\/\$\{encodeURIComponent\(workId\)\}`/);
+assert.match(reader, /router\.replace\(detail\)/);
 assert.doesNotMatch(reader, /findIndex\(v => v\.comicId === comicId\)/);
 assert.doesNotMatch(reader, /router\.replace\(`\/reader\/\$\{nextVolume\.comicId\}`\)/);
 const readingActivity = read("hooks/useReadingActivity.ts");

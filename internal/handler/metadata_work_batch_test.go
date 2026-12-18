@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"archive/zip"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +14,95 @@ import (
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
+
+type comicSearchFixture func(*http.Request) (*http.Response, error)
+
+func (f comicSearchFixture) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestMetadataBatchEmbeddedFirstAndOnlineFill(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
+	router := setupTestRouter(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	admin := registerAndLogin(t, router)
+	root := t.TempDir()
+	const title = "狐妖小红娘"
+	const library = "offline-comicinfo"
+	if err := store.CreateLibrary(&model.Library{ID: library, Name: library, RootPath: root, Type: "comic", Enabled: true, DefaultAccess: "private"}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(root, title+".cbz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := zip.NewWriter(file)
+	entry, err := z.Create("ComicInfo.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(entry, `<ComicInfo><Title>狐妖小红娘</Title><Writer>内嵌作者</Writer><Year>2016</Year></ComicInfo>`); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	createWorkTestComics(t, library, []workTestComic{{ID: "archive-1", Title: title, Path: title + ".cbz"}})
+	prefs, err := service.LoadMetadataSources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range prefs.Global {
+		prefs.Global[i].Enabled = prefs.Global[i].ID == "mangadex" || prefs.Global[i].ID == "kitsu"
+	}
+	if _, err := service.SaveMetadataSources(library, false, prefs.Global); err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	calls := 0
+	png := createTestPNG(t)
+	http.DefaultTransport = comicSearchFixture(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host == "uploads.mangadex.org" && req.URL.Path == "/covers/test/book.256.jpg" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(png)))}, nil
+		}
+		if req.URL.Host != "api.mangadex.org" || req.URL.Query().Get("title") != title {
+			t.Errorf("unexpected request to %s", req.URL.Host)
+			return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+		}
+		const body = `{"data":[{"id":"test","attributes":{"title":{"zh-hans":"狐妖小红娘"},"description":{"zh-hans":"网站简介"},"year":2021,"tags":[{"attributes":{"name":{"zh":"奇幻","en":"Fantasy"},"group":"genre"}}]},"relationships":[{"type":"author","attributes":{"name":"网站署名"}},{"type":"cover_art","attributes":{"fileName":"book"}}]}]}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	response := performAuthedRequest(router, http.MethodPost, "/api/metadata/batch-library/"+library, map[string]any{"lang": "zh", "skipCover": true}, admin)
+	if response.Code != 200 || calls != 1 || !strings.Contains(response.Body.String(), `"success":1`) || !strings.Contains(response.Body.String(), `"简介":"mangadex"`) {
+		t.Fatalf("requests=%d, result=%s", calls, response.Body.String())
+	}
+	works, err := service.LibraryScrapeWorks(library)
+	if err != nil || len(works) != 1 {
+		t.Fatal(err, len(works))
+	}
+	row, err := store.GetLogicalWork(works[0].ID)
+	if err != nil || row == nil || row.Author != "内嵌作者" || row.Year == nil || *row.Year != 2016 || row.Description != "网站简介" || row.Genre == "" || row.MetadataSource != "comicinfo" {
+		t.Fatalf("unexpected fields: %+v %v", row, err)
+	}
+	if row.CoverURL != "" || row.CoverComicID != "archive-1" {
+		t.Fatal("skipCover changed file fallback", row)
+	}
+	response = performAuthedRequest(router, http.MethodPost, "/api/metadata/batch-library/"+library, map[string]any{"lang": "zh"}, admin)
+	if response.Code != 200 || calls != 3 || !strings.Contains(response.Body.String(), `"success":1`) || !strings.Contains(response.Body.String(), `"封面":"mangadex"`) {
+		t.Fatalf("online cover not applied: calls=%d %s", calls, response.Body.String())
+	}
+	updated, err := store.GetLogicalWork(row.ID)
+	if err != nil || updated == nil || updated.CoverURL != "https://uploads.mangadex.org/covers/test/book.256.jpg" || updated.CoverSource != "remote" || updated.Author != row.Author || updated.MetadataSource != row.MetadataSource {
+		t.Fatal(updated, err)
+	}
+}
 
 func TestLibraryImmediateScrapeCreatesObservableTask(t *testing.T) {
 	r := setupTestRouter(t)
@@ -230,7 +323,7 @@ func TestClearMetadataClearsLogicalWorkTarget(t *testing.T) {
 	}
 }
 
-func TestComicMetadataSearchQueryUsesOnlyWorkTitleAndAuthor(t *testing.T) {
+func TestComicMetadataSearchQueryUsesOnlyWorkTitle(t *testing.T) {
 	target := metadataTarget{
 		EntityType: "work",
 		EntityID:   "work-1",
@@ -239,8 +332,8 @@ func TestComicMetadataSearchQueryUsesOnlyWorkTitleAndAuthor(t *testing.T) {
 		Filename:   "Work Title/Chapter 099 - noisy filename.cbz",
 	}
 	query := metadataTargetSearchQuery(target)
-	if query != "Work Title Work Author" {
-		t.Fatalf("query=%q, want Work title and author only", query)
+	if query != "Work Title" {
+		t.Fatalf("query=%q, want only the Work title", query)
 	}
 	if strings.Contains(query, "Chapter") || strings.Contains(query, "filename") {
 		t.Fatalf("Work search query leaked Unit filename: %q", query)
@@ -258,15 +351,19 @@ func TestMetadataProgressEventIncludesStableEntityFields(t *testing.T) {
 	}
 }
 
-func TestMetadataTargetTreatsLogicalWorkRepresentativeCoverAsPresent(t *testing.T) {
-	target := metadataTarget{
-		EntityType: "work",
-		EntityID:   "work-local-cover",
-		LogicalWork: &store.LogicalWork{
-			ID: "work-local-cover", MetadataSource: "comicinfo", CoverComicID: "unit-cover",
-		},
+func TestMetadataTargetUpgradesOnlyAutomaticRepresentative(t *testing.T) {
+	row := &store.LogicalWork{ID: "work-local-cover", MetadataSource: "comicinfo", CoverSource: "comic", CoverComicID: "unit-cover"}
+	target := metadataTarget{EntityType: "work", EntityID: row.ID, Work: &service.Work{ID: row.ID}, LogicalWork: row}
+	row.Author, row.Description, row.Genre = "作者", "简介", "冒险"
+	if !metadataTargetMissing(target) || !service.CanApplyWorkCover(row, false) || len(filterMissingMetadataTargets([]metadataTarget{target}, "missing", true)) != 0 {
+		t.Fatal("a representative is eligible only when covers are requested")
 	}
-	if metadataTargetMissing(target) {
-		t.Fatal("LogicalWork representative Comic cover was treated as a missing Work cover")
+	row.CoverLocked = true
+	if metadataTargetMissing(target) || service.CanApplyWorkCover(row, true) {
+		t.Fatal("explicitly chosen file must be protected")
+	}
+	row.CoverLocked, row.CoverURL, row.CoverSource = false, "https://example.test/remote.jpg", "remote"
+	if metadataTargetMissing(target) || service.CanApplyWorkCover(row, false) {
+		t.Fatal("an existing online cover is not a gap")
 	}
 }

@@ -22,6 +22,7 @@ export function useDialogA11y(open: boolean, dialogId: string, onClose: () => vo
     initial.focus({ preventScroll: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();

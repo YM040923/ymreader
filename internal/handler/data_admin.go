@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
@@ -220,7 +221,7 @@ func scanCacheBuckets() []cacheBucketInfo {
 		var oldest, newest int64
 		for _, e := range entries {
 			name := e.Name()
-			if preserve[name] {
+			if preserve[name] || managedDriveDirectory(name) || strings.HasSuffix(name, ".json") {
 				continue
 			}
 			full := filepath.Join(dataDir, name)
@@ -358,7 +359,7 @@ func (h *DataAdminHandler) ClearCache(c *gin.Context) {
 		if entries, err := os.ReadDir(dataDir); err == nil {
 			for _, e := range entries {
 				name := e.Name()
-				if preserve[name] || strings.HasSuffix(name, ".json") {
+				if preserve[name] || managedDriveDirectory(name) || strings.HasSuffix(name, ".json") {
 					continue // 保留配置 JSON
 				}
 				targets = append(targets, filepath.Join(dataDir, name))
@@ -386,6 +387,19 @@ func (h *DataAdminHandler) ClearCache(c *gin.Context) {
 	}
 
 	for _, root := range targets {
+		if root == thumbDir {
+			count, size := archive.RemoveComicThumbnails(func(owner string, info os.FileInfo) bool {
+				if body.OrphanOnly {
+					if _, valid := validIDs[owner]; validIDs == nil || valid {
+						return false
+					}
+				}
+				return shouldDeleteFile(info.Name(), info, cutoff, minSize, false, nil)
+			})
+			deleted += count
+			freed += size
+			continue
+		}
 		st, err := os.Stat(root)
 		if err != nil {
 			continue
@@ -494,18 +508,22 @@ func loadValidComicIDs() map[string]struct{} {
 	out := make(map[string]struct{})
 	db := store.DB()
 	if db == nil {
-		return out
+		return nil
 	}
 	rows, err := db.Query(`SELECT "id" FROM "Comic"`)
 	if err != nil {
-		return out
+		return nil
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err == nil {
-			out[id] = struct{}{}
+		if err := rows.Scan(&id); err != nil {
+			return nil
 		}
+		out[id] = struct{}{}
+	}
+	if rows.Err() != nil {
+		return nil
 	}
 	return out
 }

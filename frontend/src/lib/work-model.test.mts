@@ -209,7 +209,7 @@ assert.deepEqual(
     metadataHostType: "series",
     metadataHostId: "series-2",
   }),
-  { type: "series", id: "series-2" },
+  { type: "work", id: secondWork.id },
 );
 assert.deepEqual(
   getWorkMetadataTarget({
@@ -217,7 +217,7 @@ assert.deepEqual(
     metadataHostType: "comic",
     metadataHostId: "comic_archive",
   }),
-  { type: "comic", id: "comic_archive" },
+  { type: "work", id: work.id },
 );
 
 console.log("work-model tests passed");

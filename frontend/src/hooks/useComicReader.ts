@@ -1,11 +1,14 @@
 "use client";
 
 import { apiPath } from "@/lib/base-path";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import type { ApiComic } from "./useComicTypes";
+import { drivePageUrls } from "@/lib/reader/imagePreload";
 
 interface PagesResponse {
+  compact?: boolean;
   comicId: string;
+  libraryId?: string;
   title: string;
   totalPages: number;
   pages: {
@@ -39,6 +42,7 @@ function normalizeReaderError(message: string) {
 export function useComicPages(comicId: string) {
   const [pages, setPages] = useState<string[]>([]);
   const [chapters, setChapters] = useState<PagesResponse["pages"]>([]);
+  const [library, setLibrary] = useState<{ id: string; libraryId?: string }>();
   const [title, setTitle] = useState("");
   const [isNovel, setIsNovel] = useState(false);
   const [isPdf, setIsPdf] = useState(false);
@@ -65,6 +69,9 @@ export function useComicPages(comicId: string) {
     let cancelled = false;
     let timedOut = false;
 
+    setLibrary(undefined);
+    setPages([]);
+    setChapters([]);
     setLoading(true);
     setError(null);
 
@@ -74,7 +81,8 @@ export function useComicPages(comicId: string) {
       controller.abort();
     }, 120_000); // 120s timeout for large files
 
-    fetch(apiPath(`/api/comics/${comicId}/pages`), { signal: controller.signal })
+    const cloud = comicId.startsWith('c115_');
+    fetch(apiPath(`/api/comics/${encodeURIComponent(comicId)}/pages${cloud ? '?compact=1' : ''}`), { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
           const body = await res.json().catch(() => null);
@@ -85,11 +93,16 @@ export function useComicPages(comicId: string) {
       .then((data: PagesResponse) => {
         if (cancelled) return;
         const nextPages = data.pages || [];
+        if (data.comicId && data.comicId !== comicId) throw new Error('返回的文件与当前漫画不符');
+        const urls = cloud && data.compact
+          ? drivePageUrls(apiPath(`/api/comics/${encodeURIComponent(comicId)}/page/`), data.totalPages)
+          : nextPages.map(p => apiPath(p.url));
+        setLibrary({ id: comicId, libraryId: data.libraryId });
         setTitle(data.title);
         setIsNovel(!!data.isNovel);
         setIsPdf(!!data.isPdf);
         setChapters(nextPages);
-        setPages(nextPages.map((p) => p.url));
+        setPages(urls);
 
         // Only chapter-rule-triggered reloads need position reconciliation.
         // Keep the existing chapter index whenever possible; the toolbar will
@@ -133,7 +146,10 @@ export function useComicPages(comicId: string) {
     };
   }, [comicId, reloadToken]);
 
-  return { pages, chapters, title, isNovel, isPdf, loading, error };
+  const current = library?.id === comicId;
+  return { pages: current ? pages : [], chapters: current ? chapters : [], title: current ? title : '',
+    isNovel: current && isNovel, isPdf: current && isPdf, loading: loading || (!current && !error && !!comicId), error,
+    libraryId: current ? library.libraryId : undefined };
 }
 
 /**
@@ -145,33 +161,37 @@ export function useComicDetail(comicId: string) {
   const [error, setError] = useState<string | null>(null);
   const [statusCode, setStatusCode] = useState<number | null>(null);
 
+  const pending = useRef<AbortController | null>(null);
   const fetchDetail = useCallback(async () => {
     if (!comicId) return;
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
     try {
       setError(null);
       setStatusCode(null);
-      const res = await fetch(apiPath(`/api/comics/${comicId}`));
-      if (res.ok) {
-        const data = await res.json();
-        setComic({
-          ...data,
-          tags: data.tags || [],
-          categories: data.categories || [],
-        });
+      const res = await fetch(apiPath(`/api/comics/${comicId}`), { signal: controller.signal });
+      const data = await res.json().catch(() => null);
+      if (controller.signal.aborted) return;
+      if (res.ok && data) {
+        setComic({ ...data, tags: data.tags || [], categories: data.categories || [] });
       } else {
         setStatusCode(res.status);
-        const body = await res.json().catch(() => null);
-        setError(body?.error || `HTTP ${res.status}`);
+        setError(data?.error || `HTTP ${res.status}`);
       }
     } catch {
-      // ignore network errors
+      // A failed metadata request must not block page rendering.
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, [comicId]);
 
   useEffect(() => {
-    fetchDetail();
+    if (!comicId) return;
+    setLoading(true);
+    setComic(null);
+    void fetchDetail();
+    return () => pending.current?.abort();
   }, [fetchDetail]);
 
   return { comic, loading, error, statusCode, refetch: fetchDetail };

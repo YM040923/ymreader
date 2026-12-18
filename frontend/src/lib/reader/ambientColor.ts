@@ -134,5 +134,7 @@ export function extractAmbientColors(imageUrl: string): Promise<AmbientColors> {
  */
 export function getCoverImageUrl(comicId: string, coverUrl?: string): string | null {
   if (coverUrl) return coverUrl;
+  // A 115 resume must never open the first page just to sample a background.
+  if (comicId.startsWith('c115_')) return null;
   return apiPath(`/api/comics/${comicId}/page/0`);
 }

@@ -6,8 +6,14 @@ export interface WorkUnit {
   comicId: string;
   title: string;
   displayLabel: string;
+  supplement?: boolean;
   relativePath?: string;
   internalPath?: string;
+  format?: string;
+  fileSize?: number;
+  copies?: number; // 此版本内容相同的文件总份数，仅多份时返回
+  editions?: WorkUnit[];
+  editionMode?: ComicEdition["editionMode"];
   startPage: number;
   pageCount: number;
   sortIndex: number;
@@ -30,6 +36,8 @@ export interface Work {
   coverComicId: string;
   coverUrl?: string;
   itemCount: number;
+  fileCount?: number;
+  formats?: string[];
   completedItemCount?: number;
   pageCount: number;
   fileSize: number;
@@ -59,8 +67,39 @@ export interface Work {
   continueComicId?: string;
   continuePage?: number;
   continueUnitId?: string;
+  recallPages?: number[];
   units: WorkUnit[];
 }
+
+export interface ComicLocation {
+  comicId: string;
+  libraryId: string;
+  relativePath: string;
+  directory: string;
+  absolutePath?: string;
+  exists: boolean;
+  isFolder: boolean;
+  canDownload: boolean;
+}
+
+export interface ComicEdition {
+  id: string;
+  libraryId: string;
+  title: string;
+  relativePath: string;
+  format: string;
+  type: string;
+  fileSize: number;
+  pageCount: number;
+  lastReadPage: number;
+  lastReadAt?: string | null;
+  coverUrl: string;
+  workId?: string;
+  unitId?: string;
+  editionMode?: "auto" | "separate" | "bound";
+}
+
+export type EditionAction = "bind" | "split" | "auto";
 
 export interface WorkQueryOptions {
   search?: string;
@@ -77,6 +116,8 @@ export interface WorkQueryOptions {
   sortOrder?: string;
   page?: number;
   pageSize?: number;
+  cursor?: string;
+  excludeWorkId?: string;
 }
 
 export interface WorkListResponse {
@@ -85,6 +126,8 @@ export interface WorkListResponse {
   page: number;
   pageSize: number;
   totalPages: number;
+  nextCursor?: string;
+  cursorAccepted?: boolean;
 }
 
 export type WorkComicState = Pick<

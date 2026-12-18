@@ -1,5 +1,6 @@
 import { apiClient } from "@/lib/apiClient";
 import { getWorkMetadataTarget } from "@/lib/work-model";
+import { batchWorkOperation } from "@/api/works";
 import type { Work } from "@/types/work";
 
 export interface WorkMetadataUpdate {
@@ -25,9 +26,7 @@ export async function updateWorkMetadata(work: Work, metadata: WorkMetadataUpdat
 export async function toggleWorkFavorite(work: Work): Promise<boolean | null> {
   if (!work.id) return null;
   const next = !work.isFavorite;
-  await apiClient.put(`/api/works/${encodeURIComponent(work.id)}/favorite`, {
-    isFavorite: next,
-  });
+  await batchWorkOperation(next ? "favorite" : "unfavorite", [work], { isFavorite: next });
   return next;
 }
 

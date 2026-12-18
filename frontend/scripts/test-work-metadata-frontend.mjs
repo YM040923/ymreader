@@ -40,8 +40,8 @@ assert.match(
 );
 assert.match(
   batchActions,
-  /apiPath\("\/api\/metadata\/batch-selected"\)/,
-  "the shared metadata task must use batch-selected",
+  /apiPath\(`\/api\/metadata\/batch-library\/\$\{encodeURIComponent\(libraryId\)\}`\)/,
+  "the shared metadata task must target a single, encoded library ID",
 );
 assert.match(
   libraryPanel,

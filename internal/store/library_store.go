@@ -3,10 +3,9 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
-
-	"path/filepath"
 
 	"github.com/nowen-reader/nowen-reader/internal/model"
 )
@@ -14,6 +13,40 @@ import (
 // ============================================================
 // Library CRUD Operations
 // ============================================================
+
+// A partial reorder must never overwrite scan state, paths or a newly added library.
+func ReorderLibraries(ids []string) (bool, error) {
+	tx, err := writeDB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow(`SELECT count(*) FROM Library`).Scan(&count); err != nil {
+		return false, err
+	}
+	if count != len(ids) || count == 0 {
+		return false, nil
+	}
+	seen := make(map[string]bool, count)
+	for i, id := range ids {
+		if id == "" || seen[id] {
+			return false, nil
+		}
+		seen[id] = true
+		result, err := tx.Exec(`UPDATE Library SET sortOrder=? WHERE id=?`, i, id)
+		if err != nil {
+			return false, err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // GetAllLibraries 获取所有书库
 func GetAllLibraries() ([]model.Library, error) {
@@ -32,41 +65,59 @@ func GetAllLibraries() ([]model.Library, error) {
 		}
 		lib.CreatedAt = createdAt
 		lib.UpdatedAt = updatedAt
-		// 填充 rootPaths（主路径 + 额外路径）
-		extraPaths, err := GetLibraryRootPaths(lib.ID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get root paths for library %s: %w", lib.ID, err)
-		}
-		lib.RootPaths = append([]string{lib.RootPath}, extraPaths...)
+		lib.RootPaths = []string{lib.RootPath}
 		libraries = append(libraries, lib)
 	}
-	return libraries, nil
+	if err := rows.Err(); err != nil || len(libraries) == 0 {
+		return nil, err
+	}
+	paths, err := db.Query(`SELECT "libraryId", "rootPath" FROM "library_root_paths" ORDER BY "id"`)
+	if err != nil {
+		return nil, err
+	}
+	defer paths.Close()
+	byID := make(map[string]*model.Library, len(libraries))
+	for i := range libraries {
+		byID[libraries[i].ID] = &libraries[i]
+	}
+	for paths.Next() {
+		var id, path string
+		if err := paths.Scan(&id, &path); err != nil {
+			return nil, err
+		}
+		if lib := byID[id]; lib != nil {
+			lib.RootPaths = append(lib.RootPaths, path)
+		}
+	}
+	return libraries, paths.Err()
+}
+
+// HasDrive115Root must run before filepath.Clean collapses the URI's double slash.
+func HasDrive115Root(paths ...string) bool {
+	for _, path := range paths {
+		if IsDrive115Root(strings.ToLower(strings.TrimSpace(path))) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsLocalLibrary rejects the entire root set, even if a stale scan flag is on.
+func IsLocalLibrary(lib model.Library) bool {
+	return !IsDrive115Library(lib.ID) && !HasDrive115Root(lib.RootPath) && !HasDrive115Root(lib.RootPaths...)
 }
 
 // GetScannableLibraries 获取所有启用且允许扫描的书库
 func GetScannableLibraries() ([]model.Library, error) {
-	rows, err := db.Query(`SELECT "id", "name", "type", "rootPath", "enabled", "sortOrder", COALESCE("defaultAccess", "private"), "lastScanAt", "lastScanAdded", "lastScanTotal", "scanEnabled", "createdAt", "updatedAt" FROM "Library" WHERE "enabled" = 1 AND "scanEnabled" = 1 ORDER BY "sortOrder", "name"`)
+	all, err := GetAllLibraries()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var libraries []model.Library
-	for rows.Next() {
-		var lib model.Library
-		var createdAt, updatedAt time.Time
-		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &lib.RootPath, &lib.Enabled, &lib.SortOrder, &lib.DefaultAccess, &lib.LastScanAt, &lib.LastScanAdded, &lib.LastScanTotal, &lib.ScanEnabled, &createdAt, &updatedAt); err != nil {
-			continue
+	libraries := all[:0]
+	for _, lib := range all {
+		if lib.Enabled && lib.ScanEnabled && IsLocalLibrary(lib) {
+			libraries = append(libraries, lib)
 		}
-		lib.CreatedAt = createdAt
-		lib.UpdatedAt = updatedAt
-		// 填充 rootPaths（主路径 + 额外路径）
-		extraPaths, err := GetLibraryRootPaths(lib.ID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get root paths for library %s: %w", lib.ID, err)
-		}
-		lib.RootPaths = append([]string{lib.RootPath}, extraPaths...)
-		libraries = append(libraries, lib)
 	}
 	return libraries, nil
 }
@@ -100,6 +151,14 @@ func CreateLibrary(lib *model.Library) error {
 	if lib.ID == "" {
 		lib.ID = fmt.Sprintf("lib_%d", time.Now().UnixNano())
 	}
+	if IsDrive115Library(lib.ID) {
+		if !IsDrive115Root(lib.RootPath) || len(lib.RootPaths) > 1 || (len(lib.RootPaths) == 1 && lib.RootPaths[0] != lib.RootPath) {
+			return fmt.Errorf("115 书库必须使用唯一的云端根路径")
+		}
+		lib.DefaultAccess, lib.ScanEnabled = "private", false
+	} else if !IsLocalLibrary(*lib) {
+		return fmt.Errorf("ym115:// 是 115 书库保留路径")
+	}
 	now := time.Now().UTC()
 	lib.CreatedAt = now
 	lib.UpdatedAt = now
@@ -121,6 +180,24 @@ func CreateLibrary(lib *model.Library) error {
 // UpdateLibrary 更新书库信息
 func UpdateLibrary(lib *model.Library) error {
 	lib.UpdatedAt = time.Now().UTC()
+	if IsDrive115Library(lib.ID) {
+		if lib.ScanEnabled || (lib.RootPaths != nil && (len(lib.RootPaths) != 1 || lib.RootPaths[0] != lib.RootPath)) {
+			return fmt.Errorf("115 书库不能修改路径或开启自动扫描")
+		}
+		// Do not overwrite cloud sync statistics or rewrite the URI on an admin edit.
+		result, err := db.Exec(`UPDATE "Library" SET "name"=?, "enabled"=?, "sortOrder"=?, "defaultAccess"=?, "scanEnabled"=0, "updatedAt"=?
+			WHERE "id"=? AND "type"=? AND "rootPath"=?`, lib.Name, lib.Enabled, lib.SortOrder, lib.DefaultAccess, lib.UpdatedAt, lib.ID, lib.Type, lib.RootPath)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("115 书库不存在或路径、类型已更改")
+		}
+		return nil
+	}
+	if !IsLocalLibrary(*lib) {
+		return fmt.Errorf("ym115:// 是 115 书库保留路径")
+	}
 	_, err := db.Exec(`UPDATE "Library" SET "name" = ?, "type" = ?, "rootPath" = ?, "enabled" = ?, "sortOrder" = ?, "defaultAccess" = ?, "lastScanAt" = ?, "lastScanAdded" = ?, "lastScanTotal" = ?, "scanEnabled" = ?, "updatedAt" = ?
 		WHERE "id" = ?`,
 		lib.Name, lib.Type, lib.RootPath, lib.Enabled, lib.SortOrder, lib.DefaultAccess, lib.LastScanAt, lib.LastScanAdded, lib.LastScanTotal, lib.ScanEnabled, lib.UpdatedAt, lib.ID)
@@ -165,6 +242,15 @@ func GetLibraryRootPaths(libraryID string) ([]string, error) {
 // 注意：此函数只管理 library_root_paths 表，不修改主路径 rootPath
 // 主路径由 Library.rootPath 列单独管理，不存储在 library_root_paths 表中
 func SetLibraryRootPaths(libraryID string, paths []string, mainRootPath string) error {
+	if IsDrive115Library(libraryID) {
+		if !IsDrive115Root(mainRootPath) || len(paths) > 1 || (len(paths) == 1 && paths[0] != mainRootPath) {
+			return fmt.Errorf("115 书库不支持额外根路径")
+		}
+		return nil
+	}
+	if HasDrive115Root(mainRootPath) || HasDrive115Root(paths...) {
+		return fmt.Errorf("ym115:// 是 115 书库保留路径")
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -219,11 +305,17 @@ func DeleteLibrary(id string) error {
 // 用于扫描器自动为每个扫描目录创建对应的书库。
 // 查找时同时检查主路径 rootPath 和关联表 library_root_paths。
 func FindOrCreateLibrary(rootPath string, libType string) (*model.Library, error) {
+	if HasDrive115Root(rootPath) {
+		return nil, fmt.Errorf("ym115:// 是 115 书库保留路径")
+	}
 	// 先按主路径 rootPath 查找
 	var lib model.Library
 	err := db.QueryRow(`SELECT "id", "name", "type", "rootPath", "enabled", "sortOrder", COALESCE("defaultAccess", "private"), "lastScanAt", "lastScanAdded", "lastScanTotal", "scanEnabled", "createdAt", "updatedAt" FROM "Library" WHERE "rootPath" = ?`, rootPath).Scan(
 		&lib.ID, &lib.Name, &lib.Type, &lib.RootPath, &lib.Enabled, &lib.SortOrder, &lib.DefaultAccess, &lib.LastScanAt, &lib.LastScanAdded, &lib.LastScanTotal, &lib.ScanEnabled, &lib.CreatedAt, &lib.UpdatedAt)
 	if err == nil {
+		if !IsLocalLibrary(lib) {
+			return nil, fmt.Errorf("115 书库不支持本地扫描")
+		}
 		return &lib, nil
 	}
 	if err != sql.ErrNoRows {
@@ -234,8 +326,11 @@ func FindOrCreateLibrary(rootPath string, libType string) (*model.Library, error
 	var libraryID string
 	err = db.QueryRow(`SELECT "libraryId" FROM "library_root_paths" WHERE "rootPath" = ?`, rootPath).Scan(&libraryID)
 	if err == nil {
-		// 找到了，获取完整的 library 信息
-		return GetLibraryByID(libraryID)
+		found, err := GetLibraryByID(libraryID)
+		if err == nil && found != nil && !IsLocalLibrary(*found) {
+			return nil, fmt.Errorf("115 书库不支持本地扫描")
+		}
+		return found, err
 	}
 	if err != sql.ErrNoRows {
 		return nil, err
@@ -662,50 +757,14 @@ func GetLibraryComicCount(libraryID string) (int, error) {
 	return count, err
 }
 
-// GetLibraryWorkCounts separates the logical works users see from the
-// physical Comic rows used to store chapters, volumes and source files.
+// GetLibraryWorkCounts returns visible comic works and physical units/files.
 func GetLibraryWorkCounts(libraryID string) (workCount int, unitCount int, fileCount int, err error) {
-	if LogicalWorkPersistenceAvailable() {
-		err = db.QueryRow(`
-			SELECT COUNT(*)
-			FROM "LogicalWork"
-			WHERE "libraryId" = ? AND "contentType" = 'comic' AND "missingSince" IS NULL
-		`, libraryID).Scan(&workCount)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-	}
-	err = db.QueryRow(`
-		SELECT COUNT(*)
-		FROM "Comic"
-		WHERE "libraryId" = ? AND ("contentType" = 'comic' OR "type" = 'comic')
-	`, libraryID).Scan(&unitCount)
+	counts, err := GetLibraryCounts(map[string]string{libraryID: "comic"})
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	fileCount = unitCount
-	if workCount == 0 && unitCount > 0 {
-		// Old databases may not have persisted LogicalWork rows yet. Count the
-		// top-level relative-path roots so chapter files under one folder still
-		// represent one visible work while standalone archives remain distinct.
-		err = db.QueryRow(`
-			WITH normalized AS (
-				SELECT TRIM(REPLACE(COALESCE(NULLIF("relativePath", ''), "filename"), '\', '/'), '/') AS path
-				FROM "Comic"
-				WHERE "libraryId" = ? AND ("contentType" = 'comic' OR "type" = 'comic')
-			)
-			SELECT COUNT(DISTINCT CASE
-				WHEN INSTR(path, '/') > 0 THEN SUBSTR(path, 1, INSTR(path, '/') - 1)
-				ELSE path
-			END)
-			FROM normalized
-			WHERE path != ''
-		`, libraryID).Scan(&workCount)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-	}
-	return workCount, unitCount, fileCount, nil
+	c := counts[libraryID]
+	return c.WorkCount, c.UnitCount, c.FileCount, nil
 }
 
 // CountNovelsByLibraryID returns the number of novels (contentType=novel) in a library.
@@ -755,48 +814,41 @@ func GetAccessibleLibrariesWithCount(userID string) ([]AccessibleLibrary, error)
 		return []AccessibleLibrary{}, nil
 	}
 
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	in := strings.Join(placeholders, ",")
-
-	rows, err := db.Query(`SELECT "id", "name", "type", "enabled", COALESCE("defaultAccess", "private") FROM "Library" WHERE "id" IN (`+in+`) ORDER BY "sortOrder", "name"`, args...)
+	args := append([]any{userID, userID, userID}, anyStrings(ids)...)
+	rows, err := db.Query(`SELECT "id", "name", "type", "enabled", COALESCE("defaultAccess", 'private'),
+		EXISTS(SELECT 1 FROM "User" WHERE "id" = ? AND "role" = 'admin')
+		OR "id" IN (SELECT "libraryId" FROM "UserLibraryAccess" WHERE "userId" = ? AND "canManage" = 1)
+		OR "id" IN (SELECT gla."libraryId" FROM "GroupLibraryAccess" gla
+			JOIN "UserGroupMember" ugm ON ugm."groupId" = gla."groupId"
+			WHERE ugm."userId" = ? AND gla."canManage" = 1)
+		FROM "Library" WHERE "enabled" = 1 AND "id" IN (`+placeholders(len(ids))+`) ORDER BY "sortOrder", "name"`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var result []AccessibleLibrary
+	result := make([]AccessibleLibrary, 0, len(ids))
+	types := make(map[string]string, len(ids))
 	for rows.Next() {
 		var lib AccessibleLibrary
-		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &lib.Enabled, &lib.DefaultAccess); err != nil {
-			continue
+		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &lib.Enabled, &lib.DefaultAccess, &lib.CanManage); err != nil {
+			return nil, err
 		}
-		workCount, unitCount, fileCount, countErr := GetLibraryWorkCounts(lib.ID)
-		if countErr != nil {
-			return nil, countErr
-		}
-		if lib.Type == "novel" {
-			workCount, countErr = GetLibraryComicCount(lib.ID)
-			if countErr != nil {
-				return nil, countErr
-			}
-			unitCount = workCount
-			fileCount = workCount
-		}
-		// comicCount remains a backward-compatible alias for visible Works.
-		lib.ComicCount = workCount
-		lib.WorkCount = workCount
-		lib.UnitCount = unitCount
-		lib.FileCount = fileCount
-		lib.CanManage, _ = UserCanManageLibrary(userID, lib.ID)
+		types[lib.ID] = lib.Type
 		result = append(result, lib)
 	}
-	if result == nil {
-		return []AccessibleLibrary{}, nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return result, rows.Err()
+	counts, err := GetLibraryCounts(types)
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		lib := &result[i]
+		c := counts[lib.ID]
+		lib.ComicCount, lib.WorkCount = c.ComicCount, c.WorkCount
+		lib.UnitCount, lib.FileCount = c.UnitCount, c.FileCount
+	}
+	return result, nil
 }

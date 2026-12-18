@@ -2,10 +2,34 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/nowen-reader/nowen-reader/internal/archive"
+	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/workmodel"
 )
+
+func TestBuildLogicalWorkCoverURLUsesVersionedShelfRoute(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
+	const id = "shelf-work"
+	base := config.JoinBasePath("/api/works/shelf-work/cover")
+	if got := BuildLogicalWorkCoverURL(id); got != base {
+		t.Fatalf("uncached cover URL = %q, want %q", got, base)
+	}
+	name := archive.WorkCoverCacheName(id)
+	if err := archive.SaveThumbnail(name, []byte("cached-cover")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := archive.StatThumbnail(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%s?v=%d", base, info.ModTime().UnixNano())
+	if got := BuildLogicalWorkCoverURL(id); got != want {
+		t.Fatalf("cached cover URL = %q, want %q", got, want)
+	}
+}
 
 func TestLogicalWorkMigrationCreatesPersistentWorkTables(t *testing.T) {
 	setupTestDB(t)

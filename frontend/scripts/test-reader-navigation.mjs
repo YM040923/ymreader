@@ -16,7 +16,9 @@ const types = readFileSync(
 
 assert.match(toolbar, /上一话/);
 assert.match(toolbar, /下一话/);
-assert.match(toolbar, /目录/);
+const zh = readFileSync(new URL('../src/lib/i18n/locales/zh-CN.ts', import.meta.url), 'utf8');
+assert.match(toolbar, /onClick=\{onShowChapters\} title=\{t\.reader\.toc\}/);
+assert.match(zh, /toc:\s*"目录"/);
 assert.match(toolbar, /连续阅读/);
 assert.match(toolbar, /readerOptions\.rtl/);
 assert.match(toolbar, /readerOptions\.ltr/);

@@ -4,9 +4,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -16,9 +16,7 @@ import (
 const orphanCacheMinAge = 24 * time.Hour
 
 func protectedCacheOwner(id string) bool {
-	return strings.HasPrefix(id, "work_") ||
-		strings.HasPrefix(id, "group_") ||
-		strings.HasPrefix(id, "series_")
+	return archive.ProtectedThumbnailOwner(id)
 }
 
 // cleanupOrphanContentCaches removes disk caches whose owning Comic row no
@@ -45,42 +43,18 @@ func cleanupOrphanContentCaches() {
 }
 
 func cleanupOrphanThumbnails(valid map[string]struct{}) int {
-	entries, err := os.ReadDir(config.GetThumbnailsDir())
-	if err != nil {
+	if valid == nil {
 		return 0
 	}
-
-	removed := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, statErr := entry.Info()
-		if statErr != nil || time.Since(info.ModTime()) < orphanCacheMinAge {
-			continue
-		}
-		ownerID := thumbnailCacheOwnerID(entry.Name())
-		if ownerID == "" || protectedCacheOwner(ownerID) {
-			continue
-		}
-		if _, ok := valid[ownerID]; ok {
-			continue
-		}
-		if os.Remove(filepath.Join(config.GetThumbnailsDir(), entry.Name())) == nil {
-			removed++
-		}
-	}
+	removed, _ := archive.RemoveComicThumbnails(func(owner string, info os.FileInfo) bool {
+		_, exists := valid[owner]
+		return !exists && time.Since(info.ModTime()) >= orphanCacheMinAge
+	})
 	return removed
 }
 
-// Thumbnail cache files are named <contentID>_<width>x<height>.webp. Using
-// LastIndex keeps this compatible even if a future content ID contains '_'.
 func thumbnailCacheOwnerID(name string) string {
-	idx := strings.LastIndex(name, "_")
-	if idx <= 0 {
-		return ""
-	}
-	return name[:idx]
+	return archive.ThumbnailOwner(name)
 }
 
 func cleanupOrphanPageCaches(valid map[string]struct{}) int {

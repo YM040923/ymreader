@@ -75,15 +75,7 @@ func ApplyManualWorkMemberships(
 			work.ItemCount = 0
 			continue
 		}
-		sort.SliceStable(units, func(i, j int) bool {
-			if units[i].DisplayLabel != units[j].DisplayLabel {
-				return NaturalLess(units[i].DisplayLabel, units[j].DisplayLabel)
-			}
-			if units[i].StartPage != units[j].StartPage {
-				return units[i].StartPage < units[j].StartPage
-			}
-			return units[i].ID < units[j].ID
-		})
+		sortWorkUnits(units, work.Title)
 
 		comicIDs := make(map[string]struct{}, len(units))
 		totalPages := 0

@@ -3,16 +3,14 @@ package service
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
-
-// ============================================================
-// Bangumi API (free, no key)
-// ============================================================
 
 const bangumiAPI = "https://api.bgm.tv"
 
@@ -20,239 +18,219 @@ func SearchBangumi(query, lang string) []ComicMetadata {
 	return searchBangumiWithType(query, lang, 1, "bangumi")
 }
 
-// SearchBangumiNovel searches Bangumi for novels (type=2).
 func SearchBangumiNovel(query, lang string) []ComicMetadata {
 	return searchBangumiWithType(query, lang, 2, "bangumi_novel")
+}
+
+type bangumiTag struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// Search and v0 detail expose different subsets of this subject. Only combine
+// responses for the same subject, never two search hits with the same name.
+type bangumiSubject struct {
+	ID       int          `json:"id"`
+	Name     string       `json:"name"`
+	NameCN   string       `json:"name_cn"`
+	Summary  string       `json:"summary"`
+	Date     string       `json:"date"`
+	AirDate  string       `json:"air_date"`
+	Platform string       `json:"platform"`
+	Tags     []bangumiTag `json:"tags"`
+	MetaTags []string     `json:"meta_tags"`
+	Infobox  []struct {
+		Key   string `json:"key"`
+		Value any    `json:"value"`
+	} `json:"infobox"`
+	Rating struct {
+		Score float64 `json:"score"`
+	} `json:"rating"`
+	Images struct {
+		Large  string `json:"large"`
+		Common string `json:"common"`
+		Medium string `json:"medium"`
+	} `json:"images"`
 }
 
 func searchBangumiWithType(query, lang string, bangumiType int, sourceName string) []ComicMetadata {
 	u := fmt.Sprintf("%s/search/subject/%s?type=%d&responseGroup=large&max_results=10",
 		bangumiAPI, url.PathEscape(query), bangumiType)
-
-	resp, err := httpGet(u, map[string]string{
-		"User-Agent": "NowenReader/1.0",
-		"Accept":     "application/json",
-	}, 15*time.Second)
+	resp, err := httpGet(u, map[string]string{"User-Agent": "NowenReader/1.0", "Accept": "application/json"}, 15*time.Second)
 	if err != nil {
-		log.Printf("[metadata] Bangumi search failed: %v", err)
 		return nil
 	}
 	defer resp.Body.Close()
-
 	var data struct {
-		List []struct {
-			ID      int    `json:"id"`
-			Name    string `json:"name"`
-			NameCN  string `json:"name_cn"`
-			Summary string `json:"summary"`
-			Date    string `json:"date"`
-			Rating  struct {
-				Score float64 `json:"score"`
-			} `json:"rating"`
-			Images struct {
-					Large   string `json:"large"`
-					Common  string `json:"common"`
-					Medium  string `json:"medium"`
-					Small   string `json:"small"`
-					Grid    string `json:"grid"`
-				} `json:"images"`
-			Tags []struct {
-				Name  string `json:"name"`
-				Count int    `json:"count"`
-			} `json:"tags"`
-		} `json:"list"`
+		Results *int             `json:"results"`
+		List    []bangumiSubject `json:"list"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if json.NewDecoder(resp.Body).Decode(&data) != nil || data.List == nil && (data.Results == nil || *data.Results != 0) {
 		return nil
 	}
-
-	isZh := strings.HasPrefix(lang, "zh")
-
-	// 并发获取所有 subject 的详情信息（作者、出版社、语言）
-	type subjectDetail struct {
-		author    string
-		publisher string
-		language  string
-	}
-	details := make([]subjectDetail, len(data.List))
+	results := make([]ComicMetadata, len(data.List))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 5) // 限制最多 5 个并发请求
-
-	for i, s := range data.List {
+	sem := make(chan struct{}, 5)
+	for i, subject := range data.List {
 		wg.Add(1)
-		go func(idx int, subjectID int) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}        // 获取信号量
-			defer func() { <-sem }() // 释放信号量
-			a, p, l := fetchBangumiSubjectDetail(subjectID)
-			details[idx] = subjectDetail{a, p, l}
-		}(i, s.ID)
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = buildBangumiMetadata(subject, fetchBangumiSubjectDetail(subject.ID), lang, sourceName)
+		}()
 	}
 	wg.Wait()
-
-	var results []ComicMetadata
-	for i, s := range data.List {
-		author := details[i].author
-		publisher := details[i].publisher
-		language := details[i].language
-
-		var year *int
-		if s.Date != "" {
-			parts := strings.Split(s.Date, "-")
-			if len(parts) > 0 {
-				var y int
-				if _, err := fmt.Sscanf(parts[0], "%d", &y); err == nil && y > 0 {
-					year = &y
-				}
-			}
-		}
-
-		// Tags → genre (top 8 by count, sorted desc)
-		var tagNames []string
-		type tagItem struct {
-			name  string
-			count int
-		}
-		var sortedTags []tagItem
-		for _, t := range s.Tags {
-			sortedTags = append(sortedTags, tagItem{t.Name, t.Count})
-		}
-		for i := 0; i < len(sortedTags); i++ {
-			for j := i + 1; j < len(sortedTags); j++ {
-				if sortedTags[j].count > sortedTags[i].count {
-					sortedTags[i], sortedTags[j] = sortedTags[j], sortedTags[i]
-				}
-			}
-		}
-		for i, t := range sortedTags {
-			if i >= 8 {
-				break
-			}
-			tagNames = append(tagNames, t.name)
-		}
-
-		title := s.Name
-		if isZh && s.NameCN != "" {
-			title = s.NameCN
-		}
-
-		coverURL := s.Images.Large
-		if coverURL == "" {
-			coverURL = s.Images.Common
-		}
-		if coverURL == "" {
-			coverURL = s.Images.Medium
-		}
-		// Bangumi 返回 http:// URL，强制转为 https:// 避免 HTTPS 环境混合内容阻止
-		coverURL = strings.Replace(coverURL, "http://", "https://", 1)
-
-		results = append(results, ComicMetadata{
-			Title:       title,
-			Author:      author,
-			Publisher:   publisher,
-			Year:        year,
-			Description: s.Summary,
-			Language:    language,
-			Genre:       strings.Join(tagNames, ", "),
-			CoverURL:    coverURL,
-			Source:      sourceName,
-		})
-
-		// Add rating if available (Bangumi score is 0-10)
-		if s.Rating.Score > 0 {
-			score := s.Rating.Score
-			maxScore := 10.0
-			results[len(results)-1].ExternalRating = &score
-			results[len(results)-1].ExternalRatingMax = &maxScore
-			results[len(results)-1].ExternalRatingSource = "bangumi"
-		}
-	}
 	return results
 }
 
-// fetchBangumiSubjectDetail 调用 Bangumi v0 详情 API 获取 infobox 信息。
-// 搜索 API 不返回 infobox，只有详情 API 才有。
-func fetchBangumiSubjectDetail(subjectID int) (author, publisher, language string) {
+func fetchBangumiSubjectDetail(subjectID int) *bangumiSubject {
+	if subjectID <= 0 {
+		return nil
+	}
 	u := fmt.Sprintf("%s/v0/subjects/%d", bangumiAPI, subjectID)
-	resp, err := httpGet(u, map[string]string{
-		"User-Agent": "NowenReader/1.0",
-		"Accept":     "application/json",
-	}, 10*time.Second)
+	resp, err := httpGet(u, map[string]string{"User-Agent": "NowenReader/1.0", "Accept": "application/json"}, 10*time.Second)
 	if err != nil {
-		log.Printf("[metadata] Bangumi subject detail failed for %d: %v", subjectID, err)
-		return
+		return nil
 	}
 	defer resp.Body.Close()
-
-	var detail struct {
-		Infobox []struct {
-			Key   string      `json:"key"`
-			Value interface{} `json:"value"`
-		} `json:"infobox"`
-		Platform string `json:"platform"`
+	var detail bangumiSubject
+	if json.NewDecoder(resp.Body).Decode(&detail) != nil || detail.ID != subjectID {
+		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
-		return
-	}
-
-	// 从 infobox 中提取作者、出版社、语言
-	for _, info := range detail.Infobox {
-		switch info.Key {
-		case "作者", "著者", "作画", "原作", "脚本":
-			if author == "" {
-				author = extractInfoboxValue(info.Value)
-			} else {
-				// 多个作者角色，追加
-				v := extractInfoboxValue(info.Value)
-				if v != "" && !strings.Contains(author, v) {
-					author = author + ", " + v
-				}
-			}
-		case "出版社", "连载杂志", "发行":
-			if publisher == "" {
-				publisher = extractInfoboxValue(info.Value)
-			}
-		case "语言":
-			if language == "" {
-				language = extractInfoboxValue(info.Value)
-			}
-		}
-	}
-
-	// 如果 infobox 中没有语言信息，根据 platform 或默认推断
-	if language == "" && detail.Platform != "" {
-		platLower := strings.ToLower(detail.Platform)
-		if strings.Contains(platLower, "日本") || strings.Contains(platLower, "japan") {
-			language = "ja"
-		} else if strings.Contains(platLower, "中国") || strings.Contains(platLower, "china") {
-			language = "zh"
-		} else if strings.Contains(platLower, "韩国") || strings.Contains(platLower, "korea") {
-			language = "ko"
-		}
-	}
-
-	return
+	return &detail
 }
 
-// extractInfoboxValue 从 Bangumi infobox value 中提取字符串值。
-// infobox value 可能是纯字符串，也可能是 [{"v": "xxx"}, ...] 格式的数组。
-func extractInfoboxValue(value interface{}) string {
+var bangumiDate = regexp.MustCompile(`^([12][0-9]{3})(?:[-./年\s]|$)`)
+
+func bangumiYear(values ...string) *int {
+	for _, value := range values {
+		if m := bangumiDate.FindStringSubmatch(strings.TrimSpace(value)); m != nil {
+			if y, err := strconv.Atoi(m[1]); err == nil && y <= time.Now().Year()+1 {
+				return &y
+			}
+		}
+	}
+	return nil
+}
+
+func buildBangumiMetadata(s bangumiSubject, detail *bangumiSubject, lang, source string) ComicMetadata {
+	m := ComicMetadata{Source: source, providerID: strconv.Itoa(s.ID)}
+	if detail == nil || detail.ID != s.ID {
+		m.detailUnavailable = true
+		detail = &bangumiSubject{}
+	}
+	m.Title = firstNonEmpty(s.Name, detail.Name, s.NameCN, detail.NameCN)
+	if strings.HasPrefix(lang, "zh") {
+		m.Title = firstNonEmpty(s.NameCN, detail.NameCN, m.Title)
+	}
+	m.Aliases = uniqueNonEmptyStrings([]string{s.Name, s.NameCN, detail.Name, detail.NameCN})
+	m.Description = firstNonEmpty(s.Summary, detail.Summary)
+	m.CoverURL = strings.Replace(firstNonEmpty(s.Images.Large, s.Images.Common, s.Images.Medium, detail.Images.Large), "http://", "https://", 1)
+	var authors, published, serialized []string
+	for _, info := range detail.Infobox {
+		value := extractInfoboxValue(info.Value)
+		switch info.Key {
+		case "作者", "著者", "作画", "原作", "脚本", "绘者", "漫画":
+			authors = append(authors, strings.Split(value, ", ")...)
+		case "出版社", "连载杂志", "发行":
+			m.Publisher = firstNonEmpty(m.Publisher, value)
+		case "语言":
+			m.Language = firstNonEmpty(m.Language, value)
+		case "开始", "连载开始", "开始连载", "首发":
+			serialized = append(serialized, value)
+		case "发售日", "出版日期", "发行日期", "出版年":
+			published = append(published, value)
+		case "别名", "其他名称":
+			m.Aliases = append(m.Aliases, strings.Split(value, ", ")...)
+		}
+	}
+	m.Author = strings.Join(uniqueNonEmptyStrings(authors), ", ")
+	m.Year = bangumiYear(serialized...)
+	if m.Year == nil {
+		m.Year = bangumiYear(s.Date, detail.Date, s.AirDate, detail.AirDate)
+	}
+	if m.Year == nil {
+		m.Year = bangumiYear(published...)
+	}
+	if m.Language == "" {
+		platform := strings.ToLower(detail.Platform)
+		switch {
+		case strings.Contains(platform, "日本"), strings.Contains(platform, "japan"):
+			m.Language = "ja"
+		case strings.Contains(platform, "中国"), strings.Contains(platform, "china"):
+			m.Language = "zh"
+		case strings.Contains(platform, "韩国"), strings.Contains(platform, "korea"):
+			m.Language = "ko"
+		}
+	}
+	platform := matchWidth(firstNonEmpty(detail.Platform, s.Platform))
+	switch platform {
+	case "小说", "轻小说", "novel", "light novel", "小説", "ライトノベル", "画集", "画册", "设定集", "イラスト集", "artbook":
+		m.otherMedium = source == "bangumi"
+	}
+	tags := append(append([]bangumiTag(nil), s.Tags...), detail.Tags...)
+	for _, names := range [][]string{s.MetaTags, detail.MetaTags} {
+		for _, name := range names {
+			tags = append(tags, bangumiTag{Name: name})
+		}
+	}
+	sort.SliceStable(tags, func(i, j int) bool { return tags[i].Count > tags[j].Count })
+	var genres, extra []string
+	for _, t := range tags {
+		name := strings.TrimSpace(t.Name)
+		if name == "" || bangumiYear(name) != nil || sameCredits(matchAuthor(name), matchAuthor(m.Author)) || name == m.Publisher {
+			continue
+		}
+		switch matchWidth(name) {
+		case "漫画", "日本", "中国", "韩国", "日漫", "国漫", "小说", "已完结", "完结", "连载中", "连载", "manga":
+			continue
+		}
+		genre := TranslateGenre(name, lang)
+		if _, known := genreENtoZH[strings.ToLower(name)]; known || isBangumiGenre(name) {
+			genres = append(genres, genre)
+		} else {
+			extra = append(extra, name)
+		}
+	}
+	genres, extra = uniqueNonEmptyStrings(genres), uniqueNonEmptyStrings(extra)
+	m.Genre = strings.Join(genres[:min(8, len(genres))], ", ")
+	m.ExtraTags = strings.Join(extra[:min(8, len(extra))], ", ")
+	if score := s.Rating.Score; score > 0 {
+		maxScore := 10.0
+		m.ExternalRating, m.ExternalRatingMax, m.ExternalRatingSource = &score, &maxScore, "bangumi"
+	}
+	return m
+}
+
+func isBangumiGenre(name string) bool {
+	key := matchWidth(name)
+	switch key {
+	case "搞笑", "治愈", "战斗", "热血", "青春", "轻松", "纯爱", "百合", "推理", "美食", "古风", "奇幻冒险", "恋爱喜剧", "恋爱漫画", "科幻", "少年漫画", "少女漫画", "青年漫画":
+		return true
+	}
+	for _, translated := range genreENtoZH {
+		if translated == key {
+			return true
+		}
+	}
+	return false
+}
+
+func extractInfoboxValue(value any) string {
 	switch v := value.(type) {
 	case string:
 		return strings.TrimSpace(v)
-	case []interface{}:
+	case []any:
 		var names []string
 		for _, item := range v {
-			if m, ok := item.(map[string]interface{}); ok {
-				if vv, ok := m["v"].(string); ok {
-					vv = strings.TrimSpace(vv)
-					if vv != "" {
-						names = append(names, vv)
-					}
+			if m, ok := item.(map[string]any); ok {
+				if text, ok := m["v"].(string); ok {
+					names = append(names, text)
 				}
 			}
 		}
-		return strings.Join(names, ", ")
+		return strings.Join(uniqueNonEmptyStrings(names), ", ")
 	}
 	return ""
 }

@@ -16,6 +16,7 @@ func registerComicRoutes(api *gin.RouterGroup) {
 	catalogRead.Use(middleware.AuthRequired())
 	{
 		catalogRead.GET("/items", reconcileOwnershipBeforeList(), catalog.ListItems)
+		catalogRead.GET("/files", listShelfFiles)
 	}
 
 	// TXT novel chapter rules — readable by authenticated users so every client
@@ -64,6 +65,13 @@ func registerComicRoutes(api *gin.RouterGroup) {
 	comicByID.Use(middleware.AuthRequired())
 	{
 		comicByID.GET("", comic.GetComic)
+		comicByID.GET("/location", fileLocation)
+		comicByID.GET("/reading-work", fileReadingWork)
+		comicByID.GET("/download", downloadShelfFile)
+		comicByID.GET("/editions", listFileEditions)
+		comicByID.POST("/editions/bind", changeFileEditions)
+		comicByID.POST("/editions/split", changeFileEditions)
+		comicByID.POST("/editions/auto", changeFileEditions)
 		comicByID.GET("/chapter-rule", chapterRules.GetComicRule)
 	}
 
@@ -85,6 +93,7 @@ func registerComicRoutes(api *gin.RouterGroup) {
 		// Metadata editing
 		comicByIDWrite.PUT("/metadata", comic.UpdateMetadata)
 		comicByIDWrite.PUT("/chapter-rule", chapterRules.SetComicRule)
+		comicByIDWrite.POST("/refresh-file", comic.RefreshFile)
 
 		// Delete comic
 		comicByIDWrite.DELETE("", recordOnlySingleDeleteGuard(), comic.DeleteComic)
@@ -114,6 +123,7 @@ func registerComicRoutes(api *gin.RouterGroup) {
 
 	comicByID.GET("/pages", img.GetPagesConfigured)
 	comicByID.GET("/thumbnail", img.GetThumbnail)
+	comicByIDAuth.POST("/drive-cover", cacheDriveCover)
 	comicByIDWrite.POST("/cover", img.UpdateCover)
 
 	// Resource serving — require auth (registered on a dedicated group)
@@ -124,6 +134,7 @@ func registerComicRoutes(api *gin.RouterGroup) {
 		imgRead.GET("/pdf", img.GetPdfFile)
 		imgRead.GET("/pdf-range", img.GetPdfRangeFile)
 		imgRead.GET("/chapter/:chapterIndex", img.GetChapterContentConfigured)
+		imgRead.GET("/search", img.SearchNovel)
 		imgRead.GET("/epub-resource/*resourcePath", img.GetEpubResource)
 		imgRead.GET("/embedded-images", img.GetEmbeddedImages)
 		imgRead.GET("/embedded-image/:index", img.GetEmbeddedImage)

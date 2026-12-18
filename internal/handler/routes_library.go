@@ -16,6 +16,7 @@ func registerLibraryRoutes(api *gin.RouterGroup) {
 	{
 		libraryGroup.GET("", reconcileOwnershipBeforeList(), library.ListLibraries)
 		libraryGroup.POST("", library.CreateLibrary)
+		libraryGroup.PUT("/order", library.ReorderLibraries)
 		libraryGroup.GET("/ownership-preview", library.OwnershipPreview)
 		libraryGroup.POST("/ownership-reconcile", library.ReconcileOwnership)
 		libraryGroup.PUT("/:id", library.UpdateLibrary)
@@ -23,6 +24,11 @@ func registerLibraryRoutes(api *gin.RouterGroup) {
 		libraryGroup.POST("/:id/scan", reconcileOwnershipAfterScan(), library.ScanLibrary)
 		libraryGroup.POST("/:id/scrape", middleware.ScraperRequired(), library.ScrapeLibrary)
 		libraryGroup.POST("/:id/delete-preview", library.DeletePreview)
+		libraryGroup.GET("/layout-snapshots", listLibrarySnapshots)
+		libraryGroup.GET("/:id/layout", getLibraryLayout)
+		libraryGroup.POST("/:id/layout/preview", previewLibraryLayout)
+		libraryGroup.POST("/:id/layout/apply", applyLibraryLayout)
+		libraryGroup.GET("/:id/layout/snapshots/:snapshotId", exportLibraryLayout)
 	}
 
 	// Accessible libraries for the current user (any logged-in user)

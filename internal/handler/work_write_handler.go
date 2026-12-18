@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -170,7 +171,27 @@ func (h *WorkHandler) UpdateCover(c *gin.Context) {
 		writeWorkMutationError(c, err)
 		return
 	}
+	switch target.MetadataHostType {
+	case "work":
+		archive.ClearWorkCoverCache(target.MetadataHostID)
+	case "series":
+		archive.ClearSeriesCoverCache(target.MetadataHostID)
+	default:
+		if strings.TrimSpace(body.URL) != "" {
+			archive.ClearThumbnailCache(target.MetadataHostID)
+		}
+	}
 	completeWorkMutation(c, gin.H{"success": true})
+}
+
+func allowWorkDelete(c *gin.Context, targets []workWriteTarget, ids []string) bool {
+	for _, target := range targets {
+		if store.IsDrive115Library(target.Work.LibraryID) {
+			c.JSON(http.StatusForbidden, gin.H{"error": service.ErrDrive115ReadOnly.Error()})
+			return false
+		}
+	}
+	return allowLocalDelete(c, ids)
 }
 
 func (h *WorkHandler) Delete(c *gin.Context) {
@@ -178,7 +199,10 @@ func (h *WorkHandler) Delete(c *gin.Context) {
 	if !ok {
 		return
 	}
-	deleted, err := store.DeleteWorkComics(targets[0].ComicIDs)
+	if !allowWorkDelete(c, targets, targets[0].ComicIDs) {
+		return
+	}
+	deleted, err := store.DeleteWorkComics(targets[0].ComicIDs, []string{targets[0].Work.ID})
 	if err != nil {
 		writeWorkMutationError(c, err)
 		return
@@ -220,24 +244,6 @@ func (h *WorkHandler) Batch(c *gin.Context) {
 	for _, target := range targets {
 		targetWorkIDs = append(targetWorkIDs, target.Work.ID)
 	}
-	var deleteFileTargets []service.ComicFileTarget
-	var deleteFileWarnings, deleteFileErrors []string
-	if body.Action == "delete" && body.DeleteFiles {
-		spansDirectories, spanErr := service.ManualWorkDeleteSpansDirectories(comicIDs)
-		if spanErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to check delete scope"})
-			return
-		}
-		if spansDirectories && !body.ConfirmExpandedDelete {
-			c.JSON(http.StatusConflict, gin.H{
-				"error": "Selected manual Work spans multiple source directories; confirm expanded file deletion",
-				"code":  "delete_scope_expanded",
-			})
-			return
-		}
-		deleteFileTargets, deleteFileWarnings = service.ResolveComicFileTargets(comicIDs)
-	}
-	deletedFiles := 0
 	var err error
 	switch body.Action {
 	case "favorite":
@@ -257,10 +263,53 @@ func (h *WorkHandler) Batch(c *gin.Context) {
 			}
 		}
 	case "delete":
-		_, err = store.DeleteWorkComics(comicIDs)
-		if err == nil && body.DeleteFiles {
-			deletedFiles, deleteFileErrors = service.DeleteComicFileTargets(deleteFileTargets)
+		// Include the original IDs even if catalog resolution omitted a member.
+		if !allowWorkDelete(c, targets, append(comicIDs, body.ComicIDs...)) {
+			return
 		}
+		var result service.WorkDeleteResult
+		if body.DeleteFiles {
+			works := make([]service.Work, 0, len(targets))
+			for _, target := range targets {
+				works = append(works, target.Work)
+			}
+			result, err = service.DeleteWorkFiles(works, body.ConfirmExpandedDelete)
+		} else {
+			result.DeletedCount, err = store.DeleteWorkComics(comicIDs, targetWorkIDs)
+			if err == nil {
+				result.AffectedWorks = len(targets)
+			}
+		}
+		if err == service.ErrDrive115ReadOnly {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if err == service.ErrWorkDeleteScopeExpanded {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "delete_scope_expanded"})
+			return
+		}
+		response := gin.H{
+			"success": err == nil, "affectedWorks": result.AffectedWorks,
+			"deletedFiles": result.DeletedFiles, "deletedCount": result.DeletedCount,
+			"failedCount": int64(len(comicIDs)) - result.DeletedCount,
+		}
+		if err != nil {
+			resetWorkCatalogCache()
+			response["error"] = err.Error()
+			response["code"] = "work_delete_failed"
+			if int64(result.DeletedFiles) > result.DeletedCount {
+				response["code"] = "work_delete_cleanup_failed"
+			} else if result.DeletedCount > 0 {
+				response["code"] = "work_delete_partial"
+			}
+			if len(result.FileErrors) > 0 {
+				response["fileErrors"] = result.FileErrors
+			}
+			c.JSON(http.StatusInternalServerError, response)
+			return
+		}
+		completeWorkMutation(c, response)
+		return
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported work batch action"})
 		return
@@ -270,15 +319,6 @@ func (h *WorkHandler) Batch(c *gin.Context) {
 		return
 	}
 	response := gin.H{"success": true, "affectedWorks": len(targets)}
-	if body.Action == "delete" && body.DeleteFiles {
-		response["deletedFiles"] = deletedFiles
-		if len(deleteFileWarnings) > 0 {
-			response["fileWarnings"] = deleteFileWarnings
-		}
-		if len(deleteFileErrors) > 0 {
-			response["fileErrors"] = deleteFileErrors
-		}
-	}
 	completeWorkMutation(c, response)
 }
 
@@ -360,7 +400,7 @@ func containsWorkComicID(work service.Work, comicID string) bool {
 }
 
 func (h *WorkHandler) TagStats(c *gin.Context) {
-	works, err := h.loadWorks(c, false)
+	works, err := h.loadWorks(c)
 	if err != nil {
 		writeWorkMutationError(c, err)
 		return
@@ -388,7 +428,7 @@ func (h *WorkHandler) TagStats(c *gin.Context) {
 }
 
 func (h *WorkHandler) CategoryStats(c *gin.Context) {
-	works, err := h.loadWorks(c, false)
+	works, err := h.loadWorks(c)
 	if err != nil {
 		writeWorkMutationError(c, err)
 		return

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -8,8 +10,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nowen-reader/nowen-reader/internal/archive"
+	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
 type pageWarmupJob struct{ pending map[int]bool }
@@ -31,7 +35,107 @@ func init() { go readerWarmups.work() }
 // WarmupPages merges pending ranges for a book. A single bounded background
 // worker prevents overlapping requests from multiplying disk/CPU work.
 func WarmupPages(comicID string, startPage, count int) {
+	if store.IsDrive115Comic(comicID) {
+		return // Legacy/default warmups have no explicit, scoped cloud intent.
+	}
 	readerWarmups.enqueue(comicID, startPage, count)
+}
+
+var errDriveWarmAborted = errors.New("115 reader warmup abandoned")
+
+func (s *readingSessions) live(key readingSessionKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lease, ok := s.leases[key]
+	return ok && !lease.ended && s.now().Before(lease.expires)
+}
+
+// WarmupDrive115Pages runs in the requesting tab's cancellable HTTP request,
+// never the local extraction queue. A hint cannot create or extend a lease.
+// Return only the contiguous prefix actually ready for browser decoding.
+func WarmupDrive115Pages(ctx context.Context, owner, id, session string, start, count int) (active bool, ready int) {
+	key := readingSessionKey{owner, id, session}
+	if owner == "" || !store.IsDrive115Comic(id) || strings.TrimSpace(session) == "" || len(session) > 128 || !readerSessions.live(key) {
+		return false, 0
+	}
+	if ctx.Err() != nil || start < 0 || count <= 0 {
+		return true, 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	s := Drive115()
+	f, err := s.file(id)
+	if err != nil || s.downloadsPaused() || len(f.Images) == 0 && !isZipLike(f.Name) {
+		return true, 0 // Never call LocalPath for PDF, RAR or 7z.
+	}
+	entries, err := s.readerPageNames(ctx, f, false)
+	if err != nil || start >= len(entries) {
+		return true, 0
+	}
+	for ready < min(count, 2, len(entries)-start) {
+		page := start + ready
+		if !s.warmDrivePage(ctx, key, f, page, entries[page]) {
+			break
+		}
+		ready++
+	}
+	return readerSessions.live(key), ready
+}
+
+func (s *Drive115Service) warmDrivePage(ctx context.Context, session readingSessionKey, f store.Drive115File, page int, name string) bool {
+	allowed := func() bool {
+		if ctx.Err() != nil || s.downloadsPaused() || !readerSessions.live(session) {
+			return false
+		}
+		ok, err := store.UserCanViewComic(session.owner, session.comic)
+		if err != nil || !ok {
+			return false
+		}
+		current, err := s.file(session.comic)
+		return err == nil && current.Revision == f.Revision && current.Account == f.Account && current.LibraryID == f.LibraryID
+	}
+	if !allowed() || len(f.Images) != 0 && (f.Images[page].Size <= 0 || f.Images[page].Size > driveImageLimit) {
+		return false
+	}
+	dir := drivePageDirectory(f)
+	if cachedPageFile(dir, page) != nil {
+		return true
+	}
+	// Take one slot only on an idle drive. Never queue or reserve another
+	// page while waiting for a slot; foreground readers can still use both.
+	select {
+	case driveReadSlots <- struct{}{}:
+		defer func() { <-driveReadSlots }()
+		if len(driveReadSlots) > 1 {
+			return false
+		}
+	default:
+		return false
+	}
+	key := pageFileKey(dir, page)
+	call, owner := reservePageFile(key)
+	if !owner {
+		return false
+	}
+	file := cachedPageFile(dir, page)
+	var err error
+	defer func() { finishPageFile(key, call, file, err) }()
+	if file != nil {
+		return true
+	}
+	data, ext, err := s.readPage(ctx, f, page, name)
+	if ctx.Err() != nil || err == nil && !allowed() {
+		err = errDriveWarmAborted
+		return false
+	}
+	if err != nil {
+		return false
+	}
+	file, err = writePageFile(dir, page, ext, data)
+	if err != nil {
+		err = errDriveRead
+	}
+	return err == nil
 }
 
 func (q *pageWarmupQueue) enqueue(comicID string, start, count int) {
@@ -113,10 +217,12 @@ func warmReaderPages(comicID string, requested []int) {
 	}
 	pageExtractSlots <- struct{}{}
 	defer func() { <-pageExtractSlots }()
-	reader, err := getPooledReader(fp)
+	lease, err := getPooledReader(fp)
 	if err != nil {
 		return
 	}
+	defer lease.release()
+	reader := lease.reader
 	calls := make(map[int]*pageFileCall)
 	names := make(map[string]int)
 	for _, page := range missing {

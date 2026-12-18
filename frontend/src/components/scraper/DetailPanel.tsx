@@ -1,7 +1,7 @@
 ﻿"use client";
 
 import { useState, useCallback, useEffect, useRef } from "react";
-import Image from "next/image";
+import { ScraperCover } from "./ScraperCover";
 import {
   X, User, Globe, Bookmark, Tag, Clock, Calendar, Languages, FileText,
   Star, Heart, Pencil, CheckCircle, AlertCircle, Loader2, Search,
@@ -11,6 +11,9 @@ import {
 import { useTranslation, useLocale } from "@/lib/i18n";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { MetadataSearch } from "@/components/MetadataSearch";
+import { useToast } from "@/components/Toast";
+import { usePlatformCoverSearch } from "@/hooks/useMetadataSources";
+import { invalidateWorksCache } from "@/hooks/useWorks";
 import {
   updateComicMetadata,
   removeComicTag,
@@ -47,11 +50,13 @@ export function DetailPanel({
   onRefresh: () => void;
 }) {
   const t = useTranslation();
+  const toast = useToast();
   const { locale } = useLocale();
   const { aiConfigured } = useAIStatus();
   const { categories: allCategories, refetch: refetchCategories, initCategories } = useCategories();
   const isWork = item.entityType === "work";
   const comicTargetId = isWork ? (item.representativeComicId || item.id) : item.id;
+  const canPreviewPages = !comicTargetId.startsWith("c115_") && (!isWork || !!item.representativeComicId);
 
   const updateMetadataTarget = async (metadata: Record<string, unknown>): Promise<boolean> => {
     if (!isWork) return updateComicMetadata(item.id, metadata as any);
@@ -679,43 +684,28 @@ export function DetailPanel({
     }
   };
 
+  const searchPlatformCover = usePlatformCoverSearch(item.id, item.libraryId, item.contentType === "novel", locale);
   const handleCoverFromPlatform = async () => {
     setCoverLoading(true);
     setShowCoverMenu(false);
     try {
-      const res = await fetch(apiPath("/api/metadata/search"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: item.title,
-          sources: ["anilist", "bangumi", "mangadex", "kitsu"],
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const results = data.results || [];
-        for (const r of results) {
-          if (r.coverUrl) {
-            const coverRes = isWork
-              ? await setWorkCoverFromUrl(r.coverUrl)
-              : await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ url: r.coverUrl }),
-                });
-            if (coverRes.ok) {
-              invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
-              invalidateComicsCache();
-              setCoverKey(Date.now());
-              onRefresh();
-              loadLibrary();
-              break;
-            }
-          }
-        }
+      const saved = await searchPlatformCover(item.title, url => isWork
+        ? setWorkCoverFromUrl(url)
+        : fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          }));
+      if (saved) {
+        if (isWork) invalidateWorksCache();
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
+        invalidateComicsCache();
+        setCoverKey(Date.now());
+        onRefresh();
+        loadLibrary();
       }
     } catch (err) {
-      console.error("Platform cover fetch failed:", err);
+      toast.warning(err instanceof Error ? err.message : "未取得在线封面");
     } finally {
       setCoverLoading(false);
     }
@@ -756,14 +746,7 @@ export function DetailPanel({
         {/* 封面 + 基本信息 */}
         <div className="flex gap-4">
           <div className="group relative h-36 w-24 flex-shrink-0 overflow-hidden rounded-xl border border-border/40 bg-muted/10 shadow-lg">
-            <Image
-              src={item.coverUrl ? `${item.coverUrl}${item.coverUrl.includes("?") ? "&" : "?"}v=${coverKey}` : apiPath(`/api/comics/${comicTargetId}/thumbnail?v=${coverKey}`)}
-              alt=""
-              fill
-              className="object-cover"
-              sizes="96px"
-              unoptimized
-            />
+            <ScraperCover item={item} version={coverKey} />
             {/* 封面覆盖层按钮 — 仅管理员 */}
             {isAdmin && (
               <div className="absolute inset-0 flex items-end justify-center bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100">
@@ -830,16 +813,18 @@ export function DetailPanel({
                   </button>
                   <button
                     onClick={handleCoverFromFirstPage}
-                    disabled={coverLoading}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60"
+                    disabled={coverLoading || !canPreviewPages}
+                    title={!canPreviewPages ? "仅本地文件可读取内页" : undefined}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60 disabled:opacity-50"
                   >
                     <ImagePlus className="h-3 w-3" />
                     {(t.comicDetail as any)?.coverUseFirstPage || "使用第一张图"}
                   </button>
                   <button
                     onClick={handleOpenCoverPicker}
-                    disabled={coverLoading}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60"
+                    disabled={coverLoading || !canPreviewPages}
+                    title={!canPreviewPages ? "仅本地文件可读取内页" : undefined}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60 disabled:opacity-50"
                   >
                     <Layers className="h-3 w-3" />
                     {item.contentType === "novel"
@@ -1501,11 +1486,15 @@ export function DetailPanel({
             </p>
             <MetadataSearch
               comicId={item.id}
+              libraryId={item.libraryId}
               comicTitle={item.title}
               filename={item.filename}
               comicType={item.contentType}
               entityType={item.entityType}
-              onApplied={() => {
+              onApplied={warning => {
+                if (warning) toast.warning(warning);
+                else toast.success("资料已更新");
+                if (isWork) invalidateWorksCache();
                 invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
                 invalidateComicsCache();
                 setCoverKey(Date.now());

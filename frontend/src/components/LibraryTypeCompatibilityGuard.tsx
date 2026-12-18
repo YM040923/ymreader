@@ -12,14 +12,21 @@ const LEGACY_MIXED_OPTION_SELECTOR = 'select option[value="mixed"]';
  */
 export function LibraryTypeCompatibilityGuard() {
   useEffect(() => {
-    const removeLegacyOptions = () => {
-      document
-        .querySelectorAll<HTMLOptionElement>(LEGACY_MIXED_OPTION_SELECTOR)
-        .forEach((option) => option.remove());
+    const removeLegacyOptions = (root: ParentNode) => {
+      root.querySelectorAll(LEGACY_MIXED_OPTION_SELECTOR).forEach((option) => option.remove());
     };
 
-    removeLegacyOptions();
-    const observer = new MutationObserver(removeLegacyOptions);
+    removeLegacyOptions(document);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          // querySelectorAll 不包含根节点，直接插入 select 的 option 也要处理。
+          if (node.matches(LEGACY_MIXED_OPTION_SELECTOR)) node.remove();
+          else if (node.childElementCount) removeLegacyOptions(node);
+        }
+      }
+    });
     observer.observe(document.body, { childList: true, subtree: true });
 
     return () => observer.disconnect();

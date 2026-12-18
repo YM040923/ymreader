@@ -1,0 +1,99 @@
+.panel {
+  container: ai-settings / inline-size;
+  color: var(--theme-foreground);
+  font-size: .875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  min-inline-size: 0;
+}
+
+.panel :is(section, fieldset, label, div, details) { min-inline-size: 0; }
+.panel fieldset { border: 0; padding: 0; margin: 0; }
+.form, .panel section, .editor, .grid, .serviceRow, .tests {
+  display: grid;
+  gap: .875rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.form { padding-block-end: 1rem; }
+.panel section { padding: clamp(1rem, 3cqi, 1.5rem); border-radius: 1.15rem; background: var(--theme-card); box-shadow: var(--shadow-float); }
+.panel section :is(input:not([type="checkbox"]), select) { background: var(--theme-background); }
+.panel section + section { margin-block-start:.5rem; }
+.panel .tests button:enabled { background: color-mix(in srgb, var(--ym-action) 13%, var(--theme-card)); color:var(--color-accent); border-color:transparent; }
+.panel .tests button:enabled:hover { background: color-mix(in srgb, var(--ym-action) 24%, var(--theme-card)); }
+.panel .keyRow { display:grid; align-items:end; gap:.5rem; grid-template-columns:minmax(0,1fr) auto; }
+.panel h3, .panel h4, .panel strong { color: var(--theme-foreground); font-weight: 600; }
+.panel h3 { font-size: 1rem; }
+.panel summary {
+  cursor: pointer;
+  padding-block: .7rem;
+  font-weight: 550;
+  color: var(--theme-foreground);
+}
+.panel summary::marker { color: var(--theme-muted); }
+.panel details[open] { padding-block-end: .7rem; }
+.panel details[open] > * + * { margin-block-start: .75rem; }
+.panel details[open] > summary + * { margin-block-start: 0; }
+.panel details + details { margin-block-start: -.875rem; }
+.panel > details + details, .panel fieldset:not(.form) details + details { margin-block-start: 0; }
+
+.row, .actions { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; }
+.row { justify-content: space-between; }
+.row:has(.grow) { align-items: end; }
+.grow { flex: 1 1 12rem; }
+.panel label { display: grid; gap: .35rem; font-size: .8125rem; font-weight: 500; }
+.panel label.toggle { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; cursor: pointer; }
+.panel input[type="checkbox"] { inline-size: 1.125rem; block-size: 1.125rem; flex: none; accent-color: var(--ym-action); }
+.panel :is(input:not([type="checkbox"]), select, textarea, button) {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 2.75rem;
+  padding: .55rem .75rem;
+  border-radius: .5rem;
+  border: 1px solid var(--theme-border);
+  color: var(--theme-foreground);
+  background: var(--theme-card);
+  font: inherit;
+  line-height: 1.4;
+}
+.panel :is(input:not([type="checkbox"]), select, textarea) {
+  inline-size: 100%;
+  font-size: 1rem;
+  font-weight: 400;
+  background: var(--theme-elevated);
+}
+.panel input::placeholder, .panel textarea::placeholder { color: var(--theme-muted); opacity: 1; }
+.panel select { text-overflow: ellipsis; }
+.panel option, .panel optgroup { color: var(--theme-foreground); background: var(--theme-card); }
+.panel textarea { resize: vertical; }
+.panel button { cursor: pointer; font-weight: 550; white-space: normal; }
+.panel button:enabled:hover { background: var(--theme-card-hover); }
+.panel button.primary {
+  background: var(--ym-action);
+  border-color: var(--ym-action);
+  color: var(--ym-on-action);
+  padding-inline: 1.5rem;
+}
+.panel button.primary:enabled:hover { background: var(--ym-action-hover, var(--ym-action)); }
+.panel :is(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.panel button:disabled { cursor: not-allowed; opacity: .6; }
+.note, .error { font-size: .8125rem; font-weight: 400; color: var(--theme-muted); }
+.error, .error strong { color: var(--color-accent); }
+.tests { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+.tests button { width: 100%; }
+.tests .note { color: var(--color-accent); text-align: center; margin-block-start: .25rem; }
+.history { max-block-size: 18rem; overflow-y: auto; }
+.history li { padding-block: .55rem; border-block-end: 1px solid var(--theme-border); }
+
+@container ai-settings (min-width: 24rem) {
+  .serviceRow { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+}
+@container ai-settings (min-width: 34rem) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+  .tests { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (pointer: fine) {
+  .panel :is(input:not([type="checkbox"]), select, textarea, button) { min-block-size: 2.45rem; font-size: .875rem; }
+}

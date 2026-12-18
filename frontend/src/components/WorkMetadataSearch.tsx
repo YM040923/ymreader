@@ -1,6 +1,9 @@
 "use client";
 
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback, useEffect, useRef } from "react";
+import { canOverwriteMetadata, metadataApplyWarning, metadataQuery, metadataSourceNames } from "@/lib/metadata-query";
+import { useMetadataSources } from "@/hooks/useMetadataSources";
+import { MetadataCoverPreview, MetadataSearchBox } from "./MetadataSearch";
 import { useTranslation, useLocale } from "@/lib/i18n";
 import { apiPath } from "@/lib/base-path";
 import {
@@ -8,8 +11,6 @@ import {
   Download,
   Check,
   Loader2,
-  BookOpen,
-  Filter,
   Sparkles,
   Tag,
   ChevronDown,
@@ -24,6 +25,7 @@ interface MetadataResult {
   description?: string;
   language?: string;
   genre?: string;
+  tags?: string;
   coverUrl?: string;
   externalRating?: number;
   externalRatingMax?: number;
@@ -31,50 +33,9 @@ interface MetadataResult {
   source: string;
 }
 
-// 漫画数据源
-const COMIC_SOURCES = [
-  { id: "anilist", name: "AniList", icon: "🅰" },
-  { id: "bangumi", name: "Bangumi", icon: "🅱" },
-  { id: "mangadex", name: "MangaDex", icon: "📖" },
-  { id: "mangaupdates", name: "MangaUpdates", icon: "📋" },
-  { id: "kitsu", name: "Kitsu", icon: "🦊" },
-  { id: "tencent", name: "腾讯动漫", icon: "🐧" },
-  { id: "bilibili", name: "B站漫画", icon: "📺" },
-] as const;
-
-// 小说数据源
-const NOVEL_SOURCES = [
-  { id: "googlebooks", name: "Google Books", icon: "📚" },
-  { id: "bangumi_novel", name: "Bangumi", icon: "🅱" },
-  { id: "anilist_novel", name: "AniList", icon: "🅰" },
-] as const;
-
-// 腾讯动漫返回中文正式名，排序里容易压过 AniList/Bangumi；批量刮削带覆盖，
-// 默认勾选会把日漫库已有的正确元数据换成中文名，所以按需手动勾选。
-// 腾讯动漫与 B站漫画返回的都是中文正式名，批量刮削又带覆盖，
-// 默认参与会压过 AniList/Bangumi，把日漫库里已经正确的元数据换掉。
-const OPT_IN_COMIC_SOURCES = new Set<string>(["tencent", "bilibili"]);
-const DEFAULT_COMIC_SOURCES = COMIC_SOURCES.map((s) => s.id).filter(
-  (id) => !OPT_IN_COMIC_SOURCES.has(id),
-);
-const DEFAULT_NOVEL_SOURCES = NOVEL_SOURCES.map((s) => s.id);
-
-const SOURCE_COLORS: Record<string, string> = {
-  anilist: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
-  anilist_novel: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
-  bangumi: "bg-pink-500/15 text-pink-600 dark:text-pink-400",
-  bangumi_novel: "bg-pink-500/15 text-pink-600 dark:text-pink-400",
-  mangadex: "bg-orange-500/15 text-orange-600 dark:text-orange-400",
-  mangaupdates: "bg-purple-500/15 text-purple-600 dark:text-purple-400",
-  kitsu: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-  tencent: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
-  bilibili: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
-  googlebooks: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-};
-
 // 可选择应用的字段
 const APPLICABLE_FIELDS = [
-  { id: "title", label: "标题", defaultOff: true },
+  { id: "title", label: "标题" },
   { id: "author", label: "作者" },
   { id: "description", label: "简介" },
   { id: "genre", label: "类型" },
@@ -86,16 +47,24 @@ const APPLICABLE_FIELDS = [
   { id: "rating", label: "外部评分" },
 ] as const;
 
+function defaultFields(overwrite: boolean) {
+  return new Set<string>(APPLICABLE_FIELDS.filter(field => overwrite || field.id !== "title").map(field => field.id));
+}
+
 interface Props {
   workId: string;
+  libraryId?: string;
+  targetKind?: "work" | "series";
   groupName: string;
-  contentType?: string; // "comic" | "novel" — 系列内容类型，影响数据源选择
+  contentType?: string;
   allowMemberSync?: boolean;
-  onApplied?: (success: boolean, message?: string) => void;
+  onApplied?: (warning?: string) => void;
 }
 
 export function WorkMetadataSearch({
   workId,
+  libraryId,
+  targetKind = "work",
   groupName,
   contentType,
   allowMemberSync = true,
@@ -103,17 +72,13 @@ export function WorkMetadataSearch({
 }: Props) {
   const t = useTranslation();
   const { locale } = useLocale();
-  const targetPath = `/api/works/${encodeURIComponent(workId)}`;
+  const targetPath = `/api/${targetKind === "series" ? "series" : "works"}/${encodeURIComponent(workId)}`;
 
   // 根据内容类型选择数据源
   const isNovel = contentType === "novel";
-  const availableSources = isNovel ? NOVEL_SOURCES : COMIC_SOURCES;
-  const defaultSources = isNovel ? DEFAULT_NOVEL_SOURCES : DEFAULT_COMIC_SOURCES;
+  const { sources, enabledSources, toggleSource } = useMetadataSources(libraryId, isNovel, targetPath);
   const effectiveContentType = isNovel ? "novel" : "comic";
-
-  const getSourceName = (id: string) => {
-    return (t.metadata?.sources as Record<string, string>)?.[id] || id;
-  };
+  const getSourceName = (id: string) => metadataSourceNames[id] || (t.metadata?.sources as Record<string, string>)?.[id] || id;
 
   const [query, setQuery] = useState(groupName);
   const [results, setResults] = useState<MetadataResult[]>([]);
@@ -121,26 +86,16 @@ export function WorkMetadataSearch({
   const [applying, setApplying] = useState<number | null>(null);
   const [applied, setApplied] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const [enabledSources, setEnabledSources] = useState<string[]>(defaultSources as unknown as string[]);
-  const [showSourceFilter, setShowSourceFilter] = useState(false);
-  const [overwrite, setOverwrite] = useState(true);
+  const [overwrite, setOverwrite] = useState(false);
   const [syncTags, setSyncTags] = useState(allowMemberSync);
   const [syncToVolumes, setSyncToVolumes] = useState(allowMemberSync);
-
-  // 当内容类型变化时重置数据源
-  useEffect(() => {
-    setEnabledSources(defaultSources as unknown as string[]);
-  }, [contentType]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setSyncTags(allowMemberSync);
     setSyncToVolumes(allowMemberSync);
   }, [allowMemberSync]);
 
-  // 选择性字段应用（标题字段默认不选中，避免意外覆盖系列名称）
-  const [selectedFields, setSelectedFields] = useState<Set<string>>(
-    new Set(APPLICABLE_FIELDS.filter((f) => !("defaultOff" in f && f.defaultOff)).map((f) => f.id))
-  );
+  const [selectedFields, setSelectedFields] = useState(() => defaultFields(false));
   const [showFieldSelector, setShowFieldSelector] = useState(false);
 
   // AI 识别
@@ -150,11 +105,27 @@ export function WorkMetadataSearch({
     metadata?: { title?: string; author?: string; genre?: string; description?: string; language?: string; year?: number; tags?: string };
   } | null>(null);
 
-  const toggleSource = (id: string) => {
-    setEnabledSources((prev) =>
-      prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]
-    );
-  };
+  const request = useRef<AbortController | null>(null);
+  const input = metadataQuery(query, enabledSources, isNovel);
+  const clearSearch = useCallback(() => {
+    request.current?.abort();
+    setSearching(false);
+    setAiLoading(false);
+    setAiResult(null);
+    setResults([]);
+    setApplied(null);
+    setError("");
+  }, []);
+
+  useEffect(() => {
+    setQuery(groupName);
+    setOverwrite(false);
+    setSelectedFields(defaultFields(false));
+  }, [groupName, targetPath, libraryId, isNovel]);
+  useEffect(() => {
+    clearSearch();
+    return () => request.current?.abort();
+  }, [clearSearch, groupName, targetPath, libraryId, isNovel, sources, locale]);
 
   const toggleField = (id: string) => {
     setSelectedFields((prev) => {
@@ -169,209 +140,167 @@ export function WorkMetadataSearch({
   };
 
   // 在线搜索
-  const handleSearch = useCallback(async () => {
-    if (!query.trim() || enabledSources.length === 0) return;
+  const handleSearch = async (searchTitle = query) => {
+    if (!sources || !searchTitle.trim() || searching || applying !== null || aiLoading) return;
+    const next = metadataQuery(searchTitle, enabledSources, isNovel);
+    clearSearch();
+    if (next.error || !next.sources.length) {
+      setError(next.error || "请选择数据源");
+      return;
+    }
+    const controller = new AbortController();
+    request.current = controller;
     setSearching(true);
-    setError("");
-    setResults([]);
-    setApplied(null);
-    setAiResult(null);
     try {
       const res = await fetch(apiPath(`${targetPath}/scrape-metadata`), {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          query,
-          sources: enabledSources,
+          query: next.query,
+          sources: next.sources,
           lang: locale,
           contentType: effectiveContentType,
         }),
       });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error);
       setResults(data.results || []);
-      if (data.results?.length === 0) {
-        setError(t.metadata?.noResults || "未找到结果");
+      if (data.notice || !data.results?.length) {
+        setError(next.direct ? "未能读取作品，请检查链接或稍后重试" : data.notice || t.metadata?.noResults || "未找到结果");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "搜索失败");
+      if (!controller.signal.aborted) setError(next.direct ? "暂时无法读取作品" : err instanceof Error ? err.message : "搜索失败");
     } finally {
-      setSearching(false);
+      if (!controller.signal.aborted) setSearching(false);
     }
-  }, [query, enabledSources, targetPath, locale, effectiveContentType, t]);
+  };
 
-  // 应用刮削结果到系列
-  const handleApply = useCallback(async (index: number) => {
+  const handleApply = async (index: number) => {
+    if (applying !== null || selectedFields.size === 0) return;
+    const primary = aiResult?.metadata;
+    const fallback = aiResult?.recognized;
+    const metadata: MetadataResult = index >= 0 ? results[index] : {
+      source: "ai_recognize",
+      title: primary?.title || fallback?.title,
+      author: primary?.author || fallback?.author,
+      description: primary?.description,
+      language: primary?.language || fallback?.language,
+      genre: primary?.genre || fallback?.genre,
+      year: primary?.year ?? fallback?.year,
+      tags: primary?.tags || fallback?.tags,
+    };
+    if (!metadata) return;
     setApplying(index);
+    setApplied(null);
+    setError("");
     try {
+      const fields = new Set(Array.from(selectedFields).filter(key => {
+        if (key === "tags") return !!(metadata.genre || metadata.tags);
+        if (key === "rating") return metadata.externalRating != null;
+        if (key === "cover") return !!metadata.coverUrl;
+        return !!metadata[key as keyof MetadataResult];
+      }));
+      const replace = index >= 0 && canOverwriteMetadata(overwrite, metadata.source);
+      // 旧系列在补缺模式下另行保护已有封面和评分。锁定与手改由服务端统一判断。
+      if (targetKind === "series" && !replace && (fields.has("cover") || fields.has("rating"))) {
+        const detail = await fetch(apiPath(targetPath), { cache: "no-store" });
+        const { series } = await detail.json();
+        if (!detail.ok || !series) throw new Error("读取系列资料失败");
+        if (series.coverComicId || series.coverUrl) fields.delete("cover");
+        if (series.externalRating != null) fields.delete("rating");
+      }
+      if (fields.size === 0) throw new Error("没有可应用的字段");
       const res = await fetch(apiPath(`${targetPath}/apply-metadata`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          metadata: results[index],
-          fields: Array.from(selectedFields),
-          overwrite,
-          syncTags: allowMemberSync && syncTags,
+          metadata, fields: Array.from(fields), overwrite: replace, skipCover: !fields.has("cover"),
+          syncTags: allowMemberSync && syncTags && fields.has("tags"),
           syncToVolumes: allowMemberSync && syncToVolumes,
+          syncRating: allowMemberSync && syncToVolumes && fields.has("rating"),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setApplied(index);
-      onApplied?.(true, `已成功应用来自 ${results[index].source} 的元数据`);
+      const warning = metadataApplyWarning(res.ok, await res.json());
+      if (!warning) setApplied(index === -1 ? -2 : index);
+      onApplied?.(warning);
     } catch (err) {
       setError(err instanceof Error ? err.message : "应用失败");
-      onApplied?.(false, err instanceof Error ? err.message : "应用失败");
     } finally {
       setApplying(null);
     }
-  }, [targetPath, results, selectedFields, overwrite, allowMemberSync, syncTags, syncToVolumes, onApplied]);
+  };
 
   // AI 智能识别
-  const handleAiRecognize = useCallback(async () => {
-    if (aiLoading) return;
+  const handleAiRecognize = async () => {
+    if (aiLoading || searching || applying !== null) return;
+    clearSearch();
+    const controller = new AbortController();
+    request.current = controller;
     setAiLoading(true);
-    setAiResult(null);
-    setError("");
     try {
       const res = await fetch(apiPath(`${targetPath}/ai-recognize`), {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ lang: locale }),
       });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error);
       setAiResult(data);
-
-      // 如果 AI 识别出了标题，自动填入搜索框
-      if (data.recognized?.title) {
-        setQuery(data.recognized.title);
-      }
+      setOverwrite(false);
+      if (data.recognized?.title) setQuery(data.recognized.title);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "AI 识别失败");
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "AI 识别失败");
     } finally {
-      setAiLoading(false);
+      if (!controller.signal.aborted) setAiLoading(false);
     }
-  }, [aiLoading, targetPath, locale]);
+  };
 
-  // 将 AI 识别结果作为元数据应用
-  const handleApplyAiResult = useCallback(async () => {
-    if (!aiResult?.metadata && !aiResult?.recognized) return;
-    setApplying(-1);
-    try {
-      const meta = aiResult.metadata || aiResult.recognized;
-      const metadata: MetadataResult = {
-        title: meta?.title,
-        author: meta?.author,
-        description: (aiResult.metadata as any)?.description,
-        genre: meta?.genre,
-        language: meta?.language,
-        year: meta?.year ?? undefined,
-        source: "ai_recognize",
-      };
-
-      const res = await fetch(apiPath(`${targetPath}/apply-metadata`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          metadata,
-          fields: Array.from(selectedFields),
-          overwrite,
-          syncTags,
-          syncToVolumes,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setApplied(-2); // 特殊标记表示 AI 结果已应用
-      onApplied?.(true, "AI 识别结果已成功应用到系列");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "应用 AI 结果失败");
-      onApplied?.(false, err instanceof Error ? err.message : "应用 AI 结果失败");
-    } finally {
-      setApplying(null);
-    }
-  }, [aiResult, targetPath, selectedFields, overwrite, syncTags, syncToVolumes, onApplied]);
+  const handleApplyAiResult = () => {
+    if (selectedFields.size === 0 || (!aiResult?.metadata && !aiResult?.recognized)) return;
+    return handleApply(-1);
+  };
 
   return (
     <div className="space-y-3">
-      {/* 搜索栏 */}
-      <div className="flex flex-wrap gap-2">
-        <div className="flex-1 min-w-0 relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-            placeholder={t.metadata?.searchPlaceholder || "搜索元数据..."}
-            className="w-full pl-9 pr-3 py-2 bg-card border border-border rounded-lg text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-accent"
-          />
-        </div>
-        <div className="flex gap-1.5 shrink-0">
-          <button
-            onClick={handleSearch}
-            disabled={searching || !query.trim() || enabledSources.length === 0}
-            className="px-2.5 sm:px-3 py-2 bg-accent text-white rounded-lg text-sm hover:opacity-90 disabled:opacity-50 flex items-center gap-1.5"
-          >
-            {searching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-            <span className="hidden sm:inline">{t.metadata?.search || "搜索"}</span>
-          </button>
-          <button
-            onClick={() => setShowSourceFilter(!showSourceFilter)}
-            className={`px-2 py-2 rounded-lg text-sm flex items-center transition-colors ${
-              showSourceFilter ? "bg-accent text-white" : "bg-card-hover text-foreground/70 hover:bg-surface"
-            }`}
-            title={t.metadata?.selectSources || "选择数据源"}
-          >
-            <Filter className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleAiRecognize}
-            disabled={aiLoading}
-            className="px-2.5 sm:px-3 py-2 bg-purple-500/20 text-purple-400 rounded-lg text-sm hover:bg-purple-500/30 disabled:opacity-50 flex items-center gap-1.5"
-            title="AI 智能识别"
-          >
-            {aiLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-            <span className="hidden sm:inline">AI 识别</span>
-          </button>
-        </div>
-      </div>
-
-      {/* 数据源筛选 */}
-      {showSourceFilter && (
-        <div className="flex flex-wrap gap-1.5 p-2 bg-card border border-border rounded-lg">
-          {isNovel && (
-            <span className="text-[10px] text-muted/60 self-center mr-1">📚 小说源</span>
-          )}
-          {availableSources.map((src) => (
-            <button
-              key={src.id}
-              onClick={() => toggleSource(src.id)}
-              className={`px-2 py-1 rounded text-xs flex items-center gap-1 transition-colors ${
-                enabledSources.includes(src.id)
-                  ? SOURCE_COLORS[src.id] || "bg-accent/20 text-accent"
-                  : "bg-card-hover text-muted opacity-50"
-              }`}
-            >
-              <span>{src.icon}</span>
-              <span>{getSourceName(src.id)}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      <MetadataSearchBox query={query} input={input} isNovel={isNovel} sources={sources} searching={searching}
+        disabled={applying !== null || aiLoading} onToggle={toggleSource} onSearch={() => handleSearch()}
+        onQuery={value => { clearSearch(); setQuery(value); }}>
+        <button type="button"
+          onClick={handleAiRecognize}
+          disabled={!sources || aiLoading || applying !== null || searching || input.direct || !!input.error}
+          className="px-2.5 sm:px-3 py-2 bg-purple-500/20 text-purple-400 rounded-lg text-sm hover:bg-purple-500/30 disabled:opacity-50 flex items-center gap-1.5"
+          title="AI 智能识别"
+        >
+          {aiLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+          <span className="hidden sm:inline">AI 识别</span>
+        </button>
+      </MetadataSearchBox>
 
       {/* 应用选项 */}
-      <div className="flex flex-wrap items-center gap-3">
-        <label className="flex items-center gap-2 cursor-pointer select-none">
+      <fieldset disabled={applying !== null} className="flex min-w-0 flex-wrap items-center gap-3">
+        {!aiResult && <label className="flex items-center gap-2 text-sm text-foreground cursor-pointer select-none">
           <input
             type="checkbox"
             checked={overwrite}
-            onChange={(e) => setOverwrite(e.target.checked)}
+            disabled={applying !== null || aiLoading}
+            onChange={event => {
+              const checked = event.target.checked;
+              setOverwrite(checked);
+              if (checked) setSelectedFields(defaultFields(true));
+              else setSelectedFields(previous => {
+                const next = new Set(previous);
+                next.delete("title");
+                return next;
+              });
+            }}
             className="h-3.5 w-3.5 rounded border-border accent-accent"
           />
-          <span className="text-xs text-muted">覆盖现有数据</span>
-        </label>
+          覆盖现有数据（含手改和锁定内容）
+        </label>}
         {allowMemberSync && (
           <>
             <label className="flex items-center gap-2 cursor-pointer select-none">
@@ -396,13 +325,14 @@ export function WorkMetadataSearch({
         )}
         <button
           onClick={() => setShowFieldSelector(!showFieldSelector)}
+          aria-expanded={showFieldSelector}
           className="flex items-center gap-1 text-xs text-accent/80 hover:text-accent"
         >
           <Tag className="w-3 h-3" />
           选择应用字段 ({selectedFields.size}/{APPLICABLE_FIELDS.length})
           {showFieldSelector ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
         </button>
-      </div>
+      </fieldset>
 
       {/* 字段选择器 */}
       {showFieldSelector && (
@@ -410,6 +340,7 @@ export function WorkMetadataSearch({
           {APPLICABLE_FIELDS.map((field) => (
             <button
               key={field.id}
+              aria-pressed={selectedFields.has(field.id)}
               onClick={() => toggleField(field.id)}
               className={`px-2 py-1 rounded text-xs transition-colors ${
                 selectedFields.has(field.id)
@@ -418,12 +349,14 @@ export function WorkMetadataSearch({
                     : "bg-accent/20 text-accent"
                   : "bg-card-hover text-muted opacity-50"
               }`}
-              title={field.id === "title" ? "⚠️ 启用后将覆盖系列名称，请谨慎操作" : undefined}
+              disabled={applying !== null}
+              title={field.id === "title" && overwrite ? "替换现有标题" : undefined}
             >
-              {field.id === "title" && selectedFields.has(field.id) ? `⚠ ${field.label}` : field.label}
+              {field.label}
             </button>
           ))}
           <button
+            disabled={applying !== null}
             onClick={() => {
               if (selectedFields.size === APPLICABLE_FIELDS.length) {
                 setSelectedFields(new Set());
@@ -437,15 +370,9 @@ export function WorkMetadataSearch({
           </button>
         </div>
       )}
-      {/* 标题应用预览提示 */}
-      {selectedFields.has("title") && (results.length > 0 || aiResult) && (
-        <div className="flex items-center gap-2 px-3 py-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-amber-500">
-          <span>⚠</span>
-          <span>已启用标题应用：当前系列名「{groupName}」将被刮削结果中的标题替换</span>
-        </div>
-      )}
 
-      {error && <div className="text-sm text-red-400">{error}</div>}
+      {selectedFields.size === 0 && <p role="status" className="text-xs text-muted">请至少选择一个应用字段</p>}
+      {error && <div role="alert" className="text-sm text-red-500">{error}</div>}
 
       {/* AI 识别结果 */}
       {aiResult && (
@@ -455,8 +382,8 @@ export function WorkMetadataSearch({
             <span className="text-sm font-medium text-purple-400">AI 识别结果</span>
           </div>
           <div className="space-y-1 text-xs">
-            {aiResult.recognized?.title && (
-              <div><span className="text-muted">标题：</span><span className="text-foreground">{aiResult.recognized.title}</span></div>
+            {(aiResult.metadata?.title || aiResult.recognized?.title) && (
+              <div><span className="text-muted">标题：</span><span className="text-foreground">{aiResult.metadata?.title || aiResult.recognized?.title}</span></div>
             )}
             {(aiResult.metadata?.author || aiResult.recognized?.author) && (
               <div><span className="text-muted">作者：</span><span className="text-foreground">{aiResult.metadata?.author || aiResult.recognized?.author}</span></div>
@@ -484,7 +411,7 @@ export function WorkMetadataSearch({
           <div className="mt-3 flex gap-2">
             <button
               onClick={handleApplyAiResult}
-              disabled={applying !== null}
+              disabled={applying !== null || selectedFields.size === 0}
               className={`px-3 py-1.5 rounded text-xs flex items-center gap-1 ${
                 applied === -2
                   ? "bg-green-500/20 text-green-400"
@@ -504,7 +431,7 @@ export function WorkMetadataSearch({
               <button
                 onClick={() => {
                   setQuery(aiResult.recognized!.title!);
-                  handleSearch();
+                  handleSearch(aiResult.recognized!.title!);
                 }}
                 className="px-3 py-1.5 rounded text-xs bg-card-hover text-foreground/70 hover:bg-surface flex items-center gap-1"
               >
@@ -522,46 +449,14 @@ export function WorkMetadataSearch({
           {results.map((result, i) => (
             <div key={i} className="p-3 bg-card border border-border rounded-lg">
               <div className="flex items-start justify-between gap-2">
-                {result.coverUrl && (
-                  <img
-                    src={result.coverUrl}
-                    alt={result.title || "cover"}
-                    className="w-12 h-16 object-cover rounded flex-shrink-0 bg-card-hover"
-                    onError={(e) => { (e.target as HTMLImageElement).style.display = "none"; }}
-                  />
-                )}
+                {result.coverUrl && <MetadataCoverPreview url={result.coverUrl} title={result.title} />}
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 mb-1">
-                    <BookOpen className="w-4 h-4 text-accent flex-shrink-0" />
-                    <span className="font-medium text-sm text-foreground truncate">
-                      {result.title || "Unknown"}
-                    </span>
-                    <span className={`text-xs px-1.5 py-0.5 rounded ${SOURCE_COLORS[result.source] || "bg-card-hover text-muted"}`}>
-                      {getSourceName(result.source)}
-                    </span>
-                  </div>
-                  {result.author && (
-                    <div className="text-xs text-foreground/70">
-                      {t.metadata?.author || "作者"}: {result.author}
-                    </div>
-                  )}
-                  {result.year && (
-                    <div className="text-xs text-muted">
-                      {result.year}
-                      {result.publisher && ` · ${result.publisher}`}
-                      {result.language && ` · ${result.language}`}
-                    </div>
-                  )}
-                  {result.externalRating != null && (
-                    <div className="text-xs text-muted">
-                      评分：{result.externalRating}{result.externalRatingMax ? `/${result.externalRatingMax}` : ""}
-                    </div>
-                  )}
-                  {result.description && (
-                    <div className="text-xs text-muted mt-1 line-clamp-2">
-                      {result.description}
-                    </div>
-                  )}
+                  <h4 className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{result.title || "未知书名"}</h4>
+                  <p className="mt-1 text-[13px] leading-5 text-foreground/80 [overflow-wrap:anywhere]">
+                    {[result.author, result.year, result.publisher, result.language, !input.direct && getSourceName(result.source),
+                      result.externalRating != null && `评分 ${result.externalRating}${result.externalRatingMax ? `/${result.externalRatingMax}` : ""}`].filter(Boolean).join(" · ")}
+                  </p>
+                  {result.description && <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted [overflow-wrap:anywhere]">{result.description}</p>}
                   {result.genre && (
                     <div className="flex flex-wrap gap-1 mt-1">
                       {result.genre.split(",").slice(0, 5).map((g) => (
@@ -574,11 +469,11 @@ export function WorkMetadataSearch({
                 </div>
                 <button
                   onClick={() => handleApply(i)}
-                  disabled={applying !== null}
-                  className={`flex-shrink-0 px-2 py-1.5 rounded text-xs flex items-center gap-1 ${
+                  disabled={applying !== null || selectedFields.size === 0}
+                  className={`min-h-9 flex-shrink-0 px-2.5 py-1.5 rounded-lg text-sm flex items-center gap-1 ${
                     applied === i
                       ? "bg-green-500/20 text-green-400"
-                      : "bg-accent text-white hover:opacity-90"
+                      : "bg-[var(--ym-action)] text-[color:var(--ym-on-action)] hover:opacity-90"
                   } disabled:opacity-50`}
                 >
                   {applying === i ? (

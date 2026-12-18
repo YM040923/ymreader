@@ -7,15 +7,26 @@ import (
 
 // ComicMetadata holds metadata from various sources.
 type ComicMetadata struct {
-	Title       string `json:"title,omitempty"`
-	Author      string `json:"author,omitempty"`
-	Publisher   string `json:"publisher,omitempty"`
-	Year        *int   `json:"year,omitempty"`
-	Description string `json:"description,omitempty"`
-	Language    string `json:"language,omitempty"`
-	Genre       string `json:"genre,omitempty"`
-	CoverURL    string `json:"coverUrl,omitempty"`
-	Source      string `json:"source"`
+	Title       string   `json:"title,omitempty"`
+	Author      string   `json:"author,omitempty"`
+	Publisher   string   `json:"publisher,omitempty"`
+	Year        *int     `json:"year,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Genre       string   `json:"genre,omitempty"`
+	ExtraTags   string   `json:"tags,omitempty"`
+	Aliases     []string `json:"-"` // source-provided alternative titles, never supplied by the client
+	CoverURL    string   `json:"coverUrl,omitempty"`
+	Source      string   `json:"source"`
+
+	FieldSources      map[string]string `json:"-"`
+	providerID        string
+	preparedCover     *metadataCover
+	coverFailed       bool
+	otherMedium       bool // explicit non-comic edition in a mixed book index
+	detailUnavailable bool // a hit with incomplete provider details
+	corroborated      bool // matching creator on independent exact public hits; never client input
+	yearConflictFrom  int  // never serialize or refill the disputed year
 
 	// External rating from scraping sources
 	ExternalRating          *float64   `json:"externalRating,omitempty"`          // 外部评分原始分数

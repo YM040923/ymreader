@@ -107,7 +107,7 @@ func UpdateLogicalWorkScrapeState(workID, status, scrapeError string, scrapedAt 
 	query := `UPDATE "LogicalWork" SET ` + strings.Join(sets, ", ") + ` WHERE "id" = ?`
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
-		_, err = db.Exec(query, args...)
+		_, err = writeDB.Exec(query, args...)
 		if err == nil || !isSQLiteBusyError(err) {
 			return err
 		}
@@ -142,12 +142,18 @@ func UpsertDetectedLogicalWorks(seeds []LogicalWorkSeed) error {
 	if len(seeds) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := upsertDetectedLogicalWorksTx(tx, seeds); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func upsertDetectedLogicalWorksTx(tx *sql.Tx, seeds []LogicalWorkSeed) error {
 	now := time.Now().UTC()
 	for _, seed := range seeds {
 		root := workmodel.NormalizePath(seed.RootPath)
@@ -216,7 +222,7 @@ func UpsertDetectedLogicalWorks(seeds []LogicalWorkSeed) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func GetLogicalWork(id string) (*LogicalWork, error) {
@@ -342,7 +348,7 @@ func CopyLogicalWorkMetadata(sourceID, targetID string) error {
 	}
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -481,7 +487,7 @@ func UpdateLogicalWorkMetadata(id string, update LogicalWorkMetadataUpdate) erro
 		appendValue("scrapeError", strings.TrimSpace(*update.ScrapeError))
 	}
 	args = append(args, id)
-	result, err := db.Exec(`UPDATE "LogicalWork" SET `+strings.Join(sets, ", ")+` WHERE "id" = ?`, args...)
+	result, err := writeDB.Exec(`UPDATE "LogicalWork" SET `+strings.Join(sets, ", ")+` WHERE "id" = ?`, args...)
 	if err != nil {
 		return err
 	}
@@ -495,6 +501,31 @@ func UpdateLogicalWorkMetadata(id string, update LogicalWorkMetadataUpdate) erro
 func UpdateLogicalWorkCover(id string, update LogicalWorkCoverUpdate) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
+	return updateLogicalWorkCover(id, update)
+}
+
+// Serialize the last check and cache replacement with manual cover selection.
+func ApplyLogicalWorkCover(expected *LogicalWork, update LogicalWorkCoverUpdate, replace bool, save func() error) error {
+	logicalWorkWriteMu.Lock()
+	defer logicalWorkWriteMu.Unlock()
+	row, err := GetLogicalWork(expected.ID)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.MissingSince != nil || row.LibraryID != expected.LibraryID || row.Title != expected.Title ||
+		!replace && (row.MetadataLocked || row.CoverLocked || row.CoverPage != nil) ||
+		replace && (update.CoverLocked == nil || !*update.CoverLocked || update.CoverURL == nil || *update.CoverURL == "") ||
+		row.MetadataLocked != expected.MetadataLocked || row.MetadataSource != expected.MetadataSource || row.CoverLocked != expected.CoverLocked ||
+		!row.UpdatedAt.Equal(expected.UpdatedAt) || row.CoverComicID != expected.CoverComicID || row.CoverSource != expected.CoverSource || row.CoverURL != expected.CoverURL {
+		return fmt.Errorf("作品或封面已变更，已保留当前封面")
+	}
+	if err := save(); err != nil {
+		return err
+	}
+	return updateLogicalWorkCover(row.ID, update)
+}
+
+func updateLogicalWorkCover(id string, update LogicalWorkCoverUpdate) error {
 	sets := []string{`"updatedAt" = ?`}
 	args := []interface{}{time.Now().UTC()}
 	appendValue := func(column string, value interface{}) {
@@ -513,6 +544,8 @@ func UpdateLogicalWorkCover(id string, update LogicalWorkCoverUpdate) error {
 	}
 	if update.CoverPage != nil {
 		appendValue("coverPage", *update.CoverPage)
+	} else if update.CoverURL != nil && *update.CoverURL != "" {
+		appendValue("coverPage", nil)
 	}
 	if update.CoverURL != nil {
 		appendValue("coverUrl", strings.TrimSpace(*update.CoverURL))
@@ -524,7 +557,7 @@ func UpdateLogicalWorkCover(id string, update LogicalWorkCoverUpdate) error {
 		appendValue("coverLocked", *update.CoverLocked)
 	}
 	args = append(args, id)
-	result, err := db.Exec(`UPDATE "LogicalWork" SET `+strings.Join(sets, ", ")+` WHERE "id" = ?`, args...)
+	result, err := writeDB.Exec(`UPDATE "LogicalWork" SET `+strings.Join(sets, ", ")+` WHERE "id" = ?`, args...)
 	if err != nil {
 		return err
 	}
@@ -538,7 +571,7 @@ func UpdateLogicalWorkCover(id string, update LogicalWorkCoverUpdate) error {
 func ClearLogicalWorkMetadata(id string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	result, err := db.Exec(`
+	result, err := writeDB.Exec(`
 		UPDATE "LogicalWork"
 		SET "author" = '',
 		    "publisher" = '',
@@ -690,11 +723,18 @@ func GetLogicalWorkCategoriesByWorkIDs(workIDs []string) (map[string][]ComicCate
 func SeedLogicalWorkRelations(workID string, tags []ComicTagInfo, categories []ComicCategoryInfo) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var locked bool
+	if err := tx.QueryRow(`SELECT "metadataLocked" FROM "LogicalWork" WHERE "id"=?`, workID).Scan(&locked); err != nil {
+		return err
+	}
+	if locked {
+		tags = nil
+	}
 	tagNames := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		if strings.TrimSpace(tag.Name) != "" {
@@ -798,12 +838,15 @@ func MigrateComicSeriesToLogicalWorks() error {
 		return err
 	}
 
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	for _, series := range seriesRows {
+		if IsDrive115Library(series.libraryID) {
+			continue
+		}
 		root := workmodel.NormalizePath(series.root)
 		if root == "" {
 			continue
@@ -858,10 +901,10 @@ func MigrateComicSeriesToLogicalWorks() error {
 				"externalRatingMax" = CASE WHEN "LogicalWork"."metadataLocked" = 1 THEN "LogicalWork"."externalRatingMax" ELSE excluded."externalRatingMax" END,
 				"externalRatingSource" = CASE WHEN "LogicalWork"."metadataLocked" = 1 THEN "LogicalWork"."externalRatingSource" ELSE excluded."externalRatingSource" END,
 				"externalRatingUpdatedAt" = CASE WHEN "LogicalWork"."metadataLocked" = 1 THEN "LogicalWork"."externalRatingUpdatedAt" ELSE excluded."externalRatingUpdatedAt" END,
-				"coverSource" = CASE WHEN "LogicalWork"."coverLocked" = 1 THEN "LogicalWork"."coverSource" ELSE excluded."coverSource" END,
-				"coverComicId" = CASE WHEN "LogicalWork"."coverLocked" = 1 THEN "LogicalWork"."coverComicId" ELSE excluded."coverComicId" END,
-				"coverUrl" = CASE WHEN "LogicalWork"."coverLocked" = 1 THEN "LogicalWork"."coverUrl" ELSE excluded."coverUrl" END,
-				"coverAspectRatio" = CASE WHEN "LogicalWork"."coverLocked" = 1 THEN "LogicalWork"."coverAspectRatio" ELSE excluded."coverAspectRatio" END,
+				"coverSource" = CASE WHEN "LogicalWork"."coverLocked" = 1 OR ("LogicalWork"."coverUrl" != '' AND excluded."coverLocked" = 0) THEN "LogicalWork"."coverSource" ELSE excluded."coverSource" END,
+				"coverComicId" = CASE WHEN "LogicalWork"."coverLocked" = 1 OR ("LogicalWork"."coverUrl" != '' AND excluded."coverLocked" = 0) THEN "LogicalWork"."coverComicId" ELSE excluded."coverComicId" END,
+				"coverUrl" = CASE WHEN "LogicalWork"."coverLocked" = 1 OR ("LogicalWork"."coverUrl" != '' AND excluded."coverLocked" = 0) THEN "LogicalWork"."coverUrl" ELSE excluded."coverUrl" END,
+				"coverAspectRatio" = CASE WHEN "LogicalWork"."coverLocked" = 1 OR ("LogicalWork"."coverUrl" != '' AND excluded."coverLocked" = 0) THEN "LogicalWork"."coverAspectRatio" ELSE excluded."coverAspectRatio" END,
 				"coverLocked" = MAX("LogicalWork"."coverLocked", excluded."coverLocked"),
 				"updatedAt" = MAX("LogicalWork"."updatedAt", excluded."updatedAt"),
 				"lastSeenAt" = excluded."lastSeenAt"
@@ -879,20 +922,19 @@ func MigrateComicSeriesToLogicalWorks() error {
 		`, series.id, workID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`
-			INSERT OR IGNORE INTO "LogicalWorkTag" ("workId", "tagId")
-			SELECT ?, "tagId" FROM "ComicSeriesTag" WHERE "seriesId" = ?
-		`, workID, series.id); err != nil {
+		var keepTags bool
+		if err := tx.QueryRow(`SELECT "metadataLocked" AND EXISTS (SELECT 1 FROM "LogicalWorkTag" WHERE "workId"=?) FROM "LogicalWork" WHERE "id"=?`, workID, workID).Scan(&keepTags); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`
-			INSERT OR IGNORE INTO "LogicalWorkTag" ("workId", "tagId")
-			SELECT ?, ct."tagId"
-			FROM "ComicSeriesItem" si
-			JOIN "ComicTag" ct ON ct."comicId" = si."comicId"
-			WHERE si."seriesId" = ?
-		`, workID, series.id); err != nil {
-			return err
+		if !keepTags {
+			if _, err := tx.Exec(`
+				INSERT OR IGNORE INTO "LogicalWorkTag" ("workId", "tagId")
+				SELECT ?, "tagId" FROM "ComicSeriesTag" WHERE "seriesId" = ?
+				UNION SELECT ?, ct."tagId" FROM "ComicSeriesItem" si
+				JOIN "ComicTag" ct ON ct."comicId" = si."comicId" WHERE si."seriesId" = ?
+			`, workID, series.id, workID, series.id); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(`
 			INSERT OR IGNORE INTO "LogicalWorkCategory" ("workId", "categoryId")
@@ -927,7 +969,7 @@ func firstNonEmptyStore(values ...string) string {
 func ReplaceLogicalWorkTags(workID string, names []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -950,7 +992,7 @@ func ReplaceLogicalWorkTags(workID string, names []string) error {
 func ReplaceLogicalWorkCategories(workID string, slugs []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -973,7 +1015,7 @@ func ReplaceLogicalWorkCategories(workID string, slugs []string) error {
 func ReplaceLogicalWorkAndComicTags(workID string, comicIDs, names []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -1010,7 +1052,7 @@ func ReplaceLogicalWorkAndComicTags(workID string, comicIDs, names []string) err
 func AddLogicalWorkAndComicTags(workIDs, comicIDs, names []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -1043,7 +1085,7 @@ func AddLogicalWorkAndComicTags(workIDs, comicIDs, names []string) error {
 func RemoveLogicalWorkAndComicTags(workIDs, comicIDs, names []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -1078,7 +1120,7 @@ func RemoveLogicalWorkAndComicTags(workIDs, comicIDs, names []string) error {
 func ReplaceLogicalWorkAndComicCategories(workID string, comicIDs, slugs []string) error {
 	logicalWorkWriteMu.Lock()
 	defer logicalWorkWriteMu.Unlock()
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -1119,14 +1161,14 @@ func MarkMissingLogicalWorks(libraryID string, visibleWorkIDs []string) error {
 	hasMemberships := WorkMembershipTableAvailable()
 	if len(visibleWorkIDs) == 0 {
 		if !hasMemberships {
-			_, err := db.Exec(`
+			_, err := writeDB.Exec(`
 				UPDATE "LogicalWork"
 				SET "missingSince" = COALESCE("missingSince", ?), "updatedAt" = ?
 				WHERE "libraryId" = ?
 			`, now, now, libraryID)
 			return err
 		}
-		_, err := db.Exec(`
+		_, err := writeDB.Exec(`
 			UPDATE "LogicalWork"
 			SET "missingSince" = COALESCE("missingSince", ?), "updatedAt" = ?
 			WHERE "libraryId" = ?
@@ -1142,7 +1184,7 @@ func MarkMissingLogicalWorks(libraryID string, visibleWorkIDs []string) error {
 	if hasMemberships {
 		args = append(args, libraryID)
 	}
-	_, err := db.Exec(fmt.Sprintf(`
+	_, err := writeDB.Exec(fmt.Sprintf(`
 		UPDATE "LogicalWork"
 		SET "missingSince" = COALESCE("missingSince", ?), "updatedAt" = ?
 		WHERE "libraryId" = ? AND "id" NOT IN (%s)

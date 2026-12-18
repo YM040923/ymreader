@@ -1,17 +1,26 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/nowen-reader/nowen-reader/internal/archive"
+	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
 // GetPageFile coalesces cold requests and returns a versioned cached file.
 // Cache hits perform an indexed lookup and stat; image bytes are not read here.
 func GetPageFile(comicID string, page int) (*PageFile, error) {
+	return GetPageFileContext(context.Background(), comicID, page)
+}
+
+func GetPageFileContext(ctx context.Context, comicID string, page int) (*PageFile, error) {
+	if store.IsDrive115Comic(comicID) {
+		return Drive115().pageFile(ctx, comicID, page)
+	}
 	if page < 0 {
 		return nil, fmt.Errorf("invalid page index")
 	}
@@ -57,6 +66,29 @@ func GetPageFile(comicID string, page int) (*PageFile, error) {
 	return file, err
 }
 
+func comicPDFPages(fp string) ([]string, error) {
+	count, err := archive.GetPdfPageCount(fp)
+	if err != nil {
+		return nil, err
+	}
+	if count < 1 || count > 100000 {
+		return nil, fmt.Errorf("无法读取 PDF 页数")
+	}
+	pages := make([]string, count)
+	for i := range pages {
+		pages[i] = fmt.Sprintf("page-%04d.png", i+1)
+	}
+	return pages, nil
+}
+
+func renderComicPDFPage(fp string, page int) ([]byte, string, error) {
+	dpi := 200
+	if width, _, err := archive.GetPdfPageSize(fp, page); err == nil && width > 0 {
+		dpi = archive.CalcReadingDPI(width, 1920)
+	}
+	return archive.RenderPdfPage(fp, page, dpi)
+}
+
 func extractReaderPage(comicID, fp, dir string, page int) (*PageFile, error) {
 	pages, err := GetComicPagesEx(comicID)
 	if err != nil {
@@ -69,16 +101,14 @@ func extractReaderPage(comicID, fp, dir string, page int) (*PageFile, error) {
 	var data []byte
 	ext := strings.ToLower(filepath.Ext(pages.Entries[page]))
 	if kind == archive.TypePdf {
-		dpi := 200
-		if width, _, sizeErr := archive.GetPdfPageSize(fp, page); sizeErr == nil && width > 0 {
-			dpi = archive.CalcReadingDPI(width, 1920)
-		}
-		data, ext, err = archive.RenderPdfPage(fp, page, dpi)
+		data, ext, err = renderComicPDFPage(fp, page)
 	} else {
-		reader, openErr := getPooledReader(fp)
+		lease, openErr := getPooledReader(fp)
 		if openErr != nil {
 			return nil, openErr
 		}
+		defer lease.release()
+		reader := lease.reader
 		var mime string
 		switch kind {
 		case archive.TypeMobi, archive.TypeAzw3:

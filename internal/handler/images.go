@@ -121,7 +121,18 @@ func (h *ImageHandler) GetPages(c *gin.Context) {
 		return
 	}
 	start := time.Now()
-	result, err := service.GetComicPagesEx(id)
+	var result *service.PagesResult
+	indexOnly := store.IsDrive115Comic(id) && c.Query("indexed") == "1"
+	if indexOnly {
+		result = service.Drive115().IndexedPages(c.Request.Context(), id)
+		if result == nil {
+			c.Header("Cache-Control", "private, no-store")
+			c.Status(http.StatusNoContent)
+			return
+		}
+	} else {
+		result, err = service.GetComicPagesContext(c.Request.Context(), id)
+	}
 	if err != nil {
 		log.Printf("[pages] GetComicPagesEx failed for %s (%s) after %v: %v", id, comic.Filename, time.Since(start), err)
 		errMsg := err.Error()
@@ -138,6 +149,16 @@ func (h *ImageHandler) GetPages(c *gin.Context) {
 	elapsed := time.Since(start)
 	if elapsed > 2*time.Second {
 		log.Printf("[pages] Slow page list for %s (%s): %d pages in %v", id, comic.Filename, len(result.Entries), elapsed)
+	}
+
+	// The web reader can address each 115 image by index without transferring all archive paths.
+	if store.IsDrive115Comic(id) && c.Query("compact") == "1" && !result.IsNovel {
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(http.StatusOK, gin.H{
+			"comicId": id, "libraryId": comic.LibraryID, "title": comic.Title,
+			"totalPages": len(result.Entries), "isPdf": result.IsPdf, "compact": true,
+		})
+		return
 	}
 
 	type pageInfo struct {
@@ -176,14 +197,13 @@ func (h *ImageHandler) GetPages(c *gin.Context) {
 		pageList[i] = pi
 	}
 
-	// Backfill pageCount if DB value is stale but we just resolved real count
-	totalPages := len(result.Entries)
-	if totalPages > 0 && comic.PageCount <= 0 {
-		_ = store.UpdateComicPageCount(id, totalPages)
+	if !indexOnly {
+		service.SyncParsedFileStats(comic, len(result.Entries))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"comicId":    id,
+		"libraryId":  comic.LibraryID,
 		"title":      comic.Title,
 		"totalPages": len(result.Entries),
 		"pages":      pageList,
@@ -216,7 +236,20 @@ func (h *ImageHandler) GetPageImage(c *gin.Context) {
 	if err := checkComicAccess(c, id); err != nil {
 		return
 	}
-	result, err := service.GetPageFile(id, pageIndex)
+	var result *service.PageFile
+	preview := c.Query("preview") == "1" && store.IsDrive115Comic(id)
+	if preview {
+		result = service.Drive115().CachedPageFile(id, pageIndex)
+		if result == nil {
+			c.Header("Cache-Control", "private, no-store")
+			c.Status(http.StatusNoContent)
+			return
+		}
+	} else if c.Query("recall") == "1" && store.IsDrive115Comic(id) {
+		result = service.Drive115().CachedPageFile(id, pageIndex)
+	} else {
+		result, err = service.GetPageFileContext(c.Request.Context(), id, pageIndex)
+	}
 	if err != nil {
 		errMsg := err.Error()
 		log.Printf("[page] GetPageImage failed for %s page %d: %v", id, pageIndex, err)
@@ -235,6 +268,21 @@ func (h *ImageHandler) GetPageImage(c *gin.Context) {
 		return
 	}
 
+	if c.Query("thumbnail") == "chapter" && !store.IsDrive115Comic(id) {
+		c.Set(contextKeyPrivateImageCache, true)
+		revision := fmt.Sprintf("%x-%x", result.ModTime.UnixNano(), result.Size)
+		name := archive.ChapterThumbnailName(id, revision, pageIndex)
+		if serveCachedThumbnail(c, name) {
+			return
+		}
+		if data, readErr := os.ReadFile(result.Path); readErr == nil {
+			if thumb, cropErr := archive.CropChapterCover(data); cropErr == nil {
+				_ = archive.SaveGeneratedThumbnail(name, thumb)
+				writeThumbnail(c, `"`+revision+`"`, archive.ThumbnailMimeType(thumb), thumb)
+				return
+			}
+		}
+	}
 	file, err := os.Open(result.Path)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Page cache unavailable"})
@@ -268,6 +316,37 @@ func (h *ImageHandler) GetThumbnail(c *gin.Context) {
 	if err := checkComicAccess(c, id); err != nil {
 		return
 	}
+	if c.Query("cached") == "1" {
+		c.Set(contextKeyPrivateImageCache, true)
+		if !serveCachedThumbnail(c, archive.ThumbnailCacheName(id)) {
+			c.Header("Cache-Control", "private, no-store")
+			c.Status(http.StatusNoContent)
+		}
+		return
+	}
+	if store.IsDrive115Comic(id) {
+		c.Set(contextKeyPrivateImageCache, true)
+		service.Drive115().Prioritize(comic.LibraryID, []string{id})
+		if raw, ok := c.GetQuery("chapter"); ok {
+			page, err := strconv.Atoi(raw)
+			if err != nil || page < 0 || page >= comic.PageCount {
+				c.Status(http.StatusBadRequest)
+				return
+			}
+			// A thumbnail miss must never turn scrolling into a cloud read.
+			f, err := store.GetDrive115File(id)
+			if err != nil || !f.Available || !serveCachedThumbnail(c, archive.ChapterThumbnailName(id, f.Revision, page)) {
+				c.Header("Cache-Control", "private, no-store")
+				c.Status(http.StatusNotFound)
+			}
+			return
+		}
+	}
+	name := archive.ThumbnailCacheName(id)
+	// PDF 的文字占位图需经生成链检查，不能直接返回 304。
+	if !strings.EqualFold(filepath.Ext(comic.RelativePath), ".pdf") && !strings.EqualFold(filepath.Ext(comic.Filename), ".pdf") && serveCachedThumbnail(c, name) {
+		return
+	}
 	thumbnail, mimeType, aspectRatio, err := service.GetComicThumbnail(id)
 	if err != nil || thumbnail == nil {
 		log.Printf("[thumbnail] Failed for %s (%s): %v", id, comic.Filename, err)
@@ -282,15 +361,36 @@ func (h *ImageHandler) GetThumbnail(c *gin.Context) {
 		}()
 	}
 
-	// Generate ETag based on thumbnail file mtime + size
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.ThumbnailCacheName(id))
 	etag := fmt.Sprintf(`"%d"`, len(thumbnail))
-	if stat, err := os.Stat(cachePath); err == nil {
-		etag = fmt.Sprintf(`"%s-%s"`,
-			strconv.FormatInt(stat.ModTime().UnixMilli(), 36),
-			strconv.FormatInt(stat.Size(), 36),
-		)
+	if info, err := archive.StatThumbnail(name); err == nil && info.Size() == int64(len(thumbnail)) {
+		etag = thumbnailETag(info)
 	}
+	writeThumbnail(c, etag, mimeType, thumbnail)
+}
+
+func thumbnailETag(info os.FileInfo) string {
+	return `"` + strconv.FormatInt(info.ModTime().UnixMilli(), 36) + "-" + strconv.FormatInt(info.Size(), 36) + `"`
+}
+
+func serveCachedThumbnail(c *gin.Context, name string) bool {
+	path, info, err := archive.ResolveThumbnail(name)
+	if err != nil {
+		return false
+	}
+	etag := thumbnailETag(info)
+	if c.GetHeader("If-None-Match") == etag {
+		writeThumbnail(c, etag, "", nil)
+		return true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	writeThumbnail(c, etag, archive.ThumbnailMimeType(data), data)
+	return true
+}
+
+func writeThumbnail(c *gin.Context, etag, mimeType string, thumbnail []byte) {
 	cacheControl := "public, max-age=300, must-revalidate"
 	if c.GetBool(contextKeyPrivateImageCache) {
 		cacheControl = "private, max-age=300, must-revalidate"
@@ -323,25 +423,7 @@ func (h *ImageHandler) serveSeriesCoverThumbnail(c *gin.Context, seriesID string
 		return
 	}
 
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.SeriesCoverCacheName(seriesID))
-	if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
-		etag := fmt.Sprintf(`"%d"`, len(data))
-		if stat, err := os.Stat(cachePath); err == nil {
-			etag = fmt.Sprintf(`"%s-%s"`,
-				strconv.FormatInt(stat.ModTime().UnixMilli(), 36),
-				strconv.FormatInt(stat.Size(), 36),
-			)
-		}
-		if c.GetHeader("If-None-Match") == etag {
-			c.Header("ETag", etag)
-			c.Status(http.StatusNotModified)
-			return
-		}
-		c.Header("Content-Type", http.DetectContentType(data))
-		c.Header("Cache-Control", "public, max-age=300, must-revalidate")
-		c.Header("Content-Length", strconv.Itoa(len(data)))
-		c.Header("ETag", etag)
-		c.Data(http.StatusOK, c.Writer.Header().Get("Content-Type"), data)
+	if serveCachedThumbnail(c, archive.SeriesCoverCacheName(seriesID)) {
 		return
 	}
 
@@ -371,16 +453,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 		return
 	}
 
-	thumbDir := config.GetThumbnailsDir()
-	if err := os.MkdirAll(thumbDir, 0755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create thumbnails dir"})
-		return
-	}
-	// Use canonical cache path (consistent with GenerateThumbnail)
-	cachePath := filepath.Join(thumbDir, archive.ThumbnailCacheName(id))
-	// Remove old-format cache file ({id}.webp) if it exists to avoid stale data
-	oldCachePath := filepath.Join(thumbDir, id+".webp")
-	_ = os.Remove(oldCachePath)
+	cacheName := archive.ThumbnailCacheName(id)
 
 	contentType := c.GetHeader("Content-Type")
 
@@ -406,7 +479,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 			return
 		}
 
-		if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
+		if err := archive.SaveThumbnail(cacheName, thumbnail); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save thumbnail"})
 			return
 		}
@@ -438,7 +511,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 	// 一键"使用第一张图"作为封面：
 	// - 漫画/图片夹/PDF/EPUB/MOBI/AZW3 都通过 GenerateThumbnail 自动选择最合适的来源
 	if body.UseFirstPage {
-		if err := generateAndSaveFirstPageCover(id, cachePath); err != nil {
+		if err := generateAndSaveFirstPageCover(id); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
@@ -459,7 +532,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to process image"})
 			return
 		}
-		if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
+		if err := archive.SaveThumbnail(cacheName, thumbnail); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save thumbnail"})
 			return
 		}
@@ -482,7 +555,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 			return
 		}
 
-		if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
+		if err := archive.SaveThumbnail(cacheName, thumbnail); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save thumbnail"})
 			return
 		}
@@ -524,7 +597,7 @@ func (h *ImageHandler) UpdateCover(c *gin.Context) {
 			return
 		}
 
-		if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
+		if err := archive.SaveThumbnail(cacheName, thumbnail); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save thumbnail"})
 			return
 		}
@@ -541,33 +614,12 @@ func isMultipart(ct string) bool {
 	return strings.HasPrefix(ct, "multipart/form-data")
 }
 
-// generateAndSaveFirstPageCover 通过通用的 GenerateThumbnail 流程生成封面，
-// 内部按文件类型自动选择：PDF=渲染第一页；EPUB/MOBI/AZW3=取内嵌封面；漫画=取第一张图。
-// 同时把结果按 cover 上传规格 (85% 质量) 重新落盘到 cachePath。
-func generateAndSaveFirstPageCover(comicID, cachePath string) error {
-	// 先清掉可能存在的旧缓存（避免 GenerateThumbnail 直接命中缓存）
-	archive.ClearThumbnailCache(comicID)
-
+func generateAndSaveFirstPageCover(comicID string) error {
 	fp, _, err := service.FindComicFilePath(comicID)
 	if err != nil {
 		return fmt.Errorf("file not found: %w", err)
 	}
-
-	// GenerateThumbnail 已经自动处理了所有格式的 "第一张图" 提取逻辑
-	thumbnail, _, _, err := archive.GenerateThumbnail(fp, comicID)
-	if err != nil {
-		return fmt.Errorf("generate thumbnail: %w", err)
-	}
-	if len(thumbnail) == 0 {
-		return fmt.Errorf("empty thumbnail generated")
-	}
-
-	// GenerateThumbnail 内部已经按 thumbnail 规格落盘到 ThumbnailCacheName(id) 路径，
-	// 这里 cachePath 与之一致，无需重复写入。但保险起见再写一次以与上传/URL分支对齐。
-	if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
-		return fmt.Errorf("save thumbnail: %w", err)
-	}
-	return nil
+	return archive.ReplaceThumbnail(fp, comicID)
 }
 
 // ============================================================
@@ -584,6 +636,10 @@ func (h *ImageHandler) GetPdfFile(c *gin.Context) {
 	}
 
 	if err := checkComicAccess(c, id); err != nil {
+		return
+	}
+	if store.IsDrive115Comic(id) {
+		serveDriveOriginal(c, id, true)
 		return
 	}
 	fp, _, err := service.FindComicFilePath(id)
@@ -731,6 +787,8 @@ func (h *ImageHandler) WarmupPages(c *gin.Context) {
 		StartPage int    `json:"startPage"` // 起始页码（0-based）
 		Count     int    `json:"count"`     // 预热页数; -1 renews only the reading lease
 		SessionID string `json:"sessionId"`
+		Drive115  bool   `json:"drive115"` // Explicit reader preheat, not a legacy range or heartbeat.
+		Image     bool   `json:"image"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid warmup request"})
@@ -740,6 +798,37 @@ func (h *ImageHandler) WarmupPages(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid warmup request"})
 		return
 	}
+	owner := getUserID(c)
+	if body.Image && (!store.IsDrive115Comic(id) || !body.Drive115 || body.Count != 1) {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	if store.IsDrive115Comic(id) && body.Drive115 && body.Count >= 0 {
+		active, ready := service.WarmupDrive115Pages(c.Request.Context(), owner, id, body.SessionID, body.StartPage, body.Count)
+		if body.Image {
+			c.Header("Cache-Control", "private, no-store")
+			if active && ready == 1 && c.Request.Context().Err() == nil {
+				if page := service.Drive115().CachedPageFile(id, body.StartPage); page != nil && page.Size <= 64<<20 {
+					if file, err := os.Open(page.Path); err == nil {
+						defer file.Close()
+						c.Header("Content-Type", page.MimeType)
+						c.Header("Content-Length", strconv.FormatInt(page.Size, 10))
+						c.Writer.Flush()
+						_, _ = io.CopyN(c.Writer, file, page.Size)
+						return
+					}
+				}
+			}
+			c.Status(http.StatusNoContent)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true, "comicId": id, "startPage": body.StartPage,
+			"count": ready, "ready": ready, "sessionActive": active,
+			"sessionTtlSeconds": int(service.ReadingSessionTTL.Seconds()),
+		})
+		return
+	}
 	if body.Count == 0 {
 		body.Count = 8
 	}
@@ -747,7 +836,7 @@ func (h *ImageHandler) WarmupPages(c *gin.Context) {
 		body.Count = 30 // 限制最大预热页数
 	}
 
-	active := service.TouchReadingSession(getUserID(c), id, body.SessionID)
+	active := service.TouchReadingSession(owner, id, body.SessionID)
 	if active && body.Count > 0 {
 		service.WarmupPages(id, body.StartPage, body.Count)
 	}

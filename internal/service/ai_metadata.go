@@ -1,10 +1,10 @@
 package service
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 )
@@ -15,6 +15,10 @@ import (
 
 // TranslateMetadataFields translates metadata fields to the target language.
 func TranslateMetadataFields(cfg AIConfig, fields map[string]string, targetLang string) (map[string]string, error) {
+	return translateMetadataFields(context.Background(), cfg, fields, targetLang, 2)
+}
+
+func translateMetadataFields(ctx context.Context, cfg AIConfig, fields map[string]string, targetLang string, attempts int) (map[string]string, error) {
 	if !cfg.EnableCloudAI || cfg.CloudAPIKey == "" {
 		return nil, fmt.Errorf("cloud AI not configured")
 	}
@@ -41,12 +45,13 @@ Respond ONLY with a valid JSON object containing the translated fields.`, langNa
 	translateCfg.MaxRetries = 0
 	temperature := 0.0
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		prompt := userPrompt
 		if attempt > 0 {
 			prompt += "\n\nThe previous response was invalid or incomplete. Return one complete JSON object only. Do not include reasoning, markdown, or commentary."
 		}
 		content, err := CallCloudLLM(translateCfg, systemPrompt, prompt, &LLMCallOptions{
+			Context:         ctx,
 			Scenario:        "translate",
 			MaxTokens:       maxOutputTokens,
 			Temperature:     &temperature,
@@ -64,8 +69,7 @@ Respond ONLY with a valid JSON object containing the translated fields.`, langNa
 		if parseErr == nil {
 			return result, nil
 		}
-		lastErr = parseErr
-		log.Printf("[Translate] Structured metadata response invalid, retrying once: %v", parseErr)
+		lastErr = &AIProviderError{Kind: AIErrorInvalidResponse, Message: "AI 未返回有效的翻译 JSON 对象"}
 	}
 	return nil, lastErr
 }
@@ -175,13 +179,6 @@ func AIRecognizeComicContent(cfg AIConfig, coverData []byte, pageImages [][]byte
 		return nil, fmt.Errorf("cloud AI not configured")
 	}
 
-	// 检查 provider 是否支持 Vision
-	if preset, ok := ProviderPresets[cfg.CloudProvider]; ok {
-		if !preset.SupportsVision {
-			return nil, fmt.Errorf("provider %s does not support vision/image analysis, cannot recognize comic content", cfg.CloudProvider)
-		}
-	}
-
 	langName := "Chinese (简体中文)"
 	if targetLang == "en" {
 		langName = "English"
@@ -239,51 +236,22 @@ Rules:
 		return nil, fmt.Errorf("no images provided for content recognition")
 	}
 
-	// 记录图片信息，方便调试
-	for i, img := range images {
-		log.Printf("[AI] recognize_content image[%d]: mimeType=%s base64Len=%d", i, img.MimeType, len(img.Base64))
-	}
-
 	content, err := CallCloudLLM(cfg, systemPrompt, userPrompt, &LLMCallOptions{
-		Scenario:  "recognize_content",
-		MaxTokens: 400,
-		Images:    images,
+		Scenario:        "recognize_content",
+		MaxTokens:       800,
+		JSONMode:        true,
+		DisableThinking: true,
+		Images:          images,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	log.Printf("[AI] recognize_content raw response (len=%d): %.500s", len(content), content)
-
-	// 清理 markdown 代码块
-	content = strings.ReplaceAll(content, "```json", "")
-	content = strings.ReplaceAll(content, "```", "")
-	content = strings.TrimSpace(content)
-
-	// 提取 JSON
-	start := strings.Index(content, "{")
-	end := strings.LastIndex(content, "}")
-	if start >= 0 && end > start {
-		content = content[start : end+1]
-	} else {
-		// AI 返回的内容中没有找到 JSON 对象
-		preview := content
-		if len(preview) > 200 {
-			preview = preview[:200]
-		}
-		return nil, fmt.Errorf("AI 返回内容中未包含有效的 JSON 对象，原始响应: %s", preview)
+	meta, _, err := parseComicMetadataReply(content)
+	if err != nil {
+		return nil, err
 	}
-
-	var recognized RecognizedContent
-	if err := json.Unmarshal([]byte(content), &recognized); err != nil {
-		// 记录解析失败的内容，方便调试
-		preview := content
-		if len(preview) > 300 {
-			preview = preview[:300]
-		}
-		return nil, fmt.Errorf("failed to parse AI content recognition response: %w\nContent: %s", err, preview)
-	}
-	return &recognized, nil
+	return &RecognizedContent{Title: meta.Title, Author: meta.Author, Language: meta.Language, Genre: meta.Genre, Year: meta.Year, Tags: meta.Tags}, nil
 }
 
 // detectImageMimeType 检测图片 MIME 类型
@@ -356,30 +324,20 @@ Return a JSON object with these fields (omit empty ones):
 }`, filename)
 
 	content, err := CallCloudLLM(cfg, systemPrompt, userPrompt, &LLMCallOptions{
-		Scenario:  "parse_filename",
-		MaxTokens: 300,
+		Scenario:        "parse_filename",
+		MaxTokens:       600,
+		JSONMode:        true,
+		DisableThinking: true,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	// 清理 markdown 代码块
-	content = strings.ReplaceAll(content, "```json", "")
-	content = strings.ReplaceAll(content, "```", "")
-	content = strings.TrimSpace(content)
-
-	// 提取 JSON
-	start := strings.Index(content, "{")
-	end := strings.LastIndex(content, "}")
-	if start >= 0 && end > start {
-		content = content[start : end+1]
+	meta, group, err := parseComicMetadataReply(content)
+	if err != nil {
+		return nil, err
 	}
-
-	var parsed ParsedFilename
-	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return nil, fmt.Errorf("failed to parse AI response: %w", err)
-	}
-	return &parsed, nil
+	return &ParsedFilename{Title: meta.Title, Author: meta.Author, Group: group, Language: meta.Language, Genre: meta.Genre, Year: meta.Year, Tags: meta.Tags}, nil
 }
 
 // ============================================================
@@ -688,13 +646,6 @@ type CoverAnalysis struct {
 func AnalyzeCoverWithVision(cfg AIConfig, coverData []byte, title, contentType, targetLang string) (*CoverAnalysis, error) {
 	if !cfg.EnableCloudAI || cfg.CloudAPIKey == "" {
 		return nil, fmt.Errorf("cloud AI not configured")
-	}
-
-	// 检查 provider 是否支持 Vision
-	if preset, ok := ProviderPresets[cfg.CloudProvider]; ok {
-		if !preset.SupportsVision {
-			return nil, fmt.Errorf("provider %s does not support vision/image analysis", cfg.CloudProvider)
-		}
 	}
 
 	langName := "Chinese (简体中文)"

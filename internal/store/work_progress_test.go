@@ -47,6 +47,92 @@ func upsertWorkProgressForTest(t *testing.T, update WorkProgressUpdate) (UserWor
 	return progress, applied, nil
 }
 
+func TestWorkProgressLateDeviceOnlyAddsTime(t *testing.T) {
+	setupWorkProgressTest(t)
+	write := func(session string, seq, page, seconds int, final bool) {
+		t.Helper()
+		_, err := RecordReadingActivityWithWork(ReadingActivityInput{
+			UserID: "progress-user", ComicID: "progress-comic", WorkID: "work-progress", UnitID: "unit-a",
+			ClientSessionID: session, Sequence: seq, RelativePage: page, UnitPageCount: 200,
+			ActiveSeconds: seconds, TrackProgress: true, Finalize: final,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(page, seconds int) {
+		t.Helper()
+		cursor, err := GetUserWorkProgress("progress-user", "work-progress")
+		if err != nil || cursor == nil || cursor.AbsolutePage != page {
+			t.Fatalf("expected work page %d, got %+v, %v", page, cursor, err)
+		}
+		var saved, duration int
+		if err := db.QueryRow(`SELECT lastReadPage,totalReadTime FROM UserComicState WHERE userId='progress-user' AND comicId='progress-comic'`).Scan(&saved, &duration); err != nil || saved != page || duration != seconds {
+			t.Fatalf("file position=%d time=%d, want %d/%d: %v", saved, duration, page, seconds, err)
+		}
+	}
+	write("tablet", 2, 10, 8, false)
+	write("phone", 1, 50, 4, false)
+	write("tablet", 2, 10, 8, false)
+	check(50, 12)
+	write("tablet", 3, 11, 10, false)
+	check(50, 14)
+	write("tablet", 4, 11, 12, false)
+	check(50, 16)
+	write("tablet", 5, 6, 14, false)
+	check(6, 18)
+	write("phone", 2, 51, 5, true)
+	write("phone", 3, 53, 6, true)
+	check(6, 20)
+	write("tablet", 6, 2, 16, true)
+	check(2, 22)
+}
+
+func TestOfflineFirstUploadPreservesNewerWorkAndFileAndCountsTimeOnce(t *testing.T) {
+	setupWorkProgressTest(t)
+	input := ReadingActivityInput{UserID: "progress-user", ComicID: "progress-comic", WorkID: "work-progress", UnitID: "unit-a",
+		ClientSessionID: "current", Sequence: 1, RelativePage: 57, UnitPageCount: 200, ActiveSeconds: 10, TrackProgress: true}
+	record := func(event ReadingActivityInput) ReadingActivityResult {
+		t.Helper()
+		result, err := RecordReadingActivityWithWork(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	current := record(input)
+	old := current.WorkProgress.UpdatedAt.UnixMilli() - 60000
+	input.ClientSessionID, input.RelativePage, input.ActiveSeconds = "offline", 4, 20
+	input.ReplayAtMs = &old
+	for i := 0; i < 2; i++ {
+		result := record(input)
+		if result.WorkProgress == nil || result.WorkProgress.AbsolutePage != 57 {
+			t.Fatalf("stale cursor accepted: %+v", result)
+		}
+	}
+	plain := input
+	plain.WorkID, plain.UnitID, plain.ClientSessionID, plain.ActiveSeconds = "", "", "old-file", 3
+	record(plain)
+	var page, seconds int
+	if err := db.QueryRow(`SELECT lastReadPage,totalReadTime FROM UserComicState WHERE userId=? AND comicId=?`, input.UserID, input.ComicID).Scan(&page, &seconds); err != nil || page != 57 || seconds != 33 {
+		t.Fatalf("position=%d time=%d: %v", page, seconds, err)
+	}
+	input.ReplayAtMs, input.Sequence, input.RelativePage = nil, 2, 2
+	if got := record(input); got.WorkProgress.AbsolutePage != 2 {
+		t.Fatalf("intentional page turn blocked: %+v", got)
+	}
+}
+
+func TestOfflineFirstReadCanSeedProgress(t *testing.T) {
+	setupWorkProgressTest(t)
+	at := int64(0)
+	got, err := RecordReadingActivityWithWork(ReadingActivityInput{UserID: "progress-user", ComicID: "progress-comic", WorkID: "work-progress", UnitID: "unit-a",
+		ClientSessionID: "legacy-outbox", Sequence: 3, RelativePage: 8, UnitPageCount: 200, TrackProgress: true, ReplayAtMs: &at})
+	if err != nil || got.WorkProgress == nil || got.WorkProgress.AbsolutePage != 8 {
+		t.Fatalf("first read: %+v %v", got, err)
+	}
+}
+
 func TestWorkProgressPersistsCanonicalCursor(t *testing.T) {
 	setupWorkProgressTest(t)
 

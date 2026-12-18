@@ -30,6 +30,20 @@ export interface SearchResult {
   chapterTitle: string;
   matchText: string; // 匹配的上下文片段
   matchCount: number;
+  positionRatio: number;
+}
+
+export interface NovelSearchResponse {
+  items: SearchResult[];
+  truncated: boolean;
+  scannedChapters: number;
+  totalChapters: number;
+  failedChapters: number;
+}
+
+export interface NovelPosition {
+  chapterIndex: number;
+  positionRatio: number;
 }
 
 export interface ChapterInfo {
@@ -44,13 +58,17 @@ export interface ChapterInfo {
 
 export interface TextReaderViewProps {
   chapters: ChapterInfo[];
-  currentPage: number;
-  onPageChange: (page: number) => void;
+  target: NovelPosition;
+  onPageChange: (page: number, positionRatio?: number) => void;
+  onPositionChange: (target: NovelPosition, ratio: number) => void;
   onTapCenter: () => void;
-  readerTheme?: import("@/components/reader/ReaderToolbar").ReaderTheme;
+  onChapterText: (text: string) => void;
+  preferences: ReturnType<typeof import("./novel-preferences").novelPreferences>;
+  updatePreferences: (patch: Record<string, unknown>) => void;
+  preferenceError: string;
   onShowTOCChange?: (show: boolean) => void;
   onShowSettingsChange?: (show: boolean) => void;
   externalShowTOC?: boolean;
   externalShowSettings?: boolean;
-  comicId?: string;
+  comicId: string;
 }

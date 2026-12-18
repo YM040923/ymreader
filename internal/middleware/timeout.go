@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,7 +24,21 @@ func RequestTimeout(timeout time.Duration) gin.HandlerFunc {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+		limit := timeout
+		route := c.FullPath()
+		// Long polling and cold cloud archives may exceed the ordinary API deadline.
+		if strings.HasSuffix(route, "/api/admin/drive115/authorize/check") {
+			limit = max(limit, 2*time.Minute)
+		} else if strings.HasPrefix(c.Param("id"), "c115_") {
+			_, operation, ok := strings.Cut(route, "/api/comics/:id/")
+			if ok {
+				switch operation {
+				case "pages", "page/:pageIndex", "pdf", "pdf-range", "drive-cover", "download":
+					limit = max(limit, 2*time.Minute)
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), limit)
 		defer cancel()
 
 		c.Request = c.Request.WithContext(ctx)

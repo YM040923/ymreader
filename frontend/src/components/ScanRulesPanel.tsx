@@ -1,71 +1,73 @@
 ﻿"use client";
 
-import { apiPath } from "@/lib/base-path";
+import { useCallback, useEffect, useState } from "react";
+import { ArrowUpRight, Check, Eye, FolderTree, History, Layers, Loader2, Play, RefreshCw, Sparkles } from "lucide-react";
+import { apiPath, appPath } from "@/lib/base-path";
 import { ScanExclusionsPanel } from "@/components/ScanExclusionsPanel";
-import { useEffect, useState, useCallback, useRef } from "react";
-import {
-  Sparkles,
-  FolderTree,
-  Filter,
-  Loader2,
-  Check,
-  AlertTriangle,
-  Play,
-  Eye,
-  RefreshCw,
-  History,
-  Info,
-  Activity,
-  RotateCcw,
-} from "lucide-react";
+import { EbookTypeSettings } from "@/components/SiteSettingsPanel";
+import "./ScanRulesPanel.css";
 
-// ============================================================
-// 扫描规则面板：AI 智能识别 + 可选目录整理
-// ============================================================
-
-type ApplyOn = "newOnly" | "all" | "manual";
+type Scope = "newOnly" | "all";
+type Trigger = Scope | "manual";
 type Confidence = "low" | "medium" | "high";
-type AIScope = "file" | "folderGroup";
-type DirectoryOrganizeMode = "hardlink" | "move";
-type DirectoryOrganizeStrategy = "smartDir" | "flat";
+type Busy = "save" | "preview" | "apply" | "refresh" | "logs";
+type Notice = { error?: boolean; text: string };
 
-interface AIInferRule {
+interface ScanRules {
   enabled: boolean;
-  scope: AIScope;
-  minConfidence: Confidence;
-  applyToComic: boolean;
-  overwriteTitle: boolean;
-  fallbackToRule: boolean;
+  applyOn: Trigger;
+  aiInfer: { enabled: boolean; minConfidence: Confidence; overwriteTitle: boolean };
+  directoryOrganize: {
+    enabled: boolean;
+    mode: "hardlink" | "move";
+    strategy: "smartDir" | "flat";
+    hardlinkTargetDir: string;
+  };
+  filters: { includeExt?: string[]; excludeExt?: string[]; includePathRegex?: string; excludePathRegex?: string };
 }
 
-interface DirectoryOrganizeRule {
-  enabled: boolean;
-  mode: DirectoryOrganizeMode;
-  strategy: DirectoryOrganizeStrategy;
-  hardlinkTargetDir: string;
+interface LatestScan {
+  batchId: string;
+  added: number;
+  finishedAt: number;
 }
 
-interface ScanRuleFilters {
-  includeExt?: string[];
-  excludeExt?: string[];
-  includePathRegex?: string;
-  excludePathRegex?: string;
+interface SettingsResponse {
+  rules: ScanRules;
+  running?: boolean;
+  latestScan?: LatestScan;
 }
 
-interface ScanRulesConfig {
-  enabled: boolean;
-  applyOn: ApplyOn;
-  concurrency: number;
-  aiInfer: AIInferRule;
-  directoryOrganize: DirectoryOrganizeRule;
-  filters: ScanRuleFilters;
+interface Counts {
+  total: number;
+  inferred: number;
+  directoryOrganized: number;
+  skipped: number;
+  failed: number;
+  dryRun: boolean;
+}
+
+interface RunResult extends Counts {
+  physicalTotal: number;
+  aiCandidates: number;
+  batchId: string;
+  durationMs: number;
+  notice?: string;
+  errors?: string[];
+  plans?: { comicId: string; mode: string; from: string; to: string; targetRoot?: string }[];
+}
+
+interface Progress extends Counts {
+  running: boolean;
+  current: number;
+  stageLabel?: string;
+  currentDir?: string;
+  error?: string;
+  manual: boolean;
 }
 
 interface OpLog {
   id: number;
-  batchId: string;
-  comicId?: string;
-  groupId?: number;
   action: string;
   status: string;
   fromValue?: string;
@@ -74,1095 +76,461 @@ interface OpLog {
   createdAt: string;
 }
 
-interface RunResult {
-  batchId: string;
+interface RestoreResult {
   total: number;
-  inferred: number;
-  directoryOrganized: number;
+  restored: number;
   skipped: number;
-  failed: number;
-  dryRun: boolean;
-  durationMs: number;
+  samples: { id: string; oldTitle: string; newTitle: string; filename: string }[] | null;
 }
 
-interface Progress {
-  running: boolean;
-  batchId?: string;
-  stage: string;
-  stageLabel?: string;
-  current: number;
-  total: number;
-  inferred: number;
-  directoryOrganized: number;
-  skipped: number;
-  failed: number;
-  dryRun: boolean;
-  currentDir?: string;
-  startedAt?: number;
-  updatedAt?: number;
-  finishedAt?: number;
-  manual: boolean;
-  error?: string;
-}
-
-const STAGE_MAP: Record<string, { label: string; pct?: number }> = {
-  collecting: { label: "收集目标文件", pct: 5 },
-  filtering: { label: "应用过滤器", pct: 10 },
-  ai_infer: { label: "AI 智能识别" },
-  directory_organize: { label: "目录整理" },
-  done: { label: "已完成", pct: 100 },
-};
-
-const DEFAULTS: ScanRulesConfig = {
-  enabled: false,
-  applyOn: "newOnly",
-  concurrency: 2,
-  aiInfer: {
-    enabled: false,
-    scope: "folderGroup",
-    minConfidence: "medium",
-    applyToComic: true,
-    overwriteTitle: false,
-    fallbackToRule: true,
-  },
-  directoryOrganize: {
-    enabled: false,
-    mode: "hardlink",
-    strategy: "smartDir",
-    hardlinkTargetDir: "",
-  },
-  filters: {},
-};
-
-function normalizeRules(input?: Partial<ScanRulesConfig>): ScanRulesConfig {
+// The server omits false booleans. Retain any legacy fields it returns without
+// offering switches for physical-volume writes or a second grouping mechanism.
+function normalizeRules(value: ScanRules): ScanRules {
   return {
-    ...DEFAULTS,
-    ...(input || {}),
-    aiInfer: { ...DEFAULTS.aiInfer, ...(input?.aiInfer || {}) },
-    directoryOrganize: {
-      ...DEFAULTS.directoryOrganize,
-      ...(input?.directoryOrganize || {}),
+    ...value,
+    enabled: !!value.enabled,
+    applyOn: value.applyOn || "newOnly",
+    aiInfer: {
+      ...value.aiInfer,
+      enabled: !!value.aiInfer?.enabled,
+      minConfidence: value.aiInfer?.minConfidence || "medium",
+      overwriteTitle: !!value.aiInfer?.overwriteTitle,
     },
-    filters: { ...DEFAULTS.filters, ...(input?.filters || {}) },
+    directoryOrganize: {
+      ...value.directoryOrganize,
+      enabled: !!value.directoryOrganize?.enabled,
+      mode: value.directoryOrganize?.mode === "move" ? "move" : "hardlink",
+      strategy: value.directoryOrganize?.strategy || "smartDir",
+      hardlinkTargetDir: value.directoryOrganize?.hardlinkTargetDir || "",
+    },
+    filters: value.filters || {},
   };
 }
 
-export function ScanRulesPanel() {
-  const [rules, setRules] = useState<ScanRulesConfig>(DEFAULTS);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [message, setMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
-  const [lastResult, setLastResult] = useState<RunResult | null>(null);
-  const [logs, setLogs] = useState<OpLog[]>([]);
-  const [showLogs, setShowLogs] = useState(false);
-  const [progress, setProgress] = useState<Progress | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // 还原标题交互状态
-  const [restoring, setRestoring] = useState(false);
-  const [restoreMenuOpen, setRestoreMenuOpen] = useState(false);
-  const [restorePreview, setRestorePreview] = useState<{
-    total: number;
-    samples: Array<{ id: string; oldTitle: string; newTitle: string; filename: string }>;
-    mode: "duplicates" | "ai-rules";
-  } | null>(null);
-
-  const fetchRules = useCallback(async () => {
-    try {
-      const res = await fetch(apiPath("/api/scan-rules"), { credentials: "include" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (data?.rules) setRules(normalizeRules(data.rules));
-      setRunning(!!data?.running);
-    } catch (e) {
-      setMessage({ type: "error", text: `加载失败: ${(e as Error).message}` });
-    } finally {
-      setLoading(false);
+function requestRules(rules: ScanRules): ScanRules {
+  const filters = { ...rules.filters };
+  for (const key of ["includeExt", "excludeExt"] as const) {
+    if (!filters[key]) continue;
+    const values = filters[key].map(value => value.trim()).filter(Boolean);
+    if (rules.enabled && values.some(value => !/^\.[^.,，\s/]+$/.test(value))) {
+      throw new Error("扩展名请带上英文句点，例如 .cbz,.zip");
     }
-  }, []);
-
-  const fetchLogs = useCallback(async (batchId?: string) => {
-    try {
-      const url = batchId
-        ? `/api/scan-rules/logs?batchId=${encodeURIComponent(batchId)}&limit=200`
-        : `/api/scan-rules/logs?limit=100`;
-      const res = await fetch(apiPath(url), { credentials: "include" });
-      if (!res.ok) return;
-      const data = await res.json();
-      setLogs(data?.logs || []);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
-  // 轮询进度（1s/次），执行中或手动启动后才轮询。
-  const fetchProgress = useCallback(async () => {
-    try {
-      const res = await fetch(apiPath("/api/scan-rules/progress"), { credentials: "include" });
-      if (!res.ok) return null;
-      const p = (await res.json()) as Progress;
-      setProgress(p);
-      if (!p.running) {
-        // 已结束：停止轮询 + 刷新运行状态 + 拉取该批次日志
-        setRunning(false);
-        if (pollRef.current) {
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-        }
-        if (p.batchId) fetchLogs(p.batchId);
-      }
-      return p;
-    } catch {
-      return null;
-    }
-  }, [fetchLogs]);
-
-  const startPolling = useCallback(() => {
-    if (pollRef.current) return;
-    // 立即拉一次，随后 1s/次
-    fetchProgress();
-    pollRef.current = setInterval(fetchProgress, 1000);
-  }, [fetchProgress]);
-
-  useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    fetchRules();
-    // 页面加载时检查一次进度：若后台正有任务在跑（例如扫描自动触发了 AI 识别），自动开启轮询。
-    fetchProgress().then((p) => {
-      if (p?.running) {
-        setRunning(true);
-        startPolling();
-      }
-    });
-  }, [fetchRules, fetchProgress, startPolling]);
-
-  const applyRecommendedPreset = () => {
-    setRules(
-      normalizeRules({
-        ...rules,
-        enabled: true,
-        applyOn: "newOnly",
-        aiInfer: {
-          ...rules.aiInfer,
-          enabled: true,
-          scope: "folderGroup",
-          minConfidence: "medium",
-          applyToComic: true,
-          overwriteTitle: false,
-          fallbackToRule: true,
-        },
-        directoryOrganize: {
-          ...rules.directoryOrganize,
-          enabled: true,
-          mode: "hardlink",
-          strategy: "smartDir",
-        },
-      })
-    );
-    setMessage({ type: "info", text: "已套用推荐配置：新增入库后自动识别，并用硬链接生成整理目录。确认无误后点击保存。" });
-  };
-
-  const save = async () => {
-    setSaving(true);
-    setMessage(null);
-    try {
-      const res = await fetch(apiPath("/api/scan-rules"), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(rules),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (data?.rules) setRules(normalizeRules(data.rules));
-      setMessage({ type: "success", text: "已保存" });
-      setTimeout(() => setMessage(null), 2000);
-    } catch (e) {
-      setMessage({ type: "error", text: `保存失败: ${(e as Error).message}` });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const runEngine = async (dryRun: boolean, scope?: ApplyOn) => {
-    setRunning(true);
-    setMessage(null);
-    setLastResult(null);
-    // 先启动轮询，让进度条立刻展示
-    startPolling();
-    try {
-      const url = dryRun ? "/api/scan-rules/preview" : "/api/scan-rules/apply";
-      const body: Record<string, unknown> = {};
-      if (scope) body.scope = scope;
-      const res = await fetch(apiPath(url), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      if (data?.result) {
-        setLastResult(data.result as RunResult);
-        await fetchLogs(data.result.batchId);
-        await fetchProgress();
-        setShowLogs(true);
-        setMessage({
-          type: "success",
-          text: dryRun
-            ? `预览完成（共 ${data.result.total} 项；预计处理 ${data.result.inferred + data.result.directoryOrganized} 项）`
-            : `执行完成（识别 ${data.result.inferred}，目录整理 ${data.result.directoryOrganized}，失败 ${data.result.failed}）`,
-        });
-      }
-    } catch (e) {
-      setMessage({ type: "error", text: `执行失败: ${(e as Error).message}` });
-    } finally {
-      // 轮询会检测 running=false 后自动停止并都同步状态。
-      // 此处不直接 setRunning(false)，有助于避免类似“后台还在跑”的误判。
-      // 但同步 RunScanRules 返回后，progress.running 必为 false，上面 fetchProgress 会送走 spinner。
-    }
-  };
-
-  // 紧急还原：把被 AI 错误覆盖的 Title 重新基于 Filename 派生。
-  // 第一步：dryRun=true 拿预览。
-  // mode: 'duplicates' = 只处理"同标题被多本共用"的污染数据（默认，更安全）
-  //       'ai-rules'   = 重建所有"扫描期统一规则"产生的标题（metadataSource=ai_scan_rules）
-  const restoreTitlesPreview = async (mode: "duplicates" | "ai-rules") => {
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const payload =
-        mode === "duplicates"
-          ? { dryRun: true, onlyDuplicates: true }
-          : { dryRun: true, onlyDuplicates: false, metadataSources: ["ai_scan_rules"] };
-      const res = await fetch(apiPath("/api/scan-rules/restore-titles"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      const r = data?.result || {};
-      setRestorePreview({
-        total: Number(r.total || 0),
-        samples: Array.isArray(r.samples) ? r.samples : [],
-        mode,
-      });
-      if (!r.total) {
-        setMessage({ type: "info", text: "未检测到需要还原的污染标题" });
-        setRestorePreview(null);
-      }
-    } catch (e) {
-      setMessage({ type: "error", text: `预览失败: ${(e as Error).message}` });
-    } finally {
-      setRestoring(false);
-    }
-  };
-
-  // 第二步：用户在弹窗里确认后真正写库。
-  const restoreTitlesConfirm = async () => {
-    if (!restorePreview) return;
-    const mode = restorePreview.mode;
-    setRestoring(true);
-    setMessage(null);
-    try {
-      const payload =
-        mode === "duplicates"
-          ? { dryRun: false, onlyDuplicates: true }
-          : { dryRun: false, onlyDuplicates: false, metadataSources: ["ai_scan_rules"] };
-      const res = await fetch(apiPath("/api/scan-rules/restore-titles"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      const r = data?.result || {};
-      setMessage({
-        type: "success",
-        text: `已还原 ${r.restored || 0} 本（共检测 ${r.total || 0}，跳过 ${r.skipped || 0}）`,
-      });
-      setRestorePreview(null);
-    } catch (e) {
-      setMessage({ type: "error", text: `还原失败: ${(e as Error).message}` });
-    } finally {
-      setRestoring(false);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="space-y-3">
-        <div className="h-32 animate-pulse rounded-2xl bg-card" />
-        <div className="h-32 animate-pulse rounded-2xl bg-card" />
-      </div>
-    );
+    filters[key] = values;
   }
-
-  return (
-    <div className="space-y-6">
-      <ScanExclusionsPanel />
-      {/* 顶部说明卡片 */}
-      <div className="rounded-2xl border border-border/40 bg-gradient-to-br from-accent/5 via-card to-card p-5 sm:p-6">
-        <div className="flex items-start gap-4">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-accent/15 text-accent shrink-0">
-            <Sparkles className="h-6 w-6" />
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div>
-                <h2 className="text-lg font-bold text-foreground">扫描期统一规则</h2>
-                <p className="mt-1 text-sm text-muted leading-relaxed">
-                  新文件入库后可自动完成：智能识别、多层目录归类、整理目录生成。
-                  <br />
-                  <span className="text-accent/80 font-medium">
-                    推荐使用硬链接模式：不移动原文件，只在目标目录生成整理后的镜像。
-                  </span>
-                </p>
-              </div>
-              <button
-                onClick={applyRecommendedPreset}
-                className="shrink-0 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-sm font-medium text-accent hover:bg-accent/15"
-              >
-                一键套用推荐配置
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 进度条：仅在有进度数据时展示 */}
-      {progress && (progress.running || progress.stage === "done") && (
-        <ProgressCard progress={progress} />
-      )}
-
-      {/* 全局开关 */}
-      <SectionCard title="总开关" icon={<Check className="h-4 w-4" />}>
-        <Toggle
-          label="启用扫描规则"
-          desc="关闭后所有动作均不会执行"
-          checked={rules.enabled}
-          onChange={(v) => setRules({ ...rules, enabled: v })}
-        />
-        <FieldRow label="触发时机">
-          <select
-            className="w-full sm:w-auto rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm"
-            value={rules.applyOn}
-            onChange={(e) => setRules({ ...rules, applyOn: e.target.value as ApplyOn })}
-          >
-            <option value="newOnly">仅新增文件（推荐）</option>
-            <option value="all">全库</option>
-            <option value="manual">仅手动触发</option>
-          </select>
-        </FieldRow>
-      </SectionCard>
-
-      {/* AI 智能识别 */}
-      <SectionCard title="AI 智能识别" icon={<Sparkles className="h-4 w-4" />}>
-        <Toggle
-          label="启用"
-          desc="结合父目录与同伴文件名样本，让 AI 推断作品名 / 作者 / 扫图组 / 版本 / 状态等"
-          checked={rules.aiInfer.enabled}
-          onChange={(v) => setRules({ ...rules, aiInfer: { ...rules.aiInfer, enabled: v } })}
-        />
-        <FieldRow label="最低置信度">
-          <select
-            className="w-full sm:w-auto rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm"
-            value={rules.aiInfer.minConfidence}
-            onChange={(e) => setRules({ ...rules, aiInfer: { ...rules.aiInfer, minConfidence: e.target.value as Confidence } })}
-          >
-            <option value="low">低（最宽松）</option>
-            <option value="medium">中（推荐）</option>
-            <option value="high">高（最严格）</option>
-          </select>
-        </FieldRow>
-        <div className="rounded-lg border border-accent/20 bg-accent/5 p-3 text-xs text-muted">
-          AI 现在按作品（Work）识别一次，结果写入作品级元数据；不会再逐话、逐卷覆盖 Comic 标题。
-        </div>
-        <Toggle
-          label="覆盖已有标题"
-          desc="默认仅在标题为空时填充；开启后会强制覆盖"
-          checked={rules.aiInfer.overwriteTitle}
-          onChange={(v) => setRules({ ...rules, aiInfer: { ...rules.aiInfer, overwriteTitle: v } })}
-        />
-      </SectionCard>
-
-      {/* 物理目录整理 */}
-      <SectionCard title="目录整理（硬链接 / 移动）" icon={<FolderTree className="h-4 w-4" />}>
-        <Toggle
-          label="启用目录整理"
-          desc="按 Work/WorkUnit 结构生成整理镜像；单个大 ZIP 保持单文件，多 CBZ 归入同一作品目录"
-          checked={rules.directoryOrganize.enabled}
-          onChange={(v) =>
-            setRules({
-              ...rules,
-              directoryOrganize: { ...rules.directoryOrganize, enabled: v },
-            })
-          }
-        />
-        <FieldRow label="处理方式">
-          <div className="grid gap-2 sm:grid-cols-2">
-            <button
-              type="button"
-              onClick={() =>
-                setRules({
-                  ...rules,
-                  directoryOrganize: { ...rules.directoryOrganize, mode: "hardlink" },
-                })
-              }
-              className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
-                rules.directoryOrganize.mode === "hardlink"
-                  ? "border-accent/60 bg-accent/10 text-accent"
-                  : "border-border/50 hover:bg-card-hover"
-              }`}
-            >
-              <div className="font-medium">创建硬链接（推荐）</div>
-              <div className="mt-0.5 text-muted">原文件不动，目标目录生成整理镜像</div>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setRules({
-                  ...rules,
-                  directoryOrganize: { ...rules.directoryOrganize, mode: "move" },
-                })
-              }
-              className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
-                rules.directoryOrganize.mode === "move"
-                  ? "border-amber-400/60 bg-amber-400/10 text-amber-300"
-                  : "border-border/50 hover:bg-card-hover"
-              }`}
-            >
-              <div className="font-medium">改变当前目录</div>
-              <div className="mt-0.5 text-muted">直接移动/重命名扫描目录内文件</div>
-            </button>
-          </div>
-        </FieldRow>
-        <FieldRow label="整理规则">
-          <select
-            className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm"
-            value={rules.directoryOrganize.strategy}
-            onChange={(e) =>
-              setRules({
-                ...rules,
-                directoryOrganize: {
-                  ...rules.directoryOrganize,
-                  strategy: e.target.value as DirectoryOrganizeStrategy,
-                },
-              })
-            }
-          >
-            <option value="smartDir">按作品模型整理（推荐）</option>
-            <option value="flat">仅按作品名生成一级目录</option>
-          </select>
-        </FieldRow>
-        {rules.directoryOrganize.mode === "hardlink" && (
-          <FieldRow label="硬链接目标目录">
-            <div className="space-y-1">
-              <input
-                type="text"
-                placeholder="留空使用默认整理目录，也可填 D:\\Library\\Nowen-Organized"
-                value={rules.directoryOrganize.hardlinkTargetDir || ""}
-                onChange={(e) =>
-                  setRules({
-                    ...rules,
-                    directoryOrganize: {
-                      ...rules.directoryOrganize,
-                      hardlinkTargetDir: e.target.value,
-                    },
-                  })
-                }
-                className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm font-mono"
-              />
-              <p className="text-[11px] text-muted/70">
-                目标目录不要放在任何扫描目录内部；NAS 上还必须与源文件位于同一文件系统，才能创建硬链接。
-              </p>
-            </div>
-          </FieldRow>
-        )}
-        {rules.directoryOrganize.mode === "move" && (
-          <div className="rounded-lg border border-amber-400/30 bg-amber-400/5 p-3 text-xs text-amber-200">
-            会直接修改当前扫描目录里的文件/文件夹路径，并同步更新数据库引用。建议先点“预览（试运行）”确认整理结果。
-          </div>
-        )}
-      </SectionCard>
-
-      {/* 过滤器 */}
-      <SectionCard title="入库后自动化过滤（高级）" icon={<Filter className="h-4 w-4" />}>
-        <FieldRow label="包含扩展名（逗号分隔）">
-          <input
-            type="text"
-            placeholder="例: .cbz,.zip,.pdf"
-            value={(rules.filters.includeExt || []).join(",")}
-            onChange={(e) =>
-              setRules({
-                ...rules,
-                filters: {
-                  ...rules.filters,
-                  includeExt: parseList(e.target.value),
-                },
-              })
-            }
-            className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm"
-          />
-        </FieldRow>
-        <FieldRow label="排除扩展名">
-          <input
-            type="text"
-            placeholder="例: .epub,.txt"
-            value={(rules.filters.excludeExt || []).join(",")}
-            onChange={(e) =>
-              setRules({
-                ...rules,
-                filters: {
-                  ...rules.filters,
-                  excludeExt: parseList(e.target.value),
-                },
-              })
-            }
-            className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm"
-          />
-        </FieldRow>
-        <FieldRow label="路径包含正则">
-          <input
-            type="text"
-            value={rules.filters.includePathRegex || ""}
-            onChange={(e) =>
-              setRules({ ...rules, filters: { ...rules.filters, includePathRegex: e.target.value } })
-            }
-            className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm font-mono"
-          />
-        </FieldRow>
-        <FieldRow label="自动化处理排除路径正则">
-          <input
-            type="text"
-            value={rules.filters.excludePathRegex || ""}
-            onChange={(e) =>
-              setRules({ ...rules, filters: { ...rules.filters, excludePathRegex: e.target.value } })
-            }
-            className="w-full rounded-lg border border-border/50 bg-card px-3 py-1.5 text-sm font-mono"
-          />
-        </FieldRow>
-        <p className="text-xs text-muted">这里仅影响 AI 识别和自动整理。阻止文件入库请使用上方的“扫描入库排除”。</p>
-      </SectionCard>
-
-      {/* 操作栏 */}
-      <div className="sticky bottom-0 -mx-4 sm:mx-0 px-4 sm:px-0 pb-4 sm:pb-0 bg-background/80 backdrop-blur-xl">
-        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-border/40 bg-card p-3">
-          <button
-            onClick={save}
-            disabled={saving}
-            className="flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white shadow-sm shadow-accent/25 hover:opacity-90 disabled:opacity-50"
-          >
-            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-            保存
-          </button>
-          <button
-            onClick={() => runEngine(true)}
-            disabled={running}
-            title="试运行：仅生成日志，不真正写库"
-            className="flex items-center gap-2 rounded-lg border border-border/50 px-4 py-2 text-sm font-medium hover:bg-card-hover disabled:opacity-50"
-          >
-            {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eye className="h-4 w-4" />}
-            预览（试运行）
-          </button>
-          <button
-            onClick={() => runEngine(false, "newOnly")}
-            disabled={running || !rules.enabled}
-            className="flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/5 px-4 py-2 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-50"
-          >
-            <Play className="h-4 w-4" />
-            执行（仅新增）
-          </button>
-          <button
-            onClick={() => runEngine(false, "all")}
-            disabled={running || !rules.enabled}
-            title="对全库重新应用规则（耗时较长）"
-            className="flex items-center gap-2 rounded-lg border border-border/50 px-4 py-2 text-sm font-medium hover:bg-card-hover disabled:opacity-50"
-          >
-            <RefreshCw className="h-4 w-4" />
-            执行（全库）
-          </button>
-          <div className="ml-auto flex items-center gap-2">
-            <div className="relative">
-              <button
-                onClick={() => setRestoreMenuOpen(!restoreMenuOpen)}
-                disabled={restoring || running}
-                title="基于文件名重新派生标题（修复被 AI 错洗的标题）"
-                className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs font-medium text-red-500 hover:bg-red-500/10 disabled:opacity-50"
-              >
-                {restoring ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RotateCcw className="h-3.5 w-3.5" />
-                )}
-                还原标题
-              </button>
-              {restoreMenuOpen && !restoring && (
-                <>
-                  <div
-                    className="fixed inset-0 z-40"
-                    onClick={() => setRestoreMenuOpen(false)}
-                  />
-                  <div className="absolute right-0 bottom-full mb-2 w-72 rounded-lg border border-border/40 bg-card shadow-lg z-50 overflow-hidden">
-                    <button
-                      onClick={() => {
-                        setRestoreMenuOpen(false);
-                        restoreTitlesPreview("duplicates");
-                      }}
-                      className="w-full px-3 py-2.5 text-left text-xs hover:bg-card-hover border-b border-border/20"
-                    >
-                      <div className="font-medium text-foreground">仅重复标题（安全）</div>
-                      <div className="text-muted mt-0.5">只处理同标题被多本共用的污染数据</div>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setRestoreMenuOpen(false);
-                        restoreTitlesPreview("ai-rules");
-                      }}
-                      className="w-full px-3 py-2.5 text-left text-xs hover:bg-card-hover"
-                    >
-                      <div className="font-medium text-red-500">全部 AI 规则数据（推荐）</div>
-                      <div className="text-muted mt-0.5">
-                        重建所有 metadataSource=ai_scan_rules 的标题
-                      </div>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-            <button
-              onClick={() => {
-                fetchLogs();
-                setShowLogs(true);
-              }}
-              className="flex items-center gap-2 rounded-lg border border-border/50 px-3 py-2 text-xs text-muted hover:text-foreground hover:bg-card-hover"
-            >
-              <History className="h-3.5 w-3.5" />
-              查看日志
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* 状态消息 */}
-      {message && (
-        <div
-          className={`flex items-start gap-3 rounded-xl border p-3 text-sm ${
-            message.type === "error"
-              ? "border-rose-400/30 bg-rose-400/5 text-rose-300"
-              : message.type === "info"
-              ? "border-sky-400/30 bg-sky-400/5 text-sky-300"
-              : "border-emerald-400/30 bg-emerald-400/5 text-emerald-300"
-          }`}
-        >
-          {message.type === "error" ? (
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-          ) : (
-            <Check className="h-4 w-4 shrink-0 mt-0.5" />
-          )}
-          <span>{message.text}</span>
-        </div>
-      )}
-
-      {/* 上次执行结果 */}
-      {lastResult && (
-        <div className="rounded-2xl border border-border/40 bg-card p-4">
-          <div className="flex items-center gap-2 mb-3">
-            <Info className="h-4 w-4 text-accent" />
-            <h3 className="text-sm font-semibold text-foreground">
-              {lastResult.dryRun ? "预览结果" : "执行结果"}
-              <span className="ml-2 text-xs text-muted font-normal">
-                批次 {lastResult.batchId.slice(0, 16)}...
-              </span>
-            </h3>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-center">
-            <Stat label="目标总数" value={lastResult.total} />
-            <Stat label="AI 识别" value={lastResult.inferred} accent />
-            <Stat label="目录整理" value={lastResult.directoryOrganized} accent />
-            <Stat label="跳过" value={lastResult.skipped} dim />
-            <Stat label="失败" value={lastResult.failed} error />
-          </div>
-          <p className="mt-3 text-xs text-muted">用时 {lastResult.durationMs} ms</p>
-        </div>
-      )}
-
-      {/* 还原标题预览弹窗 */}
-      {restorePreview && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
-          onClick={() => setRestorePreview(null)}
-        >
-          <div
-            className="w-full max-w-2xl max-h-[80vh] overflow-hidden rounded-2xl border border-border/40 bg-card shadow-2xl flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 border-b border-border/30 flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-red-500/10 text-red-500 shrink-0">
-                <RotateCcw className="h-5 w-5" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <h3 className="text-base font-semibold text-foreground">
-                  还原标题预览（共 {restorePreview.total} 本待还原）
-                </h3>
-                <p className="text-xs text-muted mt-0.5">
-                  以下为前 {restorePreview.samples.length} 条 old → new 示例。仅处理"同一标题被多本共用"的污染数据。
-                </p>
-              </div>
-            </div>
-            <div className="flex-1 overflow-y-auto divide-y divide-border/20 text-xs">
-              {restorePreview.samples.length === 0 && (
-                <div className="p-5 text-center text-muted">无样本</div>
-              )}
-              {restorePreview.samples.map((s) => (
-                <div key={s.id} className="px-5 py-2.5">
-                  <div className="text-muted truncate" title={s.filename}>
-                    {s.filename}
-                  </div>
-                  <div className="mt-1 flex items-center gap-2">
-                    <span className="line-through text-red-500/80 truncate" title={s.oldTitle}>
-                      {s.oldTitle || "(空)"}
-                    </span>
-                    <span className="text-muted">→</span>
-                    <span className="text-emerald-500 font-medium truncate" title={s.newTitle}>
-                      {s.newTitle}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="px-5 py-3 border-t border-border/30 flex items-center justify-end gap-2">
-              <button
-                onClick={() => setRestorePreview(null)}
-                className="rounded-lg border border-border/50 px-4 py-2 text-sm font-medium hover:bg-card-hover"
-              >
-                取消
-              </button>
-              <button
-                onClick={restoreTitlesConfirm}
-                disabled={restoring || restorePreview.total === 0}
-                className="flex items-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white hover:bg-red-600 disabled:opacity-50"
-              >
-                {restoring ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Check className="h-4 w-4" />
-                )}
-                确认还原 {restorePreview.total} 本
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 操作日志 */}
-      {showLogs && (
-        <div className="rounded-2xl border border-border/40 bg-card overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-3 border-b border-border/30">
-            <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
-              <History className="h-4 w-4" />
-              操作日志（最近 {logs.length} 条）
-            </h3>
-            <button
-              onClick={() => setShowLogs(false)}
-              className="text-xs text-muted hover:text-foreground"
-            >
-              收起
-            </button>
-          </div>
-          <div className="max-h-[400px] overflow-y-auto divide-y divide-border/20">
-            {logs.length === 0 && (
-              <div className="px-4 py-8 text-center text-sm text-muted">暂无日志</div>
-            )}
-            {logs.map((l) => (
-              <div key={l.id} className="px-4 py-2.5 hover:bg-card-hover/50 text-xs">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className={`rounded px-1.5 py-0.5 font-medium ${statusClass(l.status)}`}>
-                    {l.status}
-                  </span>
-                  <span className="text-foreground font-medium">{l.action}</span>
-                  {l.comicId && (
-                    <span className="text-muted/70 font-mono truncate max-w-[200px]">
-                      {l.comicId.slice(0, 12)}…
-                    </span>
-                  )}
-                  <span className="text-muted/50 ml-auto">
-                    {new Date(l.createdAt).toLocaleString()}
-                  </span>
-                </div>
-                {l.message && <div className="text-muted mt-0.5 line-clamp-2">{l.message}</div>}
-                {l.toValue && (
-                  <div className="text-muted/70 mt-0.5 font-mono text-[10px] truncate">
-                    → {l.toValue}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  return { ...rules, filters };
 }
 
-/* ── 子组件 ── */
-function SectionCard({
-  title,
-  icon,
-  children,
-}: {
-  title: string;
-  icon?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="rounded-2xl border border-border/40 bg-card overflow-hidden">
-      <div className="px-5 py-3 border-b border-border/30 flex items-center gap-2">
-        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-accent/10 text-accent">
-          {icon}
-        </span>
-        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-      </div>
-      <div className="p-4 space-y-3">{children}</div>
-    </div>
-  );
+async function request<T>(path = "", method = "GET", body?: unknown): Promise<T> {
+  const response = await fetch(apiPath(`/api/scan-rules${path}`), {
+    credentials: "include", method,
+    ...(body === undefined ? {} : {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(data?.error || `请求失败（HTTP ${response.status}）`);
+  return data as T;
 }
 
-function Toggle({
-  label,
-  desc,
-  checked,
-  onChange,
-}: {
-  label: string;
-  desc?: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
+function Switch({ label, hint, checked, onChange }: {
+  label: string; hint: string; checked: boolean; onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="flex items-start justify-between gap-4 cursor-pointer py-1">
-      <div className="min-w-0">
-        <div className="text-sm font-medium text-foreground">{label}</div>
-        {desc && <div className="text-xs text-muted/70 mt-0.5">{desc}</div>}
-      </div>
-      <button
-        type="button"
-        onClick={() => onChange(!checked)}
-        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-          checked ? "bg-accent" : "bg-card-hover border border-border/50"
-        }`}
-      >
-        <span
-          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-            checked ? "translate-x-6" : "translate-x-1"
-          }`}
-        />
-      </button>
+    <label className="sr-switch">
+      <span><strong>{label}</strong><small>{hint}</small></span>
+      <input type="checkbox" role="switch" aria-label={label} checked={checked} onChange={e => onChange(e.target.checked)} />
     </label>
   );
 }
 
-function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
+function Feedback({ notice }: { notice: Notice | null }) {
+  return notice ? <p className="sr-feedback" role={notice.error ? "alert" : "status"}>{notice.text}</p> : null;
+}
+
+function Result({ result }: { result: RunResult }) {
+  const { dryRun, plans, errors } = result;
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 py-1">
-      <span className="text-sm text-muted">{label}</span>
-      <div className="sm:max-w-[60%]">{children}</div>
+    <div className="sr-result">
+      <h4>{dryRun ? "预览结果" : "执行结果"} · {result.total} 部作品，{result.physicalTotal} 个文件或散图目录</h4>
+      <div className="sr-counts">
+        <span>{dryRun ? "AI 候选作品" : "已补全作品"} <b>{dryRun ? result.aiCandidates : result.inferred}</b></span>
+        <span>{dryRun ? "计划整理" : "已整理"} <b>{result.directoryOrganized}</b></span>
+        <span>跳过 <b>{result.skipped}</b></span>
+        <span>失败 <b>{result.failed}</b></span>
+      </div>
+      {result.notice && <p>{result.notice}</p>}
+      {errors?.map((error, i) => <p role="alert" key={i}>{error}</p>)}
+      {!!plans?.length && <div className="sr-list">
+        <strong>整理路径示例（前 {plans.length} 项）</strong>
+        {plans.map(plan => <div key={plan.comicId}>
+          <span>{plan.mode === "move" ? "移动" : "硬链接"} · {plan.from}</span>
+          <code>→ {plan.mode === "hardlink" && plan.targetRoot ? `${plan.targetRoot.replace(/[\\/]$/, "")}/` : ""}{plan.to}</code>
+        </div>)}
+      </div>}
+      <small>用时 {result.durationMs} 毫秒。跳过和失败按操作计数。</small>
     </div>
   );
 }
 
-function Stat({
-  label,
-  value,
-  accent,
-  dim,
-  error,
-}: {
-  label: string;
-  value: number;
-  accent?: boolean;
-  dim?: boolean;
-  error?: boolean;
-}) {
-  const color = error
-    ? "text-rose-300"
-    : accent
-    ? "text-accent"
-    : dim
-    ? "text-muted"
-    : "text-foreground";
+const actionNames: Record<string, string> = { ai_infer: "AI 作品资料", directory_organize: "文件整理", restore_title: "还原标题" };
+const statusNames: Record<string, string> = { success: "成功", failed: "失败", skipped: "跳过", dryRun: "历史预览" };
+
+export function ScanRulesPanel() {
+  const [rules, setRules] = useState<ScanRules | null>(null);
+  const [saved, setSaved] = useState<ScanRules | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [busy, setBusy] = useState<Busy | null>(null);
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const [latest, setLatest] = useState<LatestScan>();
+  const [scope, setScope] = useState<Scope>("newOnly");
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [result, setResult] = useState<RunResult | null>(null);
+  const [logs, setLogs] = useState<OpLog[] | null>(null);
+  const [toolsNotice, setToolsNotice] = useState<Notice | null>(null);
+
+  const load = useCallback(async () => {
+    setLoadError("");
+    try {
+      const data = await request<SettingsResponse>();
+      const loaded = normalizeRules(data.rules);
+      setRules(loaded);
+      setSaved(loaded);
+      setLatest(data.latestScan);
+      setRunning(!!data.running);
+    } catch (error) {
+      setLoadError(`无法加载入库后操作：${(error as Error).message}`);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  // A progress response can belong to an older run. Only the POST itself
+  // releases the manual busy state, including on a failed request.
+  const polling = running || busy === "apply" || busy === "preview";
+  useEffect(() => {
+    if (!polling) return;
+    let stopped = false;
+    const timer = setInterval(async () => {
+      try {
+        const p = await request<Progress>("/progress");
+        if (stopped) return;
+        setProgress(p);
+        setRunning(p.running);
+        if (!p.running && !p.manual) {
+          setNotice({ error: !!p.error || p.failed > 0, text: p.error || `自动任务结束：补全 ${p.inferred} 部，整理 ${p.directoryOrganized} 项，失败 ${p.failed} 项。` });
+        }
+      } catch (error) {
+        if (stopped) return;
+        setRunning(false);
+        setNotice({ error: true, text: `无法读取进度：${(error as Error).message}` });
+      }
+    }, 1000);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [polling]);
+
+  const edit = (patch: Partial<ScanRules>) => {
+    if (!rules) return;
+    setRules({ ...rules, ...patch });
+    setNotice(null);
+    setResult(null);
+  };
+
+  const refresh = async () => {
+    setBusy("refresh");
+    setResult(null);
+    try {
+      const data = await request<SettingsResponse>();
+      setLatest(data.latestScan);
+      setRunning(!!data.running);
+      setNotice({ text: "已刷新最近一次本地扫描的范围，表单未改变。" });
+    } catch (error) {
+      setNotice({ error: true, text: `刷新失败：${(error as Error).message}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const moving = rules?.directoryOrganize.enabled && rules.directoryOrganize.mode === "move";
+  const dirty = JSON.stringify(rules) !== JSON.stringify(saved);
+  const locked = !!busy || running;
+  const hasAction = rules?.aiInfer.enabled || rules?.directoryOrganize.enabled;
+  const noAdditions = scope === "newOnly" && !latest?.added;
+  const scopeName = scope === "all" ? "所有已启用的本地书库" : `最近一次本地扫描新增的 ${latest?.added || 0} 项`;
+
+  const save = async () => {
+    if (!rules) return;
+    if (rules.enabled && (moving || (rules.applyOn === "all" && hasAction))) {
+      const warning = [
+        rules.applyOn === "all" && "一旦有新增，规则将处理有新增书库内的已有文件。",
+        moving && "移动模式会更改原文件或文件夹的路径。",
+        "确认保存入库后操作？",
+      ].filter(Boolean).join("\n");
+      if (!window.confirm(warning)) return;
+    }
+    setBusy("save");
+    setNotice(null);
+    try {
+      const data = await request<SettingsResponse>("", "PUT", requestRules(rules));
+      const next = normalizeRules(data.rules);
+      setRules(next);
+      setSaved(next);
+      setResult(null);
+      setNotice({ text: "入库后操作已保存。扫描排除和书库归组未改变。" });
+    } catch (error) {
+      setNotice({ error: true, text: `保存失败：${(error as Error).message}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const run = async (dryRun: boolean) => {
+    if (!rules?.enabled || !hasAction || locked || noAdditions || (!dryRun && dirty)) return;
+    if (!dryRun) {
+      const actions = [rules.aiInfer.enabled && "调用云端 AI 补全作品资料", rules.directoryOrganize.enabled && (moving ? "移动原文件或文件夹" : "创建硬链接")].filter(Boolean);
+      if (!window.confirm(`对${scopeName}中符合筛选条件的记录执行：${actions.join("、")}？`)) return;
+    }
+    setBusy(dryRun ? "preview" : "apply");
+    setProgress(null);
+    setNotice(null);
+    setResult(null);
+    try {
+      const data = await request<{ result: RunResult }>(dryRun ? "/preview" : "/apply", "POST", {
+        scope,
+        scanBatchId: scope === "newOnly" ? latest?.batchId : undefined,
+        rules: requestRules(rules),
+      });
+      const r = data.result;
+      setResult(r);
+      setNotice({
+        error: r.failed > 0,
+        text: r.failed ? `${dryRun ? "预览" : "执行"}有 ${r.failed} 项失败，请检查下方详情。`
+          : dryRun ? "已按当前表单预览。未调用 AI，也未写入文件、资料、配置或操作日志。" : "已按保存的规则执行。",
+      });
+      if (!dryRun) setLogs(null);
+    } catch (error) {
+      setNotice({ error: true, text: `${dryRun ? "预览" : "执行"}失败：${(error as Error).message}` });
+    } finally {
+      setRunning(false);
+      setBusy(null);
+    }
+  };
+
+  const fetchLogs = async (batchId?: string) => {
+    setBusy("logs");
+    setToolsNotice(null);
+    try {
+      const batch = batchId ? `&batchId=${encodeURIComponent(batchId)}` : "";
+      const data = await request<{ logs: OpLog[] }>(`/logs?limit=100${batch}`);
+      setLogs(data.logs || []);
+    } catch (error) {
+      setToolsNotice({ error: true, text: `日志加载失败：${(error as Error).message}` });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
-    <div className="rounded-xl bg-background/40 border border-border/30 py-2">
-      <div className={`text-xl font-bold ${color}`}>{value}</div>
-      <div className="text-[10px] text-muted/70 mt-0.5">{label}</div>
-    </div>
-  );
-}
-
-function statusClass(status: string): string {
-  switch (status) {
-    case "success":
-      return "bg-emerald-400/10 text-emerald-300";
-    case "failed":
-      return "bg-rose-400/10 text-rose-300";
-    case "skipped":
-      return "bg-amber-400/10 text-amber-300";
-    case "dryRun":
-      return "bg-sky-400/10 text-sky-300";
-    default:
-      return "bg-muted/10 text-muted";
-  }
-}
-
-function parseList(v: string): string[] {
-  return v
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-/* 进度卡片 */
-function ProgressCard({ progress }: { progress: Progress }) {
-  const stage = STAGE_MAP[progress.stage] || { label: progress.stageLabel || progress.stage };
-  // 计算百分比：AI 阶段按 current/total，其他阶段用映射表
-  let pct = 0;
-  if (progress.stage === "done") {
-    pct = 100;
-  } else if (progress.stage === "ai_infer" && progress.total > 0) {
-    // AI 阶段占总进度 10% ~ 90%
-    pct = 10 + Math.floor((progress.current / progress.total) * 80);
-  } else if (progress.stage === "directory_organize" && progress.total > 0) {
-    // 目录整理阶段占总进度 90% ~ 99%
-    pct = 90 + Math.floor((progress.current / progress.total) * 9);
-  } else if (stage.pct !== undefined) {
-    pct = stage.pct;
-  }
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-
-  const isDone = !progress.running && progress.stage === "done";
-  const elapsedMs =
-    progress.startedAt && progress.updatedAt
-      ? (progress.finishedAt || progress.updatedAt) - progress.startedAt
-      : 0;
-  const elapsedText =
-    elapsedMs > 60000
-      ? `${Math.floor(elapsedMs / 60000)}分${Math.floor((elapsedMs % 60000) / 1000)}秒`
-      : `${Math.max(0, Math.floor(elapsedMs / 1000))}秒`;
-
-  return (
-    <div
-      className={`rounded-2xl border p-4 sm:p-5 ${
-        isDone
-          ? "border-emerald-400/30 bg-emerald-400/5"
-          : progress.error
-          ? "border-rose-400/30 bg-rose-400/5"
-          : "border-accent/30 bg-accent/5"
-      }`}
-    >
-      <div className="flex items-center gap-3 mb-3">
-        {progress.running ? (
-          <Loader2 className="h-5 w-5 animate-spin text-accent shrink-0" />
-        ) : isDone ? (
-          <Check className="h-5 w-5 text-emerald-300 shrink-0" />
-        ) : (
-          <Activity className="h-5 w-5 text-accent shrink-0" />
-        )}
-        <div className="flex-1 min-w-0">
-          <div className="flex flex-wrap items-baseline gap-2">
-            <span className="text-sm font-semibold text-foreground">
-              {isDone ? "本轮已完成" : `正在执行 · ${stage.label}`}
-            </span>
-            {progress.dryRun && (
-              <span className="rounded bg-sky-400/10 text-sky-300 px-1.5 py-0.5 text-[10px] font-medium">
-                预览模式
-              </span>
-            )}
-            {!progress.manual && (
-              <span className="rounded bg-amber-400/10 text-amber-300 px-1.5 py-0.5 text-[10px] font-medium">
-                扫描自动触发
-              </span>
-            )}
-          </div>
-          {progress.currentDir && progress.running && (
-            <div className="text-xs text-muted truncate mt-0.5">
-              处理中：<span className="font-mono text-foreground/80">{progress.currentDir}</span>
-            </div>
-          )}
+    <div className="ym-scan-rules">
+      <div className="ys-heading"><h2>扫描与整理</h2><p>本地书库入库前先排除路径，再识别文件类型。各分区独立保存，115 使用网盘同步。</p></div>
+      <div id="exclusions" className="sr-exclusions"><ScanExclusionsPanel /></div>
+      <EbookTypeSettings />
+      <section className="sr-grouping" id="grouping">
+        <div>
+          <h3><Layers />作品归组</h3>
+          <p>在书库卡片的更多操作中设置层级与文件夹归组。只改变展示，不移动原件。</p>
         </div>
-        <span className="text-sm font-bold text-foreground tabular-nums">{pct}%</span>
-      </div>
+        <a href={appPath("/settings?tab=libraries")} target="_blank" rel="noreferrer">前往书库管理 <ArrowUpRight /></a>
+      </section>
+      <div className="ys-heading"><h2>入库后操作</h2><p>预览使用当前表单，不调用 AI、不写入书库；执行使用已保存的规则。</p></div>
 
-      {/* 进度条 */}
-      <div className="h-2 rounded-full bg-background/60 overflow-hidden">
-        <div
-          className={`h-full rounded-full transition-all duration-500 ${
-            isDone ? "bg-emerald-400" : progress.error ? "bg-rose-400" : "bg-accent"
-          }`}
-          style={{ width: `${pct}%` }}
-        />
-      </div>
+      {!rules ? (
+        <section className="sr-card">
+          {loadError ? <><p role="alert">{loadError}</p><button onClick={load}>重新加载</button></> : <p role="status">正在加载入库后操作…</p>}
+        </section>
+      ) : (
+        <>
+          <section className="sr-card" id="processing" aria-label="入库后操作">
+            <fieldset disabled={locked}>
+              <Switch label="启用入库后操作" checked={rules.enabled} onChange={enabled => edit({ enabled })}
+                hint="只处理已启用的本地书库，不处理 115 书库。关闭后不影响扫描排除与归组。" />
+              {rules.enabled && <>
+                <label className="sr-field">扫描完成后
+                  <select value={rules.applyOn} onChange={e => edit({ applyOn: e.target.value as Trigger })}>
+                    <option value="newOnly">仅处理本次新增文件</option>
+                    <option value="all">处理有新增的书库内全部文件</option>
+                    <option value="manual">仅手动执行</option>
+                  </select>
+                </label>
+                <small>{rules.applyOn === "manual" ? "扫描完成后不会自动执行。手动范围在下方选择。"
+                  : rules.applyOn === "all" ? "包含这些书库中已入库的旧文件。单库扫描不会处理其他书库；没有新增时不执行。"
+                  : "新增按本次实际入库记录计算。原文件更新、书库归属修正都不算新增。"}</small>
+                <div className="sr-actions">
+                  <button type="button" className="sr-link" onClick={() => edit({
+                    applyOn: "newOnly",
+                    aiInfer: { ...rules.aiInfer, enabled: true, minConfidence: "medium", overwriteTitle: false },
+                    directoryOrganize: { ...rules.directoryOrganize, enabled: true, mode: "hardlink", strategy: "smartDir" },
+                  })}>套用预设：仅新增 · AI 补全 + 硬链接</button>
+                </div>
+                <div className="sr-divider">
+                  <h3><Sparkles />作品资料</h3>
+                  <Switch label="用 AI 补全作品资料" checked={rules.aiInfer.enabled}
+                    hint="执行时按作品把目录名、标题和卷话样本发给云端 AI。只写作品资料和标签，不改分卷标题或文件名。"
+                    onChange={enabled => edit({ aiInfer: { ...rules.aiInfer, enabled } })} />
+                  {rules.aiInfer.enabled && <div className="sr-options">
+                    <label className="sr-field">最低置信度
+                      <select value={rules.aiInfer.minConfidence} onChange={e => edit({ aiInfer: { ...rules.aiInfer, minConfidence: e.target.value as Confidence } })}>
+                        <option value="high">高</option><option value="medium">中</option><option value="low">低</option>
+                      </select>
+                    </label>
+                    <Switch label="允许替换已有作品标题" checked={rules.aiInfer.overwriteTitle}
+                      hint="默认只填空缺。已锁定、手动维护或已由其他来源填写的作品资料会跳过。"
+                      onChange={overwriteTitle => edit({ aiInfer: { ...rules.aiInfer, overwriteTitle } })} />
+                  </div>}
+                </div>
+                <div className="sr-divider">
+                  <h3><FolderTree />本地文件</h3>
+                  <Switch label="整理文件目录" checked={rules.directoryOrganize.enabled}
+                    hint="按书库的作品路径整理磁盘文件，与资料补全独立。默认创建硬链接，原文件留在原处。"
+                    onChange={enabled => edit({ directoryOrganize: { ...rules.directoryOrganize, enabled, mode: "hardlink" } })} />
+                  {rules.directoryOrganize.enabled && <div className="sr-options">
+                    <label className="sr-field">整理方式
+                      <select value={rules.directoryOrganize.mode} onChange={e => edit({ directoryOrganize: { ...rules.directoryOrganize, mode: e.target.value === "move" ? "move" : "hardlink" } })}>
+                        <option value="hardlink">创建硬链接，保留原文件</option>
+                        <option value="move">移动原文件或文件夹</option>
+                      </select>
+                    </label>
+                    {moving ? <p className="sr-warning">将直接修改书库中的文件路径并更新阅读引用。请先预览目标路径。</p> :
+                      <label className="sr-field">硬链接目标目录
+                        <input type="text" value={rules.directoryOrganize.hardlinkTargetDir} placeholder="留空使用默认整理目录" spellCheck={false}
+                          onChange={e => edit({ directoryOrganize: { ...rules.directoryOrganize, hardlinkTargetDir: e.target.value } })} />
+                        <small>须在扫描目录之外，并与源文件在同一文件系统。预览不测试写入权限或跨盘链接。</small>
+                      </label>}
+                    <label className="sr-field">没有作品路径时
+                      <select value={rules.directoryOrganize.strategy} onChange={e => edit({ directoryOrganize: { ...rules.directoryOrganize, strategy: e.target.value === "flat" ? "flat" : "smartDir" } })}>
+                        <option value="smartDir">保留有效目录层级</option><option value="flat">只保留首层目录</option>
+                      </select>
+                    </label>
+                  </div>}
+                </div>
+                <details className="sr-divider">
+                  <summary>入库后筛选条件{Object.values(rules.filters).some(value => value?.length) ? " · 已设置" : ""}</summary>
+                  <p>仅筛选要补全资料或整理的文件，不阻止入库。按书库相对路径匹配，条件留空不限。</p>
+                  <div className="sr-grid">
+                    {(["includeExt", "excludeExt"] as const).map(key => <label key={key} className="sr-field">
+                      {key === "includeExt" ? "只处理扩展名" : "跳过扩展名"}
+                      <input type="text" placeholder=".cbz,.zip" value={rules.filters[key]?.join(",") || ""} spellCheck={false}
+                        onChange={e => edit({ filters: { ...rules.filters, [key]: e.target.value.split(/[,，]/) } })} />
+                    </label>)}
+                    {(["includePathRegex", "excludePathRegex"] as const).map(key => <label key={key} className="sr-field">
+                      {key === "includePathRegex" ? "路径包含正则" : "路径排除正则"}
+                      <input type="text" spellCheck={false} value={rules.filters[key] || ""}
+                        onChange={e => edit({ filters: { ...rules.filters, [key]: e.target.value } })} />
+                    </label>)}
+                  </div>
+                </details>
+              </>}
+            </fieldset>
+            <div className="sr-actions">
+              <button className="sr-primary" disabled={locked || !dirty} onClick={save}>
+                {busy === "save" ? <Loader2 className="animate-spin" /> : <Check />}保存入库后操作
+              </button>
+              {dirty && <small>有未保存的更改{rules.enabled && "，可先预览"}</small>}
+              {rules.enabled && !hasAction && <small>请开启至少一项操作后再预览或执行。</small>}
+            </div>
+            {rules.enabled && hasAction && <div className="sr-divider">
+              <h3>预览与手动执行</h3>
+              <label className="sr-field">本次范围
+                <select disabled={locked} value={scope} onChange={e => { setScope(e.target.value as Scope); setResult(null); setNotice(null); }}>
+                  <option value="newOnly">最近一次本地扫描新增（{latest?.added || 0} 项）</option>
+                  <option value="all">全部已启用的本地书库</option>
+                </select>
+              </label>
+              {scope === "newOnly" && <div className="sr-actions">
+                <small>{latest?.finishedAt ? `${new Date(latest.finishedAt).toLocaleString()} · 新增 ${latest.added} 项。` : "本次启动后尚无本地扫描记录。"}
+                  只保留最后一批，空批次也会替换，服务重启后清空。</small>
+                <button className="sr-link" onClick={refresh} disabled={locked}><RefreshCw />刷新范围</button>
+              </div>}
+              <p>预览使用当前表单，不调用 AI，只统计候选作品并检查整理路径。手动执行使用已保存的规则，不改变自动触发方式。</p>
+              <div className="sr-actions">
+                <button onClick={() => run(true)} disabled={locked || noAdditions}><Eye />预览当前表单</button>
+                <button onClick={() => run(false)} disabled={locked || dirty || noAdditions}><Play />{scope === "all" ? "执行全部本地书库" : "执行本批新增"}</button>
+              </div>
+            </div>}
+            {polling && <div role="status" className="sr-progress">
+              <Loader2 className="animate-spin" />{busy === "preview" ? "正在预览" : "正在执行"}
+              {progress?.running && <><span>{progress.stageLabel} · {progress.current}/{progress.total}</span><small>{progress.currentDir}</small>
+                <progress aria-label={progress.stageLabel} value={progress.current} max={Math.max(1, progress.total)} /></>}
+            </div>}
+            <Feedback notice={notice} />
+            {result && <Result result={result} />}
+          </section>
 
-      {/* 统计 */}
-      <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2 text-center text-xs">
-        <MiniStat label="总项" value={progress.total} />
-        <MiniStat label="已处理" value={progress.current} accent />
-        <MiniStat label="AI 识别" value={progress.inferred} accent />
-        <MiniStat label="目录整理" value={progress.directoryOrganized} accent />
-        <MiniStat label="跳过" value={progress.skipped} dim />
-        <MiniStat label="失败" value={progress.failed} error />
-      </div>
-
-      <div className="mt-2 text-[11px] text-muted/70 flex items-center gap-3">
-        {progress.batchId && <span className="font-mono">{progress.batchId.slice(0, 16)}…</span>}
-        <span>耗时 {elapsedText}</span>
-        {progress.error && <span className="text-rose-300">· {progress.error}</span>}
-      </div>
+          <section id="scan-logs" className="sr-card" aria-label="操作记录">
+            <div className="sr-actions">
+              <h3><History />操作日志</h3>
+              <button disabled={locked} onClick={() => fetchLogs()}>查看最近日志</button>
+              {result && !result.dryRun && <button disabled={locked} onClick={() => fetchLogs(result.batchId)}>查看本次执行日志</button>}
+              {logs && <button disabled={locked} onClick={() => setLogs(null)}>收起日志</button>}
+            </div>
+            {logs && <div className="sr-list">
+              {!logs.length && <p>暂无操作记录。</p>}
+              {logs.map(log => <div key={log.id}>
+                <strong>{actionNames[log.action] || log.action} · {statusNames[log.status] || log.status}</strong>
+                <small>{new Date(log.createdAt).toLocaleString()}</small>
+                {log.fromValue && <code>{log.fromValue}</code>}{log.toValue && <code>→ {log.toValue}</code>}
+                {log.message && (log.status !== "success" || !log.toValue) && <p>{log.message}</p>}
+              </div>)}
+            </div>}
+            <Feedback notice={toolsNotice} />
+            <div className="ys-actions"><a href={appPath('/settings?tab=data-admin&highlight=titles')}>到数据管理还原历史分卷标题 <ArrowUpRight /></a></div>
+          </section>
+        </>
+      )}
     </div>
   );
 }
 
-function MiniStat({
-  label,
-  value,
-  accent,
-  dim,
-  error,
-}: {
-  label: string;
-  value: number;
-  accent?: boolean;
-  dim?: boolean;
-  error?: boolean;
-}) {
-  const color = error
-    ? "text-rose-300"
-    : accent
-    ? "text-accent"
-    : dim
-    ? "text-muted"
-    : "text-foreground";
-  return (
-    <div className="rounded-lg bg-background/40 border border-border/30 py-1.5">
-      <div className={`text-base font-bold tabular-nums ${color}`}>{value}</div>
-      <div className="text-[10px] text-muted/70 mt-0.5">{label}</div>
+export function TitleRepairPanel() {
+  const [restore, setRestore] = useState<{ mode: 'duplicates' | 'ai'; preview: RestoreResult } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  async function restoreTitles(mode: 'duplicates' | 'ai', dryRun: boolean) {
+    if (busy || (!dryRun && restore?.mode !== mode)) return;
+    setBusy(true);
+    setNotice(null);
+    setRestore(null);
+    try {
+      const progress = await request<Progress>('/progress');
+      if (progress.running) throw new Error('入库后操作正在运行，请稍后重试。');
+      const { result } = await request<{ result: RestoreResult }>('/restore-titles', 'POST', {
+        dryRun, onlyDuplicates: mode === 'duplicates', metadataSources: mode === 'ai' ? ['ai_scan_rules'] : undefined,
+      });
+      if (dryRun && result.total) setRestore({ mode, preview: result });
+      else setNotice({ error: !dryRun && result.restored < result.total,
+        text: dryRun ? '没有需要还原的标题。' : `已还原 ${result.restored} 项，共 ${result.total} 项待处理，另跳过 ${result.skipped} 项。` });
+    } catch (error) { setNotice({ error: true, text: `还原标题失败：${(error as Error).message}` }); }
+    finally { setBusy(false); }
+  }
+  return <div className="ym-scan-rules" id="titles"><section className="sr-card">
+    <h3>还原历史分卷标题</h3>
+    <p>按文件名重建全部已启用本地书库的分卷标题，不还原作品资料。先预览再确认，不使用入库后筛选条件。</p>
+    <div className="sr-actions">
+      <button disabled={busy} onClick={() => restoreTitles('duplicates', true)}>预览重复标题</button>
+      <button disabled={busy} onClick={() => restoreTitles('ai', true)}>预览旧版 AI 写入的标题</button>
     </div>
-  );
+    {busy && <p role="status">正在处理…</p>}
+    {restore && <div className="sr-result">
+      <h4>{restore.mode === 'duplicates' ? '重复标题' : '旧版 AI 标题'} · 待还原 {restore.preview.total} 项</h4>
+      <div className="sr-list">{restore.preview.samples?.map(sample => <div key={sample.id}>
+        <small>{sample.filename}</small><span>{sample.oldTitle || '（空）'} → {sample.newTitle}</span>
+      </div>)}</div>
+      <div className="sr-actions">
+        <button onClick={() => setRestore(null)}>取消</button>
+        <button className="sr-danger" onClick={() => restoreTitles(restore.mode, false)}>确认还原 {restore.preview.total} 项</button>
+      </div>
+    </div>}
+    <Feedback notice={notice} />
+  </section></div>;
 }

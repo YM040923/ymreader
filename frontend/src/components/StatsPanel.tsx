@@ -674,7 +674,7 @@ export default function StatsPanel() {
           <button
             onClick={() => setShowExportMenu(!showExportMenu)}
             className="flex h-9 w-9 items-center justify-center rounded-lg bg-card text-muted transition-colors hover:text-foreground"
-            title="导出数据"
+            title={t.dataExport.title} aria-label={t.dataExport.title} aria-expanded={showExportMenu}
           >
             <Download className="h-4 w-4" />
           </button>
@@ -687,7 +687,7 @@ export default function StatsPanel() {
                 className="flex items-center gap-2.5 px-4 py-2.5 text-xs text-foreground hover:bg-card-hover transition-colors"
               >
                 <FileText className="h-3.5 w-3.5 text-accent" />
-                JSON 完整备份
+                {t.dataExport.jsonFull}
               </a>
               <a
                 href={apiPath("/api/export/csv/sessions")}
@@ -696,7 +696,7 @@ export default function StatsPanel() {
                 className="flex items-center gap-2.5 px-4 py-2.5 text-xs text-foreground hover:bg-card-hover transition-colors"
               >
                 <BarChart3 className="h-3.5 w-3.5 text-emerald-400" />
-                CSV 阅读记录
+                {t.dataExport.csvSessions}
               </a>
               <a
                 href={apiPath("/api/export/csv/comics")}
@@ -705,7 +705,7 @@ export default function StatsPanel() {
                 className="flex items-center gap-2.5 px-4 py-2.5 text-xs text-foreground hover:bg-card-hover transition-colors"
               >
                 <BookOpen className="h-3.5 w-3.5 text-amber-400" />
-                CSV 漫画库
+                {t.dataExport.csvComics}
               </a>
             </div>
           )}

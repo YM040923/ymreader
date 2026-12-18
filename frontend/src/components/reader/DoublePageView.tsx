@@ -1,10 +1,11 @@
 "use client";
 
 import Image from "next/image";
-import { useMemo, useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import type { ReaderTheme } from "@/components/reader/ReaderToolbar";
 import type { FitMode } from "@/types/reader";
-import { useImagePreloader } from "@/hooks/useImagePreloader";
+import { useImagePreloader, useReaderImage } from "@/hooks/useImagePreloader";
+import { adjacentReaderPage, spreadStart } from "@/lib/reader/continuousReading";
 
 interface DoublePageViewProps {
   pages: string[];
@@ -19,6 +20,8 @@ interface DoublePageViewProps {
   preloadCount?: number;
   /** 漫画 ID，用于触发后端预热 */
   comicId?: string;
+  physicalPage?: number;
+  physicalTotal?: number;
   /** 翻页超出边界时触发 */
   onBoundaryReached?: (direction: "next" | "prev") => void;
   /** 封面单独显示（错页1页），日漫见开页对齐用 */
@@ -40,15 +43,16 @@ export default function DoublePageView({
   containerWidth,
   preloadCount = 4,
   comicId,
+  physicalPage,
+  physicalTotal,
   onBoundaryReached,
   coverAlone = false,
   noGap = true,
   imageFilter = "",
 }: DoublePageViewProps) {
-  const [loadedLeft, setLoadedLeft] = useState(false);
-  const [loadedRight, setLoadedRight] = useState(false);
-  const [errorLeft, setErrorLeft] = useState(false);
-  const [errorRight, setErrorRight] = useState(false);
+  const preloads = useImagePreloader(pages, currentPage, preloadCount, comicId, physicalPage, physicalTotal, {
+    mode: "double", coverAlone,
+  });
   const [isMobile, setIsMobile] = useState(false);
   const [showMobileHint, setShowMobileHint] = useState(false);
 
@@ -76,20 +80,7 @@ export default function DoublePageView({
     return () => clearTimeout(timer);
   }, [showMobileHint]);
 
-  // Preload next pages
-  useImagePreloader(pages, currentPage, preloadCount, comicId);
-
-  // 计算当前“跨页”起始页索引：
-  //  - coverAlone=false: [0,1] [2,3] [4,5]...   →  spreadIndex 取偶数
-  //  - coverAlone=true : [0]   [1,2] [3,4]...   →  第 0 页单独；其余 (page-1) 取偶 + 1 配对
-  const spreadIndex = useMemo(() => {
-    if (coverAlone) {
-      if (currentPage <= 0) return 0;
-      // 第 1 页起，每两页一组，组首页为奇数：1,3,5,...
-      return currentPage % 2 === 1 ? currentPage : currentPage - 1;
-    }
-    return currentPage % 2 === 0 ? currentPage : currentPage - 1;
-  }, [currentPage, coverAlone]);
+  const spreadIndex = spreadStart(currentPage, coverAlone);
 
   // 当前是否为“封面单页”状态
   const isCoverSpread = coverAlone && spreadIndex === 0;
@@ -104,45 +95,19 @@ export default function DoublePageView({
     ? (direction === "ltr" ? null : pages[0] ?? null)
     : pages[rightPageIndex] ?? null;
 
-  useEffect(() => {
-    setLoadedLeft(false);
-    setLoadedRight(false);
-    setErrorLeft(false);
-    setErrorRight(false);
-  }, [spreadIndex]);
-
-  // 检查缓存图片：切换模式后，如果图片已在浏览器缓存中加载完成，onLoad 可能不触发
-  const leftImgRef = useRef<HTMLImageElement>(null);
-  const rightImgRef = useRef<HTMLImageElement>(null);
-  useEffect(() => {
-    const left = leftImgRef.current;
-    if (left && left.complete && left.naturalWidth > 0) setLoadedLeft(true);
-    const right = rightImgRef.current;
-    if (right && right.complete && right.naturalWidth > 0) setLoadedRight(true);
-  });
+  const leftImage = useReaderImage(leftPage, preloads);
+  const rightImage = useReaderImage(rightPage, preloads);
 
   // 翻页逻辑
   const goForward = useCallback(() => {
-    // 封面单页时，下一组只前进 1 页（[0] -> [1,2]）
-    const step = isCoverSpread ? 1 : 2;
-    const target = spreadIndex + step;
+    const target = adjacentReaderPage("double", spreadIndex, 1, coverAlone);
     if (target >= pages.length) onBoundaryReached?.("next");
-    else onPageChange(Math.min(pages.length - 1, target));
-  }, [spreadIndex, pages.length, onPageChange, onBoundaryReached, isCoverSpread]);
+    else onPageChange(target);
+  }, [spreadIndex, pages.length, onPageChange, onBoundaryReached, coverAlone]);
 
   const goBack = useCallback(() => {
-    if (spreadIndex <= 0) {
-      onBoundaryReached?.("prev");
-      return;
-    }
-    if (coverAlone) {
-      // 上一组：当前 spreadIndex 是 1,3,5,... 回退到上一组
-      // [1,2] -> [0]（封面单页），[3,4] -> [1,2]，...
-      const target = spreadIndex === 1 ? 0 : spreadIndex - 2;
-      onPageChange(Math.max(0, target));
-    } else {
-      onPageChange(Math.max(0, spreadIndex - 2));
-    }
+    if (spreadIndex === 0) onBoundaryReached?.("prev");
+    else onPageChange(adjacentReaderPage("double", spreadIndex, -1, coverAlone));
   }, [spreadIndex, onPageChange, onBoundaryReached, coverAlone]);
 
   // 触摸事件处理
@@ -246,14 +211,10 @@ export default function DoublePageView({
   const renderPage = (
     pageUrl: string | null,
     pageIndex: number,
-    loaded: boolean,
-    setLoaded: (v: boolean) => void,
-    error: boolean,
-    setError: (v: boolean) => void,
-    keyPrefix: string,
-    imgRef?: React.RefObject<HTMLImageElement | null>,
-    side: "left" | "right" = "left"
+    image: ReturnType<typeof useReaderImage>,
+    side: "left" | "right"
   ) => {
+    const { loaded, error } = image;
     if (!pageUrl) {
       // 判断是否为最后一组 spread 的右页（总页数为奇数时）
       const isLastSpread = spreadIndex >= pages.length - 1 || (coverAlone && spreadIndex >= pages.length - 2);
@@ -294,7 +255,7 @@ export default function DoublePageView({
               <span className="text-2xl">⚠️</span>
               <p className={`text-xs ${readerTheme === "day" ? "text-gray-400" : "text-white/40"}`}>加载失败，请检查网络</p>
               <button
-                onClick={(e) => { e.stopPropagation(); setError(false); setLoaded(false); }}
+                onClick={(e) => { e.stopPropagation(); image.retry(); }}
                 className="min-h-[44px] rounded-lg bg-accent/20 px-4 py-2 text-xs font-medium text-accent hover:bg-accent/30 active:bg-accent/40 transition-colors"
               >重试</button>
             </div>
@@ -303,25 +264,30 @@ export default function DoublePageView({
         {useRealData ? (
           /* eslint-disable-next-line @next/next/no-img-element */
           <img
-            ref={imgRef}
-            key={`${keyPrefix}-${pageIndex}`}
-            src={pageUrl}
+            ref={image.ref}
+            key={image.key}
+            fetchPriority="high"
+            data-reader-url={pageUrl}
+            src={image.src}
             alt={`Page ${pageIndex + 1}`}
             className={`${getImageClass(loaded)}`}
             style={imageFilter ? { filter: imageFilter } : undefined}
-            onLoad={() => setLoaded(true)}
-            onError={() => setError(true)}
+            onLoad={image.onLoad}
+            onError={image.onError}
           />
         ) : (
           <Image
-            key={`${keyPrefix}-${pageIndex}`}
+            ref={image.ref}
+            key={image.key}
+            priority
+            fetchPriority="high"
             src={pageUrl}
             alt={`Page ${pageIndex + 1}`}
             fill
             className={`${getImageClass(loaded)}`}
             style={imageFilter ? { filter: imageFilter } : undefined}
-            onLoad={() => setLoaded(true)}
-            onError={() => setError(true)}
+            onLoad={image.onLoad}
+            onError={image.onError}
             sizes="50vw"
           />
         )}
@@ -342,11 +308,11 @@ export default function DoublePageView({
         className={`flex h-full items-center justify-center ${noGap ? "gap-0" : "gap-1 p-4"}`}
         style={containerWidth ? { width: containerWidth, maxWidth: "100%", margin: "0 auto" } : undefined}
       >
-        {renderPage(leftPage, leftPageIndex, loadedLeft, setLoadedLeft, errorLeft, setErrorLeft, "left", leftImgRef, "left")}
+        {renderPage(leftPage, leftPageIndex, leftImage, "left")}
         {!noGap && (
           <div className={`h-[80%] w-px ${readerTheme === "day" ? "bg-gray-300" : "bg-white/5"}`} />
         )}
-        {renderPage(rightPage, rightPageIndex, loadedRight, setLoadedRight, errorRight, setErrorRight, "right", rightImgRef, "right")}
+        {renderPage(rightPage, rightPageIndex, rightImage, "right")}
       </div>
 
       {/* 移动端双页模式提示 */}

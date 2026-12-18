@@ -8,6 +8,21 @@ import (
 	"github.com/nowen-reader/nowen-reader/internal/model"
 )
 
+func TestEbookDetectionUsesLibraryTypeBeforeLegacyRoots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "new-library", "book.epub")
+	for _, tc := range []struct {
+		kind, mode string
+		want       bool
+	}{
+		{"comic", "comics", true}, {"comic", "off", false}, {"novel", "comics", false},
+		{"mixed", "comics", false}, {"mixed", "all", true}, {"novel", "all", true},
+	} {
+		if detectEbookInSource(tc.mode, ebookPathSource(tc.kind, path)) != tc.want {
+			t.Fatalf("wrong detection for %s, %s", tc.kind, tc.mode)
+		}
+	}
+}
+
 func TestLibraryOwnershipPrefersDeepestRoot(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "novels")

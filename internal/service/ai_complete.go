@@ -1,10 +1,6 @@
 package service
 
-import (
-	"encoding/json"
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // ============================================================
 // Phase 6-2: AI 智能元数据补全
@@ -64,21 +60,15 @@ If you cannot determine a field with reasonable confidence, omit it.`, langName,
 	userPrompt := fmt.Sprintf("Infer metadata for this file:\n\nFilename: %s\nCurrent title: %s\n\nReturn a JSON object.", filename, title)
 
 	opts := &LLMCallOptions{
-		Scenario:  "ai_metadata_complete",
-		MaxTokens: 600,
+		Scenario:        "ai_metadata_complete",
+		MaxTokens:       1000,
+		JSONMode:        true,
+		DisableThinking: true,
 	}
 
-	// 如果有封面数据且 provider 支持 Vision，附加封面图片
-	if len(coverData) > 0 {
-		if preset, ok := ProviderPresets[cfg.CloudProvider]; ok && preset.SupportsVision {
-			mimeType := "image/jpeg"
-			if len(coverData) > 4 && coverData[0] == 0x89 && coverData[1] == 0x50 {
-				mimeType = "image/png"
-			}
-			b64 := encodeBase64(coverData)
-			opts.Images = []ImageContent{{Base64: b64, MimeType: mimeType}}
-			userPrompt += "\n\nA cover image is also provided for visual analysis."
-		}
+	if len(coverData) > 0 && cfg.includeOptionalCovers() {
+		opts.Images = []ImageContent{{Base64: encodeBase64(coverData), MimeType: detectImageMimeType(coverData)}}
+		userPrompt += "\n\nA cover image is also provided for visual analysis."
 	}
 
 	content, err := CallCloudLLM(cfg, systemPrompt, userPrompt, opts)
@@ -86,20 +76,6 @@ If you cannot determine a field with reasonable confidence, omit it.`, langName,
 		return nil, err
 	}
 
-	// 清理并解析 JSON
-	content = strings.ReplaceAll(content, "```json", "")
-	content = strings.ReplaceAll(content, "```", "")
-	content = strings.TrimSpace(content)
-
-	start := strings.Index(content, "{")
-	end := strings.LastIndex(content, "}")
-	if start >= 0 && end > start {
-		content = content[start : end+1]
-	}
-
-	var meta AICompletedMetadata
-	if err := json.Unmarshal([]byte(content), &meta); err != nil {
-		return nil, fmt.Errorf("failed to parse AI metadata: %w", err)
-	}
-	return &meta, nil
+	meta, _, err := parseComicMetadataReply(content)
+	return meta, err
 }

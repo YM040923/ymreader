@@ -6,8 +6,10 @@ import (
 	"html"
 	"io"
 	"log"
+	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,9 +54,10 @@ var (
 	// 搜索结果条目：href + title + class="mod_book_cover ..."，到 </a> 之间含封面
 	tencentSearchItemRe = regexp.MustCompile(`(?s)href="/Comic/comicInfo/id/(\d+)"\s+title="([^"]*)"[^>]*class="mod_book_cover[^"]*"[^>]*>(.*?)</a>`)
 	tencentCoverURLRe   = regexp.MustCompile(`data-original='([^']+)'`)
-	tencentJSONLDRe     = regexp.MustCompile(`(?s)<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>`)
+	tencentScoreRe      = regexp.MustCompile(`(?is)评分[：:]\s*<strong\s+class=["']ui-text-orange["']>\s*([0-9]+(?:\.[0-9]+)?)\s*</strong>\s*\(\s*<span>\d+</span>人评分\)`)
+	tencentJSONLDRe     = regexp.MustCompile(`(?is)<script\b[^>]*\stype\s*=\s*["']\s*application/ld\+json\s*(?:;[^"']*)?["'][^>]*>(.*?)</script\s*>`)
 	// 用户直接粘贴作品链接或纯数字 ID 时，不再走搜索（有些作品站内搜不到）
-	tencentComicIDRe = regexp.MustCompile(`(?i)(?:ac\.qq\.com)?/?(?:comic/)?comicinfo/id/(\d{2,})|^\s*(\d{2,})\s*$`)
+	tencentComicIDRe = regexp.MustCompile(`(?i)^(?:(?:(?:https?:)?//)?(?:m\.)?ac\.qq\.com/|/)(?:(?:comic/)?comicinfo/id/|comic/index/id/|comic/detail/id/|comic/|comicview/index/id/)([0-9]{2,18})(?:/cid/[0-9]+)?/?(?:[?#].*)?$|^([0-9]{2,18})$`)
 )
 
 // tencentComicIDFromQuery 从用户输入里识别作品 ID。
@@ -80,24 +83,16 @@ type tencentSearchItem struct {
 
 // tencentComicSeries 对应详情页 JSON-LD 里的 schema.org ComicSeries。
 type tencentComicSeries struct {
-	Type        string `json:"@type"`
-	Name        string `json:"name"`
-	Image       string `json:"image"`
-	Description string `json:"description"`
-	InLanguage  string `json:"inLanguage"`
-	Author      struct {
-		Name string `json:"name"`
-	} `json:"author"`
-	Publisher struct {
-		Name string `json:"name"`
-	} `json:"publisher"`
-	// genre 实测是数组，但站点改版可能退化成字符串，两种都接住
-	Genre json.RawMessage `json:"genre"`
-	// 评分字段同理：数字或字符串都接住，解析失败只丢评分不丢整条元数据
-	Rating *struct {
-		RatingValue json.RawMessage `json:"ratingValue"`
-		BestRating  json.RawMessage `json:"bestRating"`
-	} `json:"aggregateRating"`
+	Type, ID, Name, Image   string
+	Description, InLanguage string
+	Author, Publisher       struct{ Name string }
+	Genre                   json.RawMessage
+	Rating                  *tencentRating
+}
+
+type tencentRating struct {
+	RatingValue json.RawMessage `json:"ratingValue"`
+	BestRating  json.RawMessage `json:"bestRating"`
 }
 
 // SearchTencentComic 在腾讯动漫搜索漫画，并给前排候选补全详情。
@@ -115,7 +110,7 @@ func SearchTencentComic(query, lang string) []ComicMetadata {
 	}
 
 	items := fetchTencentSearchItems(fmt.Sprintf("%s/Comic/searchList?search=%s", tencentBaseURL, url.QueryEscape(q)))
-	if len(items) == 0 {
+	if items == nil {
 		return nil
 	}
 
@@ -141,7 +136,11 @@ func SearchTencentComic(query, lang string) []ComicMetadata {
 
 	results := make([]ComicMetadata, 0, len(items))
 	for i, item := range items {
-		results = append(results, buildTencentMetadata(item, details[i]))
+		meta := buildTencentMetadata(item, details[i])
+		if i >= detailCount {
+			meta.detailUnavailable = false
+		}
+		results = append(results, meta)
 	}
 	return results
 }
@@ -163,7 +162,12 @@ func searchTencentByID(comicID string) []ComicMetadata {
 
 // fetchTencentSearchItems 取回并解析搜索结果页。
 func fetchTencentSearchItems(u string) []tencentSearchItem {
-	return parseTencentSearchItems(tencentGet(u, 15*time.Second))
+	body := tencentGet(u, 15*time.Second)
+	items := parseTencentSearchItems(body)
+	if len(items) == 0 && (strings.Contains(body, "没有找到") || strings.Contains(body, "没有搜索到") || strings.Contains(body, "未找到")) {
+		return []tencentSearchItem{}
+	}
+	return items // unknown HTML is not evidence of a successful empty search
 }
 
 // parseTencentSearchItems 按站内顺序解析结果条目并去重。
@@ -206,39 +210,160 @@ func fetchTencentComicSeries(comicID string) *tencentComicSeries {
 		log.Printf("[metadata] 腾讯动漫详情获取失败: id=%s", comicID)
 		return nil
 	}
-	return parseTencentComicSeries(body)
+	return parseTencentSeriesForID(body, comicID)
 }
 
-// parseTencentComicSeries 从详情页的 JSON-LD 块里挑出 ComicSeries。
-func parseTencentComicSeries(body string) *tencentComicSeries {
-	for _, raw := range tencentJSONLDRe.FindAllStringSubmatch(body, -1) {
-		var series tencentComicSeries
-		if err := json.Unmarshal([]byte(strings.TrimSpace(raw[1])), &series); err != nil {
-			continue
+type tencentLDNode map[string]json.RawMessage
+
+func tencentLDNodes(raw json.RawMessage) []tencentLDNode {
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] == '[' {
+		var nodes []tencentLDNode
+		json.Unmarshal(raw, &nodes)
+		return nodes
+	}
+	var node tencentLDNode
+	if json.Unmarshal(raw, &node) != nil {
+		return nil
+	}
+	return []tencentLDNode{node}
+}
+
+// JSON-LD 的署名和图片都可能是文本、对象或两者组成的数组。
+func tencentLDValues(raw json.RawMessage, key string) []string {
+	var value any
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	values, ok := value.([]any)
+	if !ok {
+		values = []any{value}
+	}
+	var out []string
+	for _, v := range values {
+		if obj, ok := v.(map[string]any); ok {
+			v = obj[key]
+			if key == "url" && v == nil {
+				v = obj["contentUrl"]
+			}
 		}
-		if series.Type == "ComicSeries" && series.Name != "" {
-			return &series
+		if text, ok := v.(string); ok {
+			out = append(out, html.UnescapeString(stripHTML(text)))
 		}
 	}
-	return nil
+	return uniqueNonEmptyStrings(out)
+}
+
+func (node tencentLDNode) series() *tencentComicSeries {
+	types := tencentLDValues(node["@type"], "")
+	if !slices.Contains(types, "ComicSeries") || slices.Contains(types, "Novel") {
+		return nil
+	}
+	text := func(key string) string { return firstNonEmpty(tencentLDValues(node[key], "@value")...) }
+	s := &tencentComicSeries{Type: "ComicSeries", Name: text("name"), Genre: node["genre"]}
+	if s.Name == "" {
+		return nil
+	}
+	for _, ref := range []string{text("url"), text("@id")} {
+		if ref == "" || strings.HasPrefix(ref, "#") {
+			continue
+		}
+		u, err := url.Parse(ref)
+		if err != nil || u.Host != "" && !strings.EqualFold(u.Host, "ac.qq.com") {
+			return nil
+		}
+		id := tencentComicIDFromQuery(u.Path)
+		if id == "" || s.ID != "" && s.ID != id {
+			return nil
+		}
+		s.ID = id
+	}
+	s.Author.Name = strings.Join(tencentLDValues(node["author"], "name"), ", ")
+	s.Publisher.Name = strings.Join(tencentLDValues(node["publisher"], "name"), ", ")
+	s.Description, s.InLanguage = text("description"), text("inLanguage")
+	for _, image := range tencentLDValues(node["image"], "url") {
+		if u, err := url.Parse(normalizeTencentCoverURL(image)); err == nil && u.Scheme == "https" && u.Host != "" {
+			s.Image = image
+			break
+		}
+	}
+	if raw := node["aggregateRating"]; len(raw) > 0 {
+		json.Unmarshal(raw, &s.Rating)
+	}
+	return s
+}
+
+func parseTencentComicSeries(body string) *tencentComicSeries {
+	return parseTencentSeriesForID(body, "")
+}
+
+func parseTencentSeriesForID(body, comicID string) *tencentComicSeries {
+	// Some detail pages show a score only beside the voter count, outside JSON-LD.
+	withScore := func(s *tencentComicSeries) *tencentComicSeries {
+		if s != nil && s.Rating == nil {
+			if scores := tencentScoreRe.FindAllStringSubmatch(body, 2); len(scores) == 1 {
+				s.Rating = &tencentRating{RatingValue: json.RawMessage(scores[0][1])}
+			}
+		}
+		return s
+	}
+	var found *tencentComicSeries
+	ambiguous := false
+	for _, raw := range tencentJSONLDRe.FindAllStringSubmatch(body, -1) {
+		nodes := tencentLDNodes([]byte(strings.TrimSpace(raw[1])))
+		for _, root := range nodes {
+			nodes = append(nodes, tencentLDNodes(root["@graph"])...)
+		}
+		for _, node := range nodes {
+			s := node.series()
+			if s == nil {
+				continue
+			}
+			if comicID != "" && s.ID != "" {
+				if s.ID == comicID {
+					return withScore(s)
+				}
+				continue
+			}
+			if found != nil && (found.ID != s.ID || found.Name != s.Name) {
+				ambiguous = true
+			}
+			found = s
+		}
+	}
+	if ambiguous {
+		return nil
+	}
+	return withScore(found)
 }
 
 // buildTencentMetadata 合并搜索条目与详情 JSON-LD，详情缺失时退回搜索条目。
 func buildTencentMetadata(item tencentSearchItem, series *tencentComicSeries) ComicMetadata {
 	meta := ComicMetadata{
-		Title:    item.title,
-		CoverURL: item.coverURL,
-		Source:   tencentSourceName,
+		Title:      item.title,
+		CoverURL:   item.coverURL,
+		Source:     tencentSourceName,
+		providerID: item.id,
 	}
-	if series == nil {
+	if series == nil || strings.TrimSpace(series.Name) == "" || series.ID != "" && item.id != "" && series.ID != item.id {
+		meta.detailUnavailable = true
 		return meta
 	}
 
-	// 搜索标题常带括号别名（"中国惊奇先生（神鬼七杀令）"），
-	// JSON-LD 的 name 是站方正式标题，优先用它。
-	if name := strings.TrimSpace(series.Name); name != "" {
-		meta.Title = name
+	// 仅在作品 ID 一致时接受搜索标题末尾的括号别名。
+	name := strings.TrimSpace(series.Name)
+	if name != item.title && item.title != "" {
+		alias := strings.HasPrefix(item.title, name+"（") && strings.HasSuffix(item.title, "）") ||
+			strings.HasPrefix(item.title, name+"(") && strings.HasSuffix(item.title, ")")
+		if !alias || series.ID == "" || series.ID != item.id || strings.Contains(item.title[len(name):], "小说") {
+			meta.detailUnavailable = true
+			return meta
+		}
+		meta.Aliases = []string{item.title}
 	}
+	meta.Title = name
 	if author := strings.TrimSpace(series.Author.Name); author != "" {
 		meta.Author = author
 	}
@@ -267,9 +392,11 @@ func buildTencentMetadata(item tencentSearchItem, series *tencentComicSeries) Co
 			if !okMax || maxScore <= 0 {
 				maxScore = 10
 			}
-			meta.ExternalRating = &score
-			meta.ExternalRatingMax = &maxScore
-			meta.ExternalRatingSource = tencentSourceName
+			if score <= maxScore && !math.IsInf(maxScore, 0) {
+				meta.ExternalRating = &score
+				meta.ExternalRatingMax = &maxScore
+				meta.ExternalRatingSource = tencentSourceName
+			}
 		}
 	}
 	return meta
@@ -277,24 +404,7 @@ func buildTencentMetadata(item tencentSearchItem, series *tencentComicSeries) Co
 
 // parseTencentGenre 兼容 genre 为数组或字符串两种形态。
 func parseTencentGenre(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err == nil {
-		var names []string
-		for _, g := range list {
-			if g = strings.TrimSpace(g); g != "" {
-				names = append(names, g)
-			}
-		}
-		return strings.Join(names, ", ")
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
-		return strings.TrimSpace(single)
-	}
-	return ""
+	return strings.Join(tencentLDValues(raw, "name"), ", ")
 }
 
 // parseTencentFloat 接住 JSON 里写成数字或字符串的浮点值。

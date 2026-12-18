@@ -9,6 +9,39 @@ import (
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
+func TestWorkDeletionUpdatesCountsOnlyForFullyRemovedWorks(t *testing.T) {
+	r, cookie, root := setupWorkDeleteTest(t)
+	createWorkTestComics(t, "books", []workTestComic{
+		{ID: "first", Path: "长篇/第001话.cbz", Title: "第001话"},
+		{ID: "missing", Path: "长篇/第002话.cbz", Title: "第002话"},
+		{ID: "single", Path: "短篇.cbz", Title: "短篇"},
+	})
+	writeWorkDeleteFile(t, root, "长篇/第001话.cbz")
+	writeWorkDeleteFile(t, root, "短篇.cbz")
+	ids := workDeleteIDs(t, r, cookie)
+	if ids["first"] == "" || ids["first"] != ids["missing"] || ids["single"] == ids["first"] {
+		t.Fatalf("expected two works: %v", ids)
+	}
+	body := map[string]any{"workIds": []string{ids["first"], ids["single"]}, "action": "delete", "deleteFiles": true}
+	resp := performAuthedRequest(r, http.MethodPost, "/api/works/batch", body, cookie)
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("expected partial deletion: %d %s", resp.Code, resp.Body.String())
+	}
+	check := func(want int) {
+		t.Helper()
+		works, _, files, err := store.GetLibraryWorkCounts("books")
+		if err != nil || works != want || files != want {
+			t.Fatalf("works=%d files=%d want=%d err=%v", works, files, want, err)
+		}
+	}
+	check(1)
+	resp = performAuthedRequest(r, http.MethodDelete, "/api/works/"+ids["missing"], nil, cookie)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("record-only delete: %d %s", resp.Code, resp.Body.String())
+	}
+	check(0)
+}
+
 func TestAdminLibraryCountsExposeWorksUnitsAndFilesSeparately(t *testing.T) {
 	r := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {

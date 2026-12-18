@@ -1,301 +1,232 @@
 "use client";
 
-import { apiPath } from "@/lib/base-path";
 import { useState, useCallback, useEffect, useMemo } from "react";
 import Link from "next/link";
-import Image from "next/image";
-import {
-  ChevronRight,
-  Upload,
-  Layers,
-  ArrowRight,
-  Shuffle,
-  BookOpen,
-} from "lucide-react";
+import { BookOpen, ChevronDown, ArrowRight, Server, Shuffle } from "lucide-react";
+import { fetchAccessibleLibraries, type Library } from "@/api/libraries";
+import { fetchWorks, scanBookshelf } from "@/api/works";
 import DashboardTopBar from "@/components/DashboardTopBar";
-import { ContinueReading } from "@/components/ContinueReading";
+import DashboardMain from "@/components/home/DashboardMain";
+import DashboardAmbientBackdrop from "@/components/home/DashboardAmbientBackdrop";
+import { coverSource, useReadingShelf } from "@/components/home/dashboard-shelf";
+import { useShelfLayout } from "@/components/home/shelf-preference";
 import ServerActivityPanel from "@/components/ServerActivityPanel";
 import UploadDialog from "@/components/UploadDialog";
 import NSFWCoverGuard from "@/components/NSFWCoverGuard";
+import { useToast } from "@/components/Toast";
+import { LIBRARY_ACCESS_CHANGED_EVENT } from "@/hooks/useComicList";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
-import { isNSFW } from "@/lib/nsfw";
-import { useTranslation } from "@/lib/i18n";
-import { useAuth } from "@/lib/auth-context";
+import { useReaderOptions } from "@/hooks/useReaderOptions";
 import { useWorks } from "@/hooks/useWorks";
-import { fetchWorks } from "@/api/works";
-import { buildWorkDetailPath, canManageWorks, workToComic } from "@/lib/work-model";
+import { useDrive115Visible } from "@/hooks/useDrive115Visible";
+import { useAuth } from "@/lib/auth-context";
+import { useLocale, useTranslation } from "@/lib/i18n";
+import { isNSFW } from "@/lib/nsfw";
+import { buildWorkDetailPath, buildWorkReaderPath, canManageWorks, selectWorkReadingTarget, workToComic } from "@/lib/work-model";
+import { shelfQuantity } from "@/lib/reader/workFolio";
 import type { Work } from "@/types/work";
-import { fetchAccessibleLibraries, type Library } from "@/api/libraries";
 
-/**
- * Dashboard 首页 — 私人漫画库 NAS 媒体库仪表盘
- * 左侧 Sidebar + 顶部 TopBar + 主内容（Continue Reading Hero + Recently Added 精选）+ 右侧状态面板
- */
 export default function Home() {
-  const t = useTranslation();
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
-  const [accessibleLibraries, setAccessibleLibraries] = useState<Library[]>([]);
-  useEffect(() => { fetchAccessibleLibraries().then(setAccessibleLibraries).catch(() => {}); }, []);
-  const canManage = canManageWorks(user, accessibleLibraries);
-  const { enabled: privacyEnabled, blurNSFW } = usePrivacyMode();
-  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [scanningLibrary, setScanningLibrary] = useState(false);
+  if (!user) return null;
+  return <Dashboard key={`${user.id}:${user.role}`} user={user} />;
+}
 
-  // 获取最近添加（精选 6 本）
-  const { works: recentWorks, refetch } = useWorks({
-    page: 1,
-    pageSize: 6,
-    sortBy: "addedAt",
-    sortOrder: "desc",
+function Dashboard({ user }: { user: { id: string; role: string } }) {
+  const t = useTranslation();
+  const { locale } = useLocale();
+  const toast = useToast();
+  const layout = useShelfLayout(user.id);
+  const { enabled: privacyEnabled, blurNSFW } = usePrivacyMode();
+  const hideNSFW = privacyEnabled && blurNSFW;
+  const [accessibleLibraries, setAccessibleLibraries] = useState<Library[]>([]);
+  const [accessRevision, setAccessRevision] = useState(0);
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
+  const [scanningLibrary, setScanningLibrary] = useState(false);
+  const [serverOpen, setServerOpen] = useState(false);
+  const canManage = canManageWorks(user, accessibleLibraries);
+  const localLibraries = accessibleLibraries.filter(lib => lib.enabled && !lib.id.startsWith("d115_"));
+  const onUpload = canManage && localLibraries.some(lib => lib.canManage || user.role === "admin")
+    ? () => setUploadDialogOpen(true) : undefined;
+
+  useEffect(() => {
+    let cancelled = false;
+    const resetAccess = () => {
+      cancelled = true;
+      setAccessibleLibraries([]);
+      setUploadDialogOpen(false);
+      setAccessRevision(value => value + 1);
+    };
+    window.addEventListener(LIBRARY_ACCESS_CHANGED_EVENT, resetAccess);
+    fetchAccessibleLibraries().then(libraries => {
+      if (!cancelled) setAccessibleLibraries(libraries);
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      window.removeEventListener(LIBRARY_ACCESS_CHANGED_EVENT, resetAccess);
+    };
+  }, [accessRevision]);
+
+  const recent = useWorks({ page: 1, pageSize: 6, sortBy: "addedAt", sortOrder: "desc" });
+  const unread = useWorks({ page: 1, pageSize: 1, readingStatus: "unread" });
+  const reading = useReadingShelf();
+  const driveIds = [...recent.works.map(work => work.coverComicId), ...reading.comics.map(comic => comic.work?.coverComicId)];
+  useDrive115Visible(driveIds.filter(id => id?.startsWith("c115_")).join(","), async () => {
+    await Promise.all([recent.refreshVisible(), reading.refreshVisible()]);
   });
+  const refetch = useCallback(async () => {
+    await Promise.all([recent.refetch(), unread.refetch(), reading.refetch()]);
+  }, [recent.refetch, unread.refetch, reading.refetch]);
+
+  useEffect(() => {
+    let frame = 0;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { void refetch(); });
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [refetch]);
 
   const handleScanLibrary = useCallback(async () => {
     setScanningLibrary(true);
     try {
-      await fetch(apiPath("/api/sync"), { method: "POST" });
-      await new Promise((r) => setTimeout(r, 2000));
+      toast.success(await scanBookshelf());
       await refetch();
-    } catch { /* */ } finally {
+    } catch (reason) {
+      toast.error(typeof reason === "object" && reason && "message" in reason ? String(reason.message) : "书库扫描未完成");
+    } finally {
       setScanningLibrary(false);
     }
-  }, [refetch]);
+  }, [refetch, toast]);
 
   return (
-    <div className="min-h-screen overflow-x-hidden" style={{ background: "var(--theme-background)" }}>
-      {/* 背景氛围渐变 — 蓝紫光晕 */}
-      <div className="dashboard-ambient-bg fixed inset-0 pointer-events-none z-0" />
-
-      <div className="relative z-10">
-        <DashboardTopBar
-          onUpload={canManage ? () => setUploadDialogOpen(true) : undefined}
-          uploading={uploading}
-          onScanLibrary={handleScanLibrary}
-          scanning={scanningLibrary}
-        />
-
-        <div className="flex min-h-[calc(100vh_-_var(--shell-topbar-height))]">
-          {/* ═══ 主内容区 ═══ */}
-          <main className="flex-1 min-w-0">
-
-            {/* ── Continue Reading Hero ── */}
-            <section className="px-5 sm:px-8 lg:px-10 pt-6 sm:pt-8 pb-2">
-              <div className="flex items-end justify-between mb-4">
-                <div>
-                  <h2 className="text-2xl sm:text-[28px] font-bold text-foreground tracking-tight leading-tight">
-                    {t.dashboard.continueReading}
-                  </h2>
-                  <p className="text-sm text-muted mt-1.5">
-                    {t.dashboard.continueSubtitle}
-                  </p>
-                </div>
-                <Link
-                  href="/books"
-                  className="hidden sm:flex items-center gap-1.5 text-sm text-accent hover:text-accent-hover transition-colors group"
-                >
-                  {t.dashboard.allLibrary}
-                  <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
-                </Link>
-              </div>
-              <ContinueReading showTitle={false} />
-            </section>
-
-            {/* ── Recently Added 精选 ── */}
-            <section className="px-5 sm:px-8 lg:px-10 py-6">
-              <div className="flex items-end justify-between mb-3">
-                <div>
-                  <h2 className="text-lg sm:text-xl font-bold text-foreground tracking-tight">
-                    {t.dashboard.recentlyAdded}
-                  </h2>
-                </div>
-                <Link
-                  href="/books?sortBy=addedAt&sortOrder=desc"
-                  className="flex items-center gap-1.5 text-xs text-accent hover:text-accent-hover transition-colors group"
-                >
-                  {t.dashboard.viewAll}
-                  <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                </Link>
-              </div>
-
-              {recentWorks.length > 0 ? (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-3">
-                  {recentWorks.map((work) => {
-                    const comic = workToComic(work);
-                    const href = buildWorkDetailPath(work.id);
-                    const progress = comic.progress || 0;
-
-                    return (
-                      <Link key={comic.id} href={href} className="group block">
-                        <div
-                          className="relative w-full overflow-hidden rounded-xl bg-card/50 backdrop-blur-sm border border-border/30 cover-glow"
-                          style={{ aspectRatio: work.coverAspectRatio && work.coverAspectRatio > 0 ? String(work.coverAspectRatio) : "5 / 7" }}
-                        >
-                          <NSFWCoverGuard
-                            src={comic.coverUrl}
-                            alt={comic.title}
-                            isNSFW={isNSFW(comic)}
-                            blurEnabled={privacyEnabled && blurNSFW}
-                            fill
-                            unoptimized
-                            className="object-cover transition-transform duration-500 group-hover:scale-110"
-                            sizes="(max-width: 640px) 33vw, 16vw"
-                          />
-                          {progress > 0 && (
-                            <div className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 backdrop-blur-sm border border-white/10">
-                              <span className="text-[8px] font-bold text-white tabular-nums">{progress}%</span>
-                            </div>
-                          )}
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent p-2 pt-8">
-                            <p className="text-[11px] font-medium text-white/90 line-clamp-1 drop-shadow">
-                              {comic.title}
-                            </p>
-                          </div>
-                        </div>
-                      </Link>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="dashboard-glass rounded-2xl p-8 text-center">
-                  <p className="text-muted text-sm">{t.dashboard.emptyRecentlyAdded}</p>
-                  {canManage && (
-                    <button
-                      onClick={() => setUploadDialogOpen(true)}
-                      className="mt-3 inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-medium text-white hover:bg-accent-hover transition-colors"
-                    >
-                      <Upload className="h-4 w-4" />
-                      {t.dashboard.uploadFile}
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* 移动端：进入全部书库 */}
-            <div className="px-5 pb-20 sm:pb-8 sm:hidden">
-              <Link
-                href="/books"
-                className="flex items-center justify-center gap-2 rounded-xl bg-accent/10 border border-accent/20 px-4 py-3 text-sm font-medium text-accent hover:bg-accent/20 transition-colors"
-              >
-                <Layers className="h-4 w-4" />
-                {t.dashboard.enterLibrary}
-                <ArrowRight className="h-4 w-4" />
-              </Link>
-            </div>
-          </main>
-
-          {/* ═══ 右侧面板 — 桌面端 ═══ */}
-          <aside className="hidden xl:block w-[300px] 2xl:w-[340px] shrink-0 border-l border-border/30 bg-surface/40">
-            <div className="sticky top-16 h-[calc(100vh-4rem)] overflow-y-auto py-6 px-4 space-y-4 scrollbar-hide" style={{ scrollbarWidth: "none" }}>
-              <ServerActivityPanel />
-              <LibraryOverviewCard t={t} />
-              <RandomPickCard privacyEnabled={privacyEnabled} blurNSFW={blurNSFW} t={t} />
-            </div>
-          </aside>
-        </div>
-      </div>
-
-      <UploadDialog
-        open={uploadDialogOpen}
-        onClose={() => setUploadDialogOpen(false)}
-        onUploaded={async () => { await refetch(); }}
+    <DashboardAmbientBackdrop>
+      <DashboardTopBar
+        onUpload={onUpload}
+        uploading={uploadDialogOpen}
+        onScanLibrary={user.role === "admin" && localLibraries.length ? handleScanLibrary : undefined}
+        scanning={scanningLibrary}
       />
-    </div>
-  );
-}
-
-/** 书库概览卡片 */
-function LibraryOverviewCard({ t }: { t: any }) {
-  const [total, setTotal] = useState(0);
-  useEffect(() => {
-    fetchWorks({ pageSize: 1, page: 1 })
-      .then((d) => setTotal(d.total || 0))
-      .catch(() => {});
-  }, []);
-
-  return (
-    <div className="dashboard-glass p-4">
-      <div className="flex items-center gap-1.5 mb-3">
-        <Layers className="h-3.5 w-3.5 text-accent" />
-        <h3 className="text-sm font-semibold text-foreground">{t.dashboard.libraryOverview}</h3>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <div className="rounded-lg bg-background/30 p-3 text-center border border-border/30">
-          <p className="text-2xl font-bold text-foreground tabular-nums">{total || "—"}</p>
-          <p className="text-[10px] text-muted mt-0.5">{t.dashboard.totalItems}</p>
-        </div>
-        <div className="rounded-lg bg-background/30 p-3 text-center border border-border/30">
-          <p className="text-2xl font-bold text-emerald-500 tabular-nums">—</p>
-          <p className="text-[10px] text-muted mt-0.5">{t.dashboard.unread}</p>
-        </div>
-      </div>
-      <Link
-        href="/books"
-        className="mt-3 flex items-center justify-center gap-1.5 rounded-lg bg-accent/10 border border-accent/20 px-3 py-2 text-xs font-medium text-accent hover:bg-accent/20 transition-colors"
-      >
-        {t.dashboard.browseLibrary}
-        <ArrowRight className="h-3 w-3" />
-      </Link>
-    </div>
-  );
-}
-
-/** 随机盲盒卡片 */
-function RandomPickCard({ privacyEnabled, blurNSFW, t }: { privacyEnabled: boolean; blurNSFW: boolean; t: any }) {
-  const [comic, setComic] = useState<Work | null>(null);
-  const [key, setKey] = useState(0);
-
-  useEffect(() => {
-    fetchWorks({ pageSize: 50, page: 1, sortBy: "random" })
-      .then((d) => {
-        const comics = d.works || [];
-        if (comics.length > 0) {
-          setComic(comics[Math.floor(Math.random() * comics.length)]);
+      <DashboardMain
+        layout={layout}
+        reading={reading}
+        recent={recent}
+        hideNSFW={hideNSFW}
+        onUpload={onUpload}
+        recentLink={
+          <Link href="/books?view=works&sortBy=addedAt&sortOrder=desc" className="ds-text-link">
+            {t.dashboard.viewAll}<ArrowRight size={15} />
+          </Link>
         }
+      >
+        <div className="ds-library">
+          <section aria-label={t.dashboard.libraryOverview}>
+            <h2><Link href="/books">{t.dashboard.allLibrary}<ArrowRight size={18} /></Link></h2>
+            <dl className="ds-totals">
+              <div><dt>{locale === "en" ? t.dashboard.totalItems : "作品总数"}</dt><dd>{recent.loading || recent.error ? "—" : recent.total}</dd></div>
+              <div><dt>{t.dashboard.unread}</dt><dd>{unread.loading || unread.error ? "—" : unread.total}</dd></div>
+            </dl>
+          </section>
+          {recent.total > 0 && <RandomPick key={accessRevision} hideNSFW={hideNSFW} canShuffle={recent.total > 1} />}
+        </div>
+        {user.role === "admin" && (
+          <section className="ds-server">
+            <button type="button" className="ds-text-link" aria-expanded={serverOpen} aria-controls="home-server"
+              onClick={() => setServerOpen(open => !open)}>
+              <Server size={15} />{locale === "en" ? "Server status" : "服务器状态"}<ChevronDown size={15} />
+            </button>
+            <div id="home-server" hidden={!serverOpen}>{serverOpen && <ServerActivityPanel />}</div>
+          </section>
+        )}
+      </DashboardMain>
+      {canManage && <UploadDialog open={uploadDialogOpen} onClose={() => setUploadDialogOpen(false)} onUploaded={refetch} />}
+    </DashboardAmbientBackdrop>
+  );
+}
+
+function RandomPick({ hideNSFW, canShuffle }: { hideNSFW: boolean; canShuffle: boolean }) {
+  const t = useTranslation();
+  const { locale } = useLocale();
+  const [work, setWork] = useState<Work | null>(null);
+  const [pick, setPick] = useState<{ excludeWorkId?: string }>({});
+  const [pending, setPending] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const comic = useMemo(() => work && workToComic(work), [work]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchWorks({ pageSize: 1, page: 1, sortBy: "random", excludeWorkId: pick.excludeWorkId })
+      .then(({ works }) => {
+        if (cancelled) return;
+        if (works[0]) setWork(works[0]);
+        else setFailed(true);
       })
-      .catch(() => {});
-  }, [key]);
+      .catch(() => { if (!cancelled) setFailed(true); })
+      .finally(() => { if (!cancelled) setPending(false); });
+    return () => { cancelled = true; };
+  }, [pick]);
 
-  if (!comic) return null;
+  function shuffle() {
+    setPending(true);
+    setFailed(false);
+    if (comic) setPick({ excludeWorkId: comic.id });
+    else setPick({});
+  }
 
-  const href = buildWorkDetailPath(comic.id);
-
+  const en = locale === "en";
+  const quantity = work && shelfQuantity(work, en);
+  const counts = [quantity && quantity.unitCount > 0 && `${quantity.unitCount} ${quantity.unitLabel}`,
+    work && work.pageCount > 0 && `${work.pageCount} ${t.dashboard.pages}`].filter(Boolean).join(" · ");
+  const author = comic?.author?.trim();
+  const concealed = !!comic && hideNSFW && isNSFW(comic);
+  const description = concealed ? undefined : work?.description?.trim();
+  const target = useMemo(() => work && selectWorkReadingTarget(work, {}), [work]);
+  const { options, loaded } = useReaderOptions("", work?.libraryId);
+  // 显式 page 会覆盖阅读器的默认恢复逻辑；关闭进度跟踪时从所选版本起始页打开。
+  const resume = target?.isContinue && options.progressTracking;
+  const action = resume ? t.dashboard.continueAction : t.comicDetail.startReading;
   return (
-    <div className="dashboard-glass p-4">
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-1.5">
-          <span className="text-sm">🎲</span>
-          <h3 className="text-sm font-semibold text-foreground">{t.dashboard.randomPick}</h3>
-        </div>
-        <button
-          onClick={() => setKey((k) => k + 1)}
-          className="flex items-center gap-1 text-[11px] text-muted hover:text-accent transition-colors"
-        >
-          <Shuffle className="h-3 w-3" /> {t.dashboard.shuffle}
-        </button>
+    <section className="ds-pick" aria-busy={pending} aria-labelledby="random-pick-heading">
+      <div className="ds-pick-cover">
+        {comic && <NSFWCoverGuard key={`${comic.id}:${hideNSFW}`} src={coverSource(comic.coverUrl)} alt={comic.title}
+          isNSFW={isNSFW(comic)} blurEnabled={hideNSFW} fill unoptimized className="object-cover" sizes="118px" />}
       </div>
-      <Link href={href} className="group flex items-center gap-3 rounded-xl bg-background/30 p-2.5 transition-all hover:bg-background/50 border border-border/30">
-        <div className="relative w-14 h-20 rounded-lg overflow-hidden flex-shrink-0 bg-card">
-          <NSFWCoverGuard
-            src={comic.coverUrl || ""}
-            alt=""
-            isNSFW={isNSFW(comic)}
-            blurEnabled={privacyEnabled && blurNSFW}
-            fill
-            unoptimized
-            className="object-cover"
-            sizes="56px"
-          />
+      <div className="ds-pick-body">
+        <div className="ds-pick-info">
+          <h2 id="random-pick-heading">{en ? t.dashboard.randomPick : "随机抽一本"}</h2>
+          <div className="ds-pick-meta" aria-live="polite">
+            {failed && <p className="ds-error" role="alert">{t.reader.loadError}</p>}
+            {pending && !comic && <p className="ds-pick-loading">{t.common.loading}</p>}
+            {comic && work && <>
+              <h3><Link className="ds-book-link" title={comic.title} href={buildWorkDetailPath(comic.id)}>{comic.title}</Link></h3>
+              {(author || counts) && <p className="ds-byline" title={[author, counts].filter(Boolean).join(" · ")}>
+                {author && <span>{author}</span>}
+                {counts && <span>{counts}</span>}
+              </p>}
+              {description ? <p className="ds-pick-description">{description}</p> :
+                !concealed && !!work.tags?.length && <div className="ds-tags">
+                  {work.tags.slice(0, 3).map(({ name }) => (
+                    <Link key={name} href={`/books?tag=${encodeURIComponent(name)}`} title={name}>{name}</Link>
+                  ))}
+                </div>}
+            </>}
+          </div>
         </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-foreground line-clamp-2">{comic.title}</p>
-          {comic.pageCount > 0 && (
-            <p className="text-[11px] text-muted mt-0.5">{comic.pageCount} {t.dashboard?.pages || "页"}</p>
-          )}
-        </div>
-        <ChevronRight className="h-4 w-4 text-muted flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity" />
-      </Link>
-    </div>
+        {(canShuffle || failed) && <button type="button" className="ds-text-link" onClick={shuffle} disabled={pending}>
+          <Shuffle size={15} />{failed ? t.reader.retry : en ? t.dashboard.shuffle : "换一本"}
+        </button>}
+        {work && target && loaded && <Link className="ds-continue ds-pick-read" aria-label={`${action} ${work.title}`}
+          state={comic?.readState} href={buildWorkReaderPath(work, target.unit, resume ? target.page : target.unit.startPage)}>
+          <BookOpen size={17} />{action}
+        </Link>}
+      </div>
+    </section>
   );
 }

@@ -4,6 +4,7 @@ import { Link as RouterLink } from "react-router-dom";
 
 interface LinkProps extends React.AnchorHTMLAttributes<HTMLAnchorElement> {
   href: string;
+  state?: unknown;
   prefetch?: boolean;
   replace?: boolean;
   scroll?: boolean;
@@ -11,7 +12,7 @@ interface LinkProps extends React.AnchorHTMLAttributes<HTMLAnchorElement> {
 }
 
 const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(
-  ({ href, prefetch, replace, scroll, children, ...props }, ref) => {
+  ({ href, prefetch, replace, scroll, state, children, ...props }, ref) => {
     // External links
     if (href.startsWith("http") || href.startsWith("//")) {
       return (
@@ -21,7 +22,7 @@ const Link = React.forwardRef<HTMLAnchorElement, LinkProps>(
       );
     }
     return (
-      <RouterLink to={href} replace={replace} ref={ref} {...props}>
+      <RouterLink to={href} state={state} replace={replace} ref={ref} {...props}>
         {children}
       </RouterLink>
     );

@@ -1,524 +1,205 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
-
+import { useEffect, useState } from 'react';
+import { ChevronDown, ChevronRight, Plus } from 'lucide-react';
+import Link from 'next/link';
+import { useLocation } from 'react-router-dom';
 import {
-  UserGroup,
-  fetchUserGroups,
-  createUserGroup,
-  updateUserGroup,
-  deleteUserGroup,
-  fetchGroupMembers,
-  setGroupMembers,
-  fetchGroupLibraryAccess,
-  setGroupLibraryAccess,
-  GroupMember,
-} from "@/api/userGroups";
-import {
-  Users,
-  Plus,
-  Edit2,
-  Trash2,
-  Save,
-  X,
-  BookOpen,
-  ChevronDown,
-  ChevronRight,
-} from "lucide-react";
-import { notifyLibraryAccessChanged } from "@/hooks/useComics";
+  fetchUserGroups, createUserGroup, updateUserGroup, deleteUserGroup,
+  fetchGroupMembers, setGroupMembers, fetchGroupLibraryAccess, setGroupLibraryAccess,
+  type UserGroup, type GroupMember,
+} from '@/api/userGroups';
+import { fetchUserLibraryAccess } from '@/api/libraries';
+import { notifyLibraryAccessChanged } from '@/hooks/useComics';
+import { accessSummary, permissions, togglePermission, type Rights } from '@/app/settings/permissions';
 
-type LibraryPermissionField = 'canView' | 'canDownload' | 'canManage';
-type GroupLibraryRow = { id: string; name: string; canView: boolean; canDownload: boolean; canManage: boolean; rootPath: string; rootPaths?: string[]; enabled?: boolean; defaultAccess?: string; };
+type Member = GroupMember & { isMember: boolean };
+type LibraryRow = Rights & { id: string; name: string; enabled?: boolean; defaultAccess?: string };
 
-function applyLibraryPermissionToggle(lib: GroupLibraryRow, field: LibraryPermissionField): GroupLibraryRow {
-  const next = { ...lib, [field]: !lib[field] };
-  if ((field === 'canDownload' || field === 'canManage') && next[field]) {
-    next.canView = true;
-  }
-  if (field === 'canView' && !next.canView) {
-    next.canDownload = false;
-    next.canManage = false;
-  }
-  return next;
+// Group membership alone says nothing about which library or action was granted.
+// Both the group inspector and personal editor use the same two API responses.
+export async function loadReaderAccess(userId: string, groups: UserGroup[]) {
+  const [direct, groupData] = await Promise.all([
+    fetchUserLibraryAccess(userId),
+    Promise.all(groups.map(async group => {
+      const [members, access] = await Promise.all([fetchGroupMembers(group.id), fetchGroupLibraryAccess(group.id)]);
+      if (!Array.isArray(members.users) || !Array.isArray(access.libraries)) throw new Error(`无法读取组「${group.name}」`);
+      return { ...group, libraries: access.libraries, member: members.users.some(m => m.id === userId && m.isMember) };
+    })),
+  ]);
+  if (!Array.isArray(direct.libraries)) throw new Error('无法读取直接授权');
+  return { libraries: direct.libraries, groups: groupData };
 }
 
+function reason(err: unknown) { return err instanceof Error ? err.message : '请重试'; }
+
 export default function UserGroupManagementPanel() {
-
+  const location = useLocation();
   const [groups, setGroups] = useState<UserGroup[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showCreate, setShowCreate] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newDesc, setNewDesc] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editDesc, setEditDesc] = useState("");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [members, setMembers] = useState<
-    Array<GroupMember & { isMember: boolean }>
-  >([]);
-  const [loadingMembers, setLoadingMembers] = useState(false);
-  const [libraries, setLibraries] = useState<
-    GroupLibraryRow[]
-  >([]);
-  const [loadingLibs, setLoadingLibs] = useState(false);
-  const [activeTab, setActiveTab] = useState<"members" | "libraries">(
-    "members"
-  );
-
-  const loadGroups = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await fetchUserGroups();
-      setGroups(data);
-    } catch (err) {
-      console.error("Failed to load user groups:", err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const [expanded, setExpanded] = useState<string | null>(() => new URLSearchParams(location.search).get('groupId'));
+  const [editing, setEditing] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    loadGroups();
-  }, [loadGroups]);
+    let current = true;
+    setBusy(true); setError('');
+    fetchUserGroups().then(data => { if (current) setGroups(data); })
+      .catch(err => { if (current) setError(`无法读取权限组：${reason(err)}`); })
+      .finally(() => { if (current) setBusy(false); });
+    return () => { current = false; };
+  }, [retry]);
 
-  const handleCreate = async () => {
-    if (!newName.trim()) return;
-    try {
-      await createUserGroup({ name: newName.trim(), description: newDesc });
-      setNewName("");
-      setNewDesc("");
-      setShowCreate(false);
-      loadGroups();
-    } catch (err) {
-      console.error("Failed to create group:", err);
-    }
-  };
-
-  const handleUpdate = async (id: string) => {
-    if (!editName.trim()) return;
-    try {
-      await updateUserGroup(id, {
-        name: editName.trim(),
-        description: editDesc,
-      });
-      setEditingId(null);
-      loadGroups();
-    } catch (err) {
-      console.error("Failed to update group:", err);
-    }
-  };
-
-  const handleDelete = async (id: string) => {
-    if (!confirm("确定删除此权限组？"))
-      return;
-    try {
-      await deleteUserGroup(id);
-      if (expandedId === id) setExpandedId(null);
-      loadGroups();
-    } catch (err) {
-      console.error("Failed to delete group:", err);
-    }
-  };
-
-  const toggleExpand = async (id: string) => {
-    if (expandedId === id) {
-      setExpandedId(null);
-      return;
-    }
-    setExpandedId(id);
-    setActiveTab("members");
-    loadMembersAndLibs(id);
-  };
-
-  const loadMembersAndLibs = async (groupId: string) => {
-    setLoadingMembers(true);
-    setLoadingLibs(true);
-    try {
-      const [membersData, libsData] = await Promise.all([
-        fetchGroupMembers(groupId),
-        fetchGroupLibraryAccess(groupId),
-      ]);
-      setMembers(membersData.users || []);
-      setLibraries(libsData.libraries || []);
-    } catch (err) {
-      console.error("Failed to load group details:", err);
-    } finally {
-      setLoadingMembers(false);
-      setLoadingLibs(false);
-    }
-  };
-
-  const handleToggleMember = async (
-    groupId: string,
-    userId: string,
-    isMember: boolean
-  ) => {
-    const newIds = isMember
-      ? members.filter((m) => m.isMember || m.id === userId).map((m) => m.id)
-      : members.filter((m) => m.isMember && m.id !== userId).map((m) => m.id);
-    // Ensure unique
-    const uniqueIds = [...new Set(newIds)];
-    try {
-      await setGroupMembers(groupId, uniqueIds);
-      // Reload
-      const data = await fetchGroupMembers(groupId);
-      setMembers(data.users || []);
-    } catch (err) {
-      console.error("Failed to toggle member:", err);
-    }
-  };
-
-  const handleToggleLibrary = async (
-    groupId: string,
-    libraryId: string,
-    field: LibraryPermissionField
-  ) => {
-    // We update locally first, then save everything
-    setLibraries(prev =>
-      prev.map(lib =>
-        lib.id === libraryId ? applyLibraryPermissionToggle(lib, field) : lib
-      )
-    );
-
-    // We should probably save it immediately to match old behavior
-    const updatedLibs = libraries.map(lib =>
-      lib.id === libraryId ? applyLibraryPermissionToggle(lib, field) : lib
-    );
-
-    const accessList = updatedLibs
-      .filter((lib) => lib.canView || lib.canDownload || lib.canManage)
-      .map((lib) => ({
-        libraryId: lib.id,
-        canView: !!lib.canView,
-        canDownload: !!lib.canDownload,
-        canManage: !!lib.canManage
-      }));
-
-    try {
-      await setGroupLibraryAccess(groupId, accessList);
-      notifyLibraryAccessChanged();
-      // const data = await fetchGroupLibraryAccess(groupId);
-      // setLibraries(data.libraries || []);
-    } catch (err) {
-      console.error("Failed to toggle library access:", err);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <div className="text-muted">{"加载中..."}</div>
-      </div>
-    );
+  function edit(group?: UserGroup) {
+    setEditing(group?.id ?? '');
+    setName(group?.name ?? ''); setDescription(group?.description ?? '');
+    setError('');
   }
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Users className="h-5 w-5 text-accent" />
-          <h3 className="text-lg font-medium text-foreground">
-            {"权限组管理"}
-          </h3>
-        </div>
-        <button
-          onClick={() => setShowCreate(!showCreate)}
-          className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm text-white hover:bg-accent-hover transition-colors"
-        >
-          <Plus className="h-4 w-4" />
-          {"新建权限组"}
-        </button>
-      </div>
-
-      <p className="text-sm text-muted">
-        {"权限组用于批量给普通用户分配书库访问权限。管理员无需加入权限组，已拥有全部书库权限。"}
-      </p>
-
-      {/* Create form */}
-      {showCreate && (
-        <div className="rounded-lg border border-border bg-card/50 p-4 space-y-3">
-          <input
-            type="text"
-            placeholder={"权限组名称"}
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            className="w-full rounded bg-card border border-border px-3 py-2 text-sm text-foreground placeholder-muted focus:outline-none focus:ring-1 focus:ring-accent"
-          />
-          <input
-            type="text"
-            placeholder={
-              "描述（可选）"
-            }
-            value={newDesc}
-            onChange={(e) => setNewDesc(e.target.value)}
-            className="w-full rounded bg-card border border-border px-3 py-2 text-sm text-foreground placeholder-muted focus:outline-none focus:ring-1 focus:ring-accent"
-          />
-          <div className="flex gap-2">
-            <button
-              onClick={handleCreate}
-              className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm text-white hover:bg-accent-hover"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {"保存"}
-            </button>
-            <button
-              onClick={() => setShowCreate(false)}
-              className="rounded bg-card-hover px-3 py-1.5 text-sm text-muted hover:text-foreground"
-            >
-              {"取消"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Group list */}
-      {groups.length === 0 ? (
-        <div className="text-center py-8 text-muted">
-          {"暂无权限组，点击上方按钮创建"}
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {groups.map((group) => (
-            <div
-              key={group.id}
-              className="rounded-lg border border-border bg-card/50 overflow-hidden"
-            >
-              {/* Group header */}
-              <div className="flex items-center justify-between p-3">
-                <div className="flex items-center gap-2 flex-1 min-w-0">
-                  <button
-                    onClick={() => toggleExpand(group.id)}
-                    className="text-muted hover:text-foreground flex-shrink-0"
-                  >
-                    {expandedId === group.id ? (
-                      <ChevronDown className="h-4 w-4" />
-                    ) : (
-                      <ChevronRight className="h-4 w-4" />
-                    )}
-                  </button>
-                  {editingId === group.id ? (
-                    <div className="flex items-center gap-2 flex-1">
-                      <input
-                        type="text"
-                        value={editName}
-                        onChange={(e) => setEditName(e.target.value)}
-                        className="rounded bg-card border border-border px-2 py-1 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent w-40"
-                      />
-                      <input
-                        type="text"
-                        value={editDesc}
-                        onChange={(e) => setEditDesc(e.target.value)}
-                        placeholder={
-                          "描述"
-                        }
-                        className="rounded bg-card border border-border px-2 py-1 text-sm text-foreground placeholder-muted focus:outline-none focus:ring-1 focus:ring-accent flex-1"
-                      />
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-sm font-medium text-foreground truncate">
-                        {group.name}
-                      </span>
-                      {group.description && (
-                        <span className="text-xs text-muted truncate hidden sm:inline">
-                          {group.description}
-                        </span>
-                      )}
-                      <span className="text-xs text-muted/70 flex-shrink-0">
-                        ({group.memberCount || 0}{" "}
-                        {"成员"})
-                      </span>
-                    </div>
-                  )}
-                </div>
-                <div className="flex items-center gap-1 flex-shrink-0">
-                  {editingId === group.id ? (
-                    <>
-                      <button
-                        onClick={() => handleUpdate(group.id)}
-                        className="p-1.5 text-emerald-500 hover:text-emerald-400"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => setEditingId(null)}
-                        className="p-1.5 text-muted hover:text-foreground"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        onClick={() => {
-                          setEditingId(group.id);
-                          setEditName(group.name);
-                          setEditDesc(group.description);
-                        }}
-                        className="p-1.5 text-muted hover:text-foreground"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(group.id)}
-                        className="p-1.5 text-muted hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Expanded content */}
-              {expandedId === group.id && (
-                <div className="border-t border-border p-3">
-                  {/* Tabs */}
-                  <div className="flex gap-4 mb-3 border-b border-border">
-                    <button
-                      onClick={() => setActiveTab("members")}
-                      className={`pb-2 text-sm font-medium border-b-2 transition-colors ${
-                        activeTab === "members"
-                          ? "border-accent text-accent"
-                          : "border-transparent text-muted hover:text-foreground"
-                      }`}
-                    >
-                      <Users className="inline h-3.5 w-3.5 mr-1" />
-                      {"成员管理"}
-                    </button>
-                    <button
-                      onClick={() => setActiveTab("libraries")}
-                      className={`pb-2 text-sm font-medium border-b-2 transition-colors ${
-                        activeTab === "libraries"
-                          ? "border-accent text-accent"
-                          : "border-transparent text-muted hover:text-foreground"
-                      }`}
-                    >
-                      <BookOpen className="inline h-3.5 w-3.5 mr-1" />
-                      {"书库权限"}
-                    </button>
-                  </div>
-
-                  {/* Members tab */}
-                  {activeTab === "members" && (
-                    <div>
-                      {loadingMembers ? (
-                        <div className="text-sm text-muted py-2">
-                          {"加载中..."}
-                        </div>
-                      ) : (
-                        <>
-                          {/* 管理员提示 */}
-                          {members.some((u) => u.role === "admin") && (
-                            <div className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/5 border border-amber-500/20 rounded px-2.5 py-2 mb-2">
-                              管理员已拥有全部书库权限，无需加入权限组
-                            </div>
-                          )}
-                          {members.filter((u) => u.role !== "admin").length === 0 ? (
-                            <div className="text-sm text-muted py-2">
-                              {"暂无普通用户"}
-                            </div>
-                          ) : (
-                            <div className="space-y-1">
-                              {members
-                                .filter((user) => user.role !== "admin")
-                                .map((user) => (
-                                  <label
-                                    key={user.id}
-                                    className="flex items-center gap-2 rounded px-2 py-1.5 hover:bg-card-hover cursor-pointer"
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={user.isMember}
-                                      onChange={() =>
-                                        handleToggleMember(
-                                          group.id,
-                                          user.id,
-                                          !user.isMember
-                                        )
-                                      }
-                                      className="rounded border-border text-accent focus:ring-accent"
-                                    />
-                                    <span className="text-sm text-foreground">
-                                      {user.nickname || user.username}
-                                    </span>
-                                    <span className="text-xs text-muted">
-                                      @{user.username}
-                                    </span>
-                                  </label>
-                                ))}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Libraries tab */}
-                  {activeTab === "libraries" && (
-                    <div>
-                      {loadingLibs ? (
-                        <div className="text-sm text-muted py-2">
-                          {"加载中..."}
-                        </div>
-                      ) : libraries.length === 0 ? (
-                        <div className="text-sm text-muted py-2">
-                          {"暂无书库"}
-                        </div>
-                      ) : (
-                        <div className="space-y-1">
-                          {libraries.map((lib) => (
-                            <div
-                              key={lib.id}
-                              className="rounded px-2 py-2 hover:bg-card-hover"
-                            >
-                              <div className="mb-1.5 flex items-center gap-2">
-                                <BookOpen className="h-3.5 w-3.5 text-muted" />
-                                <span className="text-sm text-foreground">
-                                  {lib.name}
-                                </span>
-                              </div>
-                              <div className="ml-5 flex flex-wrap gap-4 text-sm">
-                                <label className="flex cursor-pointer items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={lib.canView}
-                                    onChange={() => handleToggleLibrary(group.id, lib.id, "canView")}
-                                    className="rounded border-border text-accent focus:ring-accent"
-                                  />
-                                  查看
-                                </label>
-                                <label className="flex cursor-pointer items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={lib.canDownload}
-                                    onChange={() => handleToggleLibrary(group.id, lib.id, "canDownload")}
-                                    className="rounded border-border text-accent focus:ring-accent"
-                                  />
-                                  下载
-                                </label>
-                                <label className="flex cursor-pointer items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={lib.canManage}
-                                    onChange={() => handleToggleLibrary(group.id, lib.id, "canManage")}
-                                    className="rounded border-border text-accent focus:ring-accent"
-                                  />
-                                  管理
-                                </label>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+  async function save(remove?: UserGroup) {
+    if (busy || (!remove && !name.trim())) return;
+    if (remove && !window.confirm(`删除权限组「${remove.name}」？组内 ${remove.memberCount ?? 0} 名成员将失去来自此组的授权。`)) return;
+    setBusy(true); setError('');
+    try {
+      if (remove) {
+        await deleteUserGroup(remove.id);
+        notifyLibraryAccessChanged();
+        if (expanded === remove.id) setExpanded(null);
+      } else if (editing) await updateUserGroup(editing, { name: name.trim(), description });
+      else await createUserGroup({ name: name.trim(), description });
+      setEditing(null);
+      setRetry(n => n + 1);
+    } catch (err) { setError(`权限组${remove ? '删除' : '保存'}失败：${reason(err)}`); setBusy(false); }
+  }
+  const form = <form className="ys-stack" onSubmit={event => { event.preventDefault(); void save(); }}>
+    <label className="ys-field">权限组名称<input required value={name} onChange={e => setName(e.target.value)} /></label>
+    <label className="ys-field">描述（可选）<input value={description} onChange={e => setDescription(e.target.value)} /></label>
+    <div className="ys-actions">
+      <button type="submit" className="ys-primary" disabled={!name.trim()}>保存组信息</button>
+      <button type="button" className="ys-secondary" onClick={() => setEditing(null)}>取消</button>
     </div>
-  );
+  </form>;
+  return <fieldset id="groups" className="ys-stack" disabled={busy}>
+    <div className="ys-heading">
+      <div className="ys-row"><h2>权限组</h2><button className="ys-primary" onClick={() => edit()}><Plus size={17} />新建权限组</button></div>
+      <p>组名与描述需手动保存。成员和书库权限勾选后立即保存，管理员无需加组。撤销组授权不影响公开、个人或其他组授权。</p>
+    </div>
+    {busy && !groups.length && <p role="status">正在读取权限组…</p>}
+    {error && <div className="ys-actions"><p role="alert">{error}</p><button className="ys-secondary" onClick={() => setRetry(n => n + 1)}>刷新列表</button></div>}
+    {editing === '' && <section className="ys-card">{form}</section>}
+    {!busy && !error && !groups.length && <p className="text-muted">暂无权限组。</p>}
+    {groups.map(group => <section key={group.id} className="ys-card">
+      <div className="ys-row">
+        <button className="flex min-h-11 items-center gap-2 text-left font-semibold" aria-expanded={expanded === group.id}
+          onClick={() => setExpanded(expanded === group.id ? null : group.id)}>
+          {expanded === group.id ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+          {group.name} · {group.memberCount || 0} 人
+        </button>
+        <div className="ys-actions">
+          <button className="ys-secondary" onClick={() => edit(group)}>编辑</button>
+          <button className="ys-secondary" onClick={() => save(group)}>删除</button>
+        </div>
+      </div>
+      {editing === group.id ? form : group.description && <p>{group.description}</p>}
+      {expanded === group.id && <GroupAccess group={group} groups={groups} onBusy={setBusy}
+        updateCount={count => setGroups(prev => prev.map(g => g.id === group.id ? { ...g, memberCount: count } : g))} />}
+    </section>)}
+    <div className="ys-actions"><Link href="/settings?tab=users&highlight=users">管理个人授权</Link></div>
+  </fieldset>;
+}
+
+function GroupAccess({ group, groups, onBusy, updateCount }: {
+  group: UserGroup; groups: UserGroup[]; onBusy: (value: boolean) => void; updateCount: (count: number) => void;
+}) {
+  const [members, setMembers] = useState<Member[]>([]);
+  const [libraries, setLibraries] = useState<LibraryRow[]>([]);
+  const [tab, setTab] = useState<'members' | 'libraries'>('members');
+  const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [inspected, setInspected] = useState('');
+  const [summary, setSummary] = useState<string[]>([]);
+  const readers = members.filter(member => member.role !== 'admin');
+  const affected = readers.filter(member => member.isMember);
+  useEffect(() => {
+    let current = true;
+    setLoading(true); setError(''); setSummary([]); setInspected('');
+    Promise.all([fetchGroupMembers(group.id), fetchGroupLibraryAccess(group.id)]).then(([people, access]) => {
+      if (!current) return;
+      if (!Array.isArray(people.users) || !Array.isArray(access.libraries)) throw new Error('数据不完整');
+      setMembers(people.users); setLibraries(access.libraries);
+    }).catch(err => { if (current) setError(`读取组授权失败：${reason(err)}`); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [group.id, retry]);
+
+  async function commit(label: string, write: () => Promise<void>) {
+    setError(''); setNotice('正在保存…'); onBusy(true); setSummary([]); setInspected('');
+    try {
+      await write();
+      notifyLibraryAccessChanged();
+      setNotice(`${label}已保存`);
+    } catch (err) { setNotice(''); setError(`${label}保存失败：${reason(err)}。请重新读取后核对。`); }
+    finally { onBusy(false); }
+  }
+  function toggleMember(userId: string) {
+    const next = members.map(member => member.id === userId ? { ...member, isMember: !member.isMember } : member);
+    const ids = next.filter(m => m.isMember).map(m => m.id);
+    void commit('成员变更', async () => {
+      await setGroupMembers(group.id, ids);
+      setMembers(next); updateCount(ids.length);
+    });
+  }
+  function toggleLibrary(id: string, field: keyof Rights) {
+    const next = libraries.map(lib => lib.id === id ? togglePermission(lib, field) : lib);
+    const access = next.filter(lib => lib.canView || lib.canDownload || lib.canManage)
+      .map(({ id: libraryId, canView, canDownload, canManage }) => ({ libraryId, canView, canDownload, canManage }));
+    void commit('书库授权', async () => {
+      await setGroupLibraryAccess(group.id, access);
+      setLibraries(next);
+    });
+  }
+  async function inspect(id: string) {
+    setInspected(id); setSummary([]); setNotice('');
+    if (!id) return;
+    onBusy(true);
+    try {
+      const data = await loadReaderAccess(id, groups);
+      const inherited = data.groups.filter(g => g.member);
+      setSummary(data.libraries.map(lib => `${lib.name} · ${accessSummary(lib, lib, inherited)}`));
+    } catch (err) { setError(`读取有效权限失败：${reason(err)}`); }
+    finally { onBusy(false); }
+  }
+  if (loading) return <p role="status">正在读取成员与书库…</p>;
+  if (error) return <div className="ys-actions"><p role="alert">{error}</p><button className="ys-secondary" onClick={() => setRetry(n => n + 1)}>重新读取</button></div>;
+  return <>
+    <div className="ys-actions">
+      <button className="ys-choice" aria-pressed={tab === 'members'} onClick={() => setTab('members')}>成员管理</button>
+      <button className="ys-choice" aria-pressed={tab === 'libraries'} onClick={() => setTab('libraries')}>书库权限</button>
+      <p role="status">{notice || '勾选后立即保存'}</p>
+    </div>
+    {tab === 'members' ? <div className="grid sm:grid-cols-2">
+      {!readers.length && <p>暂无普通用户</p>}
+      {readers.map(user => <label className="flex min-h-11 items-center gap-2" key={user.id}>
+        <input className="accent-[var(--ym-action)]" type="checkbox" checked={user.isMember} onChange={() => toggleMember(user.id)} />
+        {user.nickname || user.username} <span className="text-sm text-muted">@{user.username}</span>
+      </label>)}
+    </div> : <>
+      <p>调整本组授权会影响 {affected.length} 名读者{affected.length ? `：${affected.map(m => m.nickname || m.username).join('、')}` : '。'}</p>
+      {!libraries.length && <p>暂无书库</p>}
+      {libraries.map(lib => <div className="ys-row" key={lib.id}>
+        <strong>{lib.name}{lib.enabled === false ? '（已禁用）' : lib.defaultAccess === 'public' ? '（公开可查看）' : ''}</strong>
+        <div className="ys-actions">{permissions.map(([field, label]) => <label key={field} className="flex min-h-11 items-center gap-2">
+          <input type="checkbox" className="accent-[var(--ym-action)]" aria-label={`${lib.name} ${label}`} checked={lib[field]} onChange={() => toggleLibrary(lib.id, field)} />{label}
+        </label>)}</div>
+      </div>)}
+    </>}
+    {!!readers.length && <label className="ys-row"><strong>查看读者有效权限与来源</strong><select value={inspected} onChange={e => inspect(e.target.value)}>
+      <option value="">选择读者</option>{readers.map(user => <option key={user.id} value={user.id}>{user.username}{user.isMember ? '（本组）' : ''}</option>)}
+    </select></label>}
+    {summary.map((text, i) => <p key={i}>{text}</p>)}
+  </>;
 }

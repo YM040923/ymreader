@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -46,6 +47,8 @@ type ReadingActivityInput struct {
 	WorkID          string
 	UnitID          string
 	RelativePage    int
+	PositionRatio   *float64
+	ReplayAtMs      *int64
 	UnitStartPage   int
 	UnitPageCount   int
 }
@@ -53,7 +56,8 @@ type ReadingActivityInput struct {
 type ReadingActivityResult struct {
 	Page         int               `json:"page"`
 	TotalPages   int               `json:"totalPages"`
-	WorkProgress *UserWorkProgress `json:"workProgress,omitempty"`
+	WorkProgress     *UserWorkProgress `json:"workProgress,omitempty"`
+	PositionAccepted bool              `json:"positionAccepted"`
 }
 
 func (input ReadingActivityInput) hasWorkContext() bool {
@@ -73,7 +77,7 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 		input.Sequence = 0
 	}
 
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return ReadingActivityResult{}, err
 	}
@@ -87,6 +91,29 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 		input.TotalPages = pageCount
 	}
 
+	var sessionID int64
+	var storedComicID string
+	var storedDuration, storedSequence int
+	var ended bool
+	err = tx.QueryRow(`
+		SELECT id, comicId, duration, lastSequence, endedAt IS NOT NULL FROM ReadingSession
+		WHERE userId = ? AND clientSessionId = ?
+	`, input.UserID, input.ClientSessionID).Scan(&sessionID, &storedComicID, &storedDuration, &storedSequence, &ended)
+	newSession := err == sql.ErrNoRows
+	if err != nil && !newSession {
+		return ReadingActivityResult{}, err
+	}
+	if !newSession && storedComicID != input.ComicID {
+		return ReadingActivityResult{}, fmt.Errorf("clientSessionId belongs to another comic")
+	}
+	isCurrent := newSession || (!ended && input.Sequence > storedSequence)
+	writePosition := input.TrackProgress && isCurrent
+	if writePosition && input.ReplayAtMs != nil {
+		writePosition, err = acceptOfflinePosition(tx, input)
+		if err != nil {
+			return ReadingActivityResult{}, err
+		}
+	}
 	result := ReadingActivityResult{TotalPages: input.TotalPages}
 	if input.hasWorkContext() {
 		if input.WorkID == "" || input.UnitID == "" {
@@ -98,37 +125,36 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 			UnitStartPage: input.UnitStartPage, UnitPageCount: input.UnitPageCount,
 			ClientSessionID: input.ClientSessionID, Sequence: input.Sequence,
 		}
-		if input.TrackProgress {
-			progress, _, progressErr := UpsertUserWorkProgressTx(tx, update)
+		if input.UnitStartPage < 0 || input.UnitPageCount <= 0 || input.RelativePage < 0 || input.RelativePage >= input.UnitPageCount {
+			return ReadingActivityResult{}, fmt.Errorf("relative page is outside the Work unit")
+		}
+		input.Page = input.UnitStartPage + input.RelativePage
+		if writePosition {
+			progress, applied, progressErr := UpsertUserWorkProgressTx(tx, update)
 			if progressErr != nil {
 				return ReadingActivityResult{}, progressErr
 			}
 			result.WorkProgress = &progress
-			input.Page = progress.AbsolutePage
-		} else {
-			if input.UnitStartPage < 0 || input.UnitPageCount <= 0 || input.RelativePage < 0 || input.RelativePage >= input.UnitPageCount {
-				return ReadingActivityResult{}, fmt.Errorf("relative page is outside the Work unit")
+			writePosition = applied
+		} else if input.TrackProgress {
+			progress, readErr := getUserWorkProgressTx(tx, input.UserID, input.WorkID)
+			if readErr == nil {
+				result.WorkProgress = &progress
+			} else if readErr != sql.ErrNoRows {
+				return ReadingActivityResult{}, readErr
 			}
-			input.Page = input.UnitStartPage + input.RelativePage
 		}
 	}
 	input.Page = normalizePageIndex(input.Page, input.TotalPages)
 	result.Page = input.Page
+	result.PositionAccepted = writePosition
 	now := time.Now().UTC()
-
-	var sessionID int64
-	var storedComicID string
-	var storedDuration, storedSequence int
-	err = tx.QueryRow(`
-		SELECT "id", "comicId", "duration", "lastSequence" FROM "ReadingSession"
-		WHERE "userId" = ? AND "clientSessionId" = ?
-	`, input.UserID, input.ClientSessionID).Scan(&sessionID, &storedComicID, &storedDuration, &storedSequence)
-	if err == sql.ErrNoRows {
-		if input.TrackProgress {
-			if err := updateReadingProgressTx(tx, input.ComicID, input.UserID, input.Page, input.TotalPages, now); err != nil {
-				return ReadingActivityResult{}, err
-			}
+	if writePosition {
+		if err := updateActivityPositionTx(tx, input, now); err != nil {
+			return ReadingActivityResult{}, err
 		}
+	}
+	if newSession {
 		var endedAt interface{}
 		if input.Finalize {
 			endedAt = now
@@ -152,19 +178,6 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 		}
 		return result, nil
 	}
-	if err != nil {
-		return ReadingActivityResult{}, err
-	}
-	if storedComicID != input.ComicID {
-		return ReadingActivityResult{}, fmt.Errorf("clientSessionId belongs to another comic")
-	}
-	isCurrent := input.Sequence > storedSequence
-	if input.TrackProgress && isCurrent {
-		if err := updateReadingProgressTx(tx, input.ComicID, input.UserID, input.Page, input.TotalPages, now); err != nil {
-			return ReadingActivityResult{}, err
-		}
-	}
-
 	newDuration := input.ActiveSeconds
 	if storedDuration > newDuration {
 		newDuration = storedDuration
@@ -206,6 +219,45 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 	return result, nil
 }
 
+// A standalone position update must not start a phantom reading session.
+func SaveReaderPosition(input ReadingActivityInput) error {
+	tx, err := writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if input.hasWorkContext() {
+		progress, accepted, err := UpsertUserWorkProgressTx(tx, WorkProgressUpdate{
+			UserID: input.UserID, WorkID: input.WorkID, ComicID: input.ComicID, UnitID: input.UnitID,
+			UnitStartPage: input.UnitStartPage, UnitPageCount: input.UnitPageCount, RelativePage: input.RelativePage,
+			ClientSessionID: input.ClientSessionID, Sequence: input.Sequence,
+		})
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			return fmt.Errorf("superseded position")
+		}
+		input.Page = progress.AbsolutePage
+	}
+	if err := updateActivityPositionTx(tx, input, time.Now().UTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func updateActivityPositionTx(tx *sql.Tx, input ReadingActivityInput, now time.Time) error {
+	if err := updateReadingProgressTx(tx, input.ComicID, input.UserID, input.Page, input.TotalPages, now); err != nil {
+		return err
+	}
+	if input.PositionRatio == nil || input.hasWorkContext() {
+		return nil
+	}
+	_, err := tx.Exec(`UPDATE "UserComicState" SET "positionRatio" = ? WHERE "userId" = ? AND "comicId" = ? AND "lastReadPage" = ?`,
+		*input.PositionRatio, input.UserID, input.ComicID, input.Page)
+	return err
+}
+
 func incrementReadingTimeTx(tx *sql.Tx, comicID, userID string, seconds int) error {
 	if seconds <= 0 {
 		return nil
@@ -234,7 +286,7 @@ func StartReadingSession(comicID string, startPage int, userID ...string) (int64
 	startPage = normalizePageIndex(startPage, pageCount)
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := db.Exec(`
+	res, err := writeDB.Exec(`
 		INSERT INTO "ReadingSession" ("comicId", "userId", "startPage", "startedAt")
 		VALUES (?, ?, ?, ?)
 	`, comicID, uid, startPage, now)
@@ -253,7 +305,7 @@ func GetReadingSessionComicID(sessionID int) (string, error) {
 
 // EndReadingSession 完成一个阅读会话并更新漫画的总阅读时间。
 func EndReadingSession(sessionID int, endPage int, duration int, userID ...string) error {
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -360,6 +412,51 @@ type ReadingSessionRecord struct {
 	Duration    int
 	StartPage   int
 	EndPage     int
+}
+
+// GetRecallPages takes the most recent distinct endpoints, never the pages between them.
+func GetRecallPages(userID, comicID string, before int, inWork func(int) bool) ([]int, error) {
+	if userID == "" || comicID == "" || before <= 0 {
+		return nil, nil
+	}
+	// Resetting to unread can leave an older logical work cursor in place.
+	rows, err := db.Query(`
+		SELECT endPage, startPage FROM ReadingSession rs
+		WHERE rs.userId = ? AND rs.comicId = ? AND rs.duration > 0
+		  AND NOT EXISTS (
+			SELECT 1 FROM UserComicState s WHERE s.userId = rs.userId AND s.comicId = rs.comicId
+			  AND s.lastReadAt IS NULL AND s.lastReadPage = 0 AND s.readingStatus = ''
+		  )
+		ORDER BY `+normalizedSQLiteDateTimeExpr("rs.startedAt")+` DESC, rs.id DESC`, userID, comicID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	const limit = 6
+	seen := make(map[int]bool, limit)
+	var pages []int
+	for len(pages) < limit && rows.Next() {
+		var end, start sql.NullInt64
+		if err := rows.Scan(&end, &start); err != nil {
+			return nil, err
+		}
+		for _, endpoint := range []sql.NullInt64{end, start} {
+			if !endpoint.Valid || endpoint.Int64 < 0 || endpoint.Int64 >= int64(before) {
+				continue
+			}
+			page := int(endpoint.Int64)
+			if !seen[page] && inWork(page) {
+				seen[page] = true
+				pages = append(pages, page)
+				if len(pages) == limit {
+					break
+				}
+			}
+		}
+	}
+	sort.Ints(pages)
+	return pages, rows.Err()
 }
 
 // GetReadingSessionRecords returns lossless physical reading sessions for
@@ -584,7 +681,7 @@ func DetectDuplicates(comicsDir string, libraryIDs []string, filterLibraryIDs bo
 	if len(libraryIDs) > 0 {
 		// 按书库过滤
 		query := `SELECT "id", "filename", "title", "fileSize", "pageCount", "addedAt",
-		        COALESCE("author", ''), COALESCE("genre", ''), COALESCE("md5Hash", '')
+		        COALESCE("author", ''), COALESCE("genre", ''), COALESCE("md5Hash", ''), "seriesIndex"
 			FROM "Comic" WHERE "libraryId" IN (` + placeholders(len(libraryIDs)) + `) ` + TitleSortOrderSQL("", "ASC")
 		args := make([]interface{}, len(libraryIDs))
 		for i, id := range libraryIDs {
@@ -594,7 +691,7 @@ func DetectDuplicates(comicsDir string, libraryIDs []string, filterLibraryIDs bo
 	} else {
 		rows, err = db.Query(`
 			SELECT "id", "filename", "title", "fileSize", "pageCount", "addedAt",
-			       COALESCE("author", ''), COALESCE("genre", ''), COALESCE("md5Hash", '')
+			       COALESCE("author", ''), COALESCE("genre", ''), COALESCE("md5Hash", ''), "seriesIndex"
 			FROM "Comic" ` + TitleSortOrderSQL("", "ASC") + `
 		`)
 	}
@@ -604,32 +701,32 @@ func DetectDuplicates(comicsDir string, libraryIDs []string, filterLibraryIDs bo
 	defer rows.Close()
 
 	type comicInfo struct {
-		ID        string
-		Filename  string
-		Title     string
-		FileSize  int64
-		PageCount int
-		AddedAt   time.Time
-		Author    string
-		Genre     string
-		MD5Hash   string
+		ID          string
+		Filename    string
+		Title       string
+		FileSize    int64
+		PageCount   int
+		AddedAt     time.Time
+		Author      string
+		Genre       string
+		MD5Hash     string
+		SeriesIndex float64
+		format      string
+		normalized  string
 	}
 
 	var comics []comicInfo
 	for rows.Next() {
 		var c comicInfo
-		if rows.Scan(&c.ID, &c.Filename, &c.Title, &c.FileSize, &c.PageCount, &c.AddedAt, &c.Author, &c.Genre, &c.MD5Hash) == nil {
-			comics = append(comics, c)
+		if err := rows.Scan(&c.ID, &c.Filename, &c.Title, &c.FileSize, &c.PageCount, &c.AddedAt, &c.Author, &c.Genre, &c.MD5Hash, &c.SeriesIndex); err != nil {
+			return nil, err
 		}
+		c.format = strings.ToLower(strings.TrimPrefix(filepath.Ext(c.Filename), "."))
+		c.MD5Hash = strings.ToLower(strings.TrimSpace(c.MD5Hash))
+		comics = append(comics, c)
 	}
-
-	// 提取文件扩展名作为格式
-	fileFormat := func(filename string) string {
-		ext := strings.ToLower(filepath.Ext(filename))
-		if ext != "" {
-			ext = ext[1:] // 去掉点
-		}
-		return ext
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	toInfo := func(c comicInfo) DuplicateComicInfo {
@@ -643,207 +740,284 @@ func DetectDuplicates(comicsDir string, libraryIDs []string, filterLibraryIDs bo
 			CoverURL:  BuildComicCoverURL(c.ID),
 			Author:    c.Author,
 			Genre:     c.Genre,
-			Format:    fileFormat(c.Filename),
+			Format:    c.format,
 		}
 	}
 
-	var groups []DuplicateGroup
-	usedIDs := make(map[string]bool)
-
-	// ─── Pass 1: MD5 哈希匹配（数据库预计算）───
-	// 置信度 100%: 文件 MD5 完全相同，内容一定相同
-	hashMap := make(map[string][]comicInfo)
-	var unhashed int
-	for _, c := range comics {
-		if c.MD5Hash == "" {
-			unhashed++
-			continue // MD5 尚未计算，跳过
+	groups := []DuplicateGroup{}
+	used := make([]bool, len(comics))
+	addGroup := func(ids []int, reason string, confidence int, details string) {
+		infos := make([]DuplicateComicInfo, 0, len(ids))
+		var authors []string
+		for _, i := range ids {
+			used[i] = true
+			infos = append(infos, toInfo(comics[i]))
+			authors = append(authors, comics[i].Author)
 		}
-		hashMap[c.MD5Hash] = append(hashMap[c.MD5Hash], c)
-	}
-	for _, arr := range hashMap {
-		if len(arr) > 1 {
-			var infos []DuplicateComicInfo
-			for _, c := range arr {
-				usedIDs[c.ID] = true
-				infos = append(infos, toInfo(c))
+		if (reason == "sameName" || reason == "fuzzyName") && hasDuplicateAuthor(authors) {
+			confidence += 15
+			if reason == "fuzzyName" && confidence > 75 {
+				confidence = 75
 			}
-			groups = append(groups, DuplicateGroup{
-				Reason:     "sameFile",
-				Confidence: 100,
-				Details:    fmt.Sprintf("MD5 hash identical (%s)", arr[0].MD5Hash),
-				Comics:     infos,
-			})
+		}
+		groups = append(groups, DuplicateGroup{Reason: reason, Confidence: confidence, Details: details, Comics: infos})
+	}
+
+	// 只有相同的预计算 MD5 可以跨卷、跨格式匹配。
+	hashes := make(map[string][]int)
+	for i, c := range comics {
+		if len(c.MD5Hash) == 32 && strings.Trim(c.MD5Hash, "0123456789abcdef") == "" {
+			hashes[c.MD5Hash] = append(hashes[c.MD5Hash], i)
+		}
+	}
+	for hash, ids := range hashes {
+		if len(ids) > 1 {
+			addGroup(ids, "sameFile", 100, fmt.Sprintf("MD5 hash identical (%s)", hash))
 		}
 	}
 
-	// ─── Pass 2: Same fileSize + pageCount ───
-	// 置信度 80%: 大小和页数完全一致
-	sizePageMap := make(map[string][]comicInfo)
-	for _, c := range comics {
-		if usedIDs[c.ID] {
+	// 先分区，避免大小相同或模糊匹配的中间节点把不同版本串起来。
+	type edition struct {
+		format, units string
+		seriesIndex   float64
+	}
+	editions := make(map[edition][]int)
+	for i := range comics {
+		if used[i] {
 			continue
 		}
-		key := fmt.Sprintf("%d_%d", c.FileSize, c.PageCount)
-		sizePageMap[key] = append(sizePageMap[key], c)
+		c := &comics[i]
+		title := normalizeTitleForSort(toSimplified(c.Title))
+		c.normalized = strings.ReplaceAll(title, " ", "")
+		key := edition{c.format, duplicateUnits(title, c.Filename), c.SeriesIndex}
+		editions[key] = append(editions[key], i)
 	}
-	for _, arr := range sizePageMap {
-		if len(arr) > 1 {
-			var infos []DuplicateComicInfo
-			for _, c := range arr {
-				usedIDs[c.ID] = true
-				infos = append(infos, toInfo(c))
-			}
-			groups = append(groups, DuplicateGroup{
-				Reason:     "sameSize",
-				Confidence: 80,
-				Details:    fmt.Sprintf("File size: %d bytes, Pages: %d", arr[0].FileSize, arr[0].PageCount),
-				Comics:     infos,
-			})
-		}
-	}
-
-	// ─── Pass 3: Normalized title ───
-	// 置信度 70%: 去除标点/空格/卷号后标题相同
-	titleMap := make(map[string][]comicInfo)
-	for _, c := range comics {
-		if usedIDs[c.ID] {
+	for _, partition := range editions {
+		if len(partition) < 2 {
 			continue
 		}
-		normalized := normalizeTitle(c.Title)
-		if normalized == "" {
+		type sizePages struct {
+			size  int64
+			pages int
+		}
+		bySize := make(map[sizePages][]int)
+		for _, i := range partition {
+			c := &comics[i]
+			if c.FileSize > 1 && c.PageCount > 0 {
+				key := sizePages{c.FileSize, c.PageCount}
+				bySize[key] = append(bySize[key], i)
+			}
+		}
+		for key, ids := range bySize {
+			if len(ids) > 1 {
+				addGroup(ids, "sameSize", 80, fmt.Sprintf("File size: %d bytes, Pages: %d", key.size, key.pages))
+			}
+		}
+
+		byTitle := make(map[string][]int)
+		for _, i := range partition {
+			if title := comics[i].normalized; !used[i] && title != "" {
+				byTitle[title] = append(byTitle[title], i)
+			}
+		}
+		for title, ids := range byTitle {
+			if len(ids) > 1 {
+				addGroup(ids, "sameName", 70, "Normalized title: "+title)
+			}
+		}
+
+		var remaining []int
+		var titles []string
+		for _, i := range partition {
+			if !used[i] && comics[i].normalized != "" {
+				remaining = append(remaining, i)
+				titles = append(titles, comics[i].normalized)
+			}
+		}
+		if len(titles) < 2 {
 			continue
 		}
-		titleMap[normalized] = append(titleMap[normalized], c)
-	}
-	for _, arr := range titleMap {
-		if len(arr) > 1 {
-			var infos []DuplicateComicInfo
-			for _, c := range arr {
-				usedIDs[c.ID] = true
-				infos = append(infos, toInfo(c))
+		for _, match := range fuzzyTitleGroups(titles) {
+			var ids []int
+			var names []string
+			for _, j := range match.members {
+				i := remaining[j]
+				ids = append(ids, i)
+				names = append(names, comics[i].Title)
 			}
-			// 如果同组漫画有相同作者，提高置信度
-			confidence := 70
-			var authors []string
-			for _, c := range arr {
-				authors = append(authors, c.Author)
-			}
-			if hasDuplicateAuthor(authors) {
-				confidence = 85
-			}
-			groups = append(groups, DuplicateGroup{
-				Reason:     "sameName",
-				Confidence: confidence,
-				Details:    fmt.Sprintf("Normalized title: %s", normalizeTitle(arr[0].Title)),
-				Comics:     infos,
-			})
+			details := fmt.Sprintf("Titles: %s (similarity: %.0f%%)", strings.Join(names, " ↔ "), match.minSimilarity*100)
+			addGroup(ids, "fuzzyName", int(match.minSimilarity*65), details)
 		}
 	}
 
-	// ─── Pass 4: Fuzzy title matching (编辑距离/相似度) ───
-	// 置信度 40-65%: 标题高度相似但不完全相同
-	type fuzzyCandidate struct {
-		comic      comicInfo
-		normalized string
-	}
-	var fuzzyCandidates []fuzzyCandidate
-	for _, c := range comics {
-		if usedIDs[c.ID] {
-			continue
-		}
-		norm := normalizeTitle(c.Title)
-		if norm == "" || utf8.RuneCountInString(norm) < 3 {
-			continue
-		}
-		fuzzyCandidates = append(fuzzyCandidates, fuzzyCandidate{comic: c, normalized: norm})
-	}
-
-	// 两两比较模糊候选项
-	fuzzyUsed := make(map[string]bool)
-	fuzzyGroups := make(map[int][]fuzzyCandidate) // groupID -> candidates
-	groupCounter := 0
-	candidateGroup := make(map[string]int) // comicID -> groupID
-
-	for i := 0; i < len(fuzzyCandidates); i++ {
-		if fuzzyUsed[fuzzyCandidates[i].comic.ID] {
-			continue
-		}
-		for j := i + 1; j < len(fuzzyCandidates); j++ {
-			if fuzzyUsed[fuzzyCandidates[j].comic.ID] {
-				continue
-			}
-			sim := titleSimilarity(fuzzyCandidates[i].normalized, fuzzyCandidates[j].normalized)
-			if sim >= 0.80 {
-				// 查找或创建组
-				gid, ok := candidateGroup[fuzzyCandidates[i].comic.ID]
-				if !ok {
-					gid = groupCounter
-					groupCounter++
-					candidateGroup[fuzzyCandidates[i].comic.ID] = gid
-					fuzzyGroups[gid] = append(fuzzyGroups[gid], fuzzyCandidates[i])
-					fuzzyUsed[fuzzyCandidates[i].comic.ID] = true
-				}
-				if _, already := candidateGroup[fuzzyCandidates[j].comic.ID]; !already {
-					candidateGroup[fuzzyCandidates[j].comic.ID] = gid
-					fuzzyGroups[gid] = append(fuzzyGroups[gid], fuzzyCandidates[j])
-					fuzzyUsed[fuzzyCandidates[j].comic.ID] = true
-				}
-			}
-		}
-	}
-
-	for _, arr := range fuzzyGroups {
-		if len(arr) > 1 {
-			var infos []DuplicateComicInfo
-			var titles []string
-			for _, fc := range arr {
-				infos = append(infos, toInfo(fc.comic))
-				titles = append(titles, fc.comic.Title)
-			}
-			// 计算组内最低相似度作为置信度参考
-			minSim := 1.0
-			for a := 0; a < len(arr); a++ {
-				for b := a + 1; b < len(arr); b++ {
-					s := titleSimilarity(arr[a].normalized, arr[b].normalized)
-					if s < minSim {
-						minSim = s
-					}
-				}
-			}
-			confidence := int(minSim * 65) // 0.80 → 52, 1.0 → 65
-			if confidence < 40 {
-				confidence = 40
-			}
-			// 如果有相同作者，提高置信度
-			var authors []string
-			for _, fc := range arr {
-				authors = append(authors, fc.comic.Author)
-			}
-			if hasDuplicateAuthor(authors) {
-				confidence += 15
-				if confidence > 75 {
-					confidence = 75
-				}
-			}
-			groups = append(groups, DuplicateGroup{
-				Reason:     "fuzzyName",
-				Confidence: confidence,
-				Details:    fmt.Sprintf("Titles: %s (similarity: %.0f%%)", strings.Join(titles, " ↔ "), minSim*100),
-				Comics:     infos,
-			})
-		}
-	}
-
-	// 按置信度降序排序
+	// 组内保持查询顺序；组间同分时用唯一 ID 打破 map 迭代顺序的不确定性。
 	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Confidence == groups[j].Confidence {
+			return groups[i].Comics[0].ID < groups[j].Comics[0].ID
+		}
 		return groups[i].Confidence > groups[j].Confidence
 	})
-
-	if groups == nil {
-		groups = []DuplicateGroup{}
-	}
 	return groups, nil
+}
+
+// 标题可能被元数据覆盖成系列名，因此也检查文件名。不能用会删掉卷号的 normalizeTitle。
+var duplicateUnitPattern = regexp.MustCompile(
+	`第? *(\d+|[零〇一二三四五六七八九十百千万两]+) *([卷巻册话話章回集部季篇])` +
+		`|([卷巻册话話章回集部季篇]|volume|vol|chapter|ch|episode|ep|part|book|season|\b[vc]) *(\d+|[零〇一二三四五六七八九十百千万两]+)` +
+		`|([上中下]) *[卷巻篇册]` +
+		`|第 *(\d+|[零〇一二三四五六七八九十百千万两]+)` +
+		`|(?:^| |[\p{Han}])(\d+)$` +
+		`|(?:^| )([上中下])$`)
+
+var duplicateAttachedNumber = regexp.MustCompile(`[a-z](\d+)$`)
+
+func duplicateUnits(title, filename string) string {
+	units := func(s string) string {
+		var key strings.Builder
+		for _, m := range duplicateUnitPattern.FindAllStringSubmatch(s, -1) {
+			// 前两种分别是“数字+单位”和“单位+数字”，其余为单独的序号。
+			kind, n := m[2]+m[3], m[1]+m[4]+m[5]+m[6]+m[7]+m[8]
+			switch kind {
+			case "巻", "卷", "册", "volume", "vol", "v":
+				kind = "卷"
+			case "话", "話", "chapter", "ch", "c":
+				kind = "话"
+			}
+			key.WriteString(kind + ":" + strings.TrimLeft(n, "0") + ";")
+		}
+		// 英文紧连尾号也可表示卷次。文件名须与书名对应，避免把 file1/file2 等存储编号当成卷次。
+		if key.Len() == 0 && title != "" && strings.HasPrefix(s, title) {
+			if m := duplicateAttachedNumber.FindStringSubmatch(s); m != nil {
+				return ":" + strings.TrimLeft(m[1], "0") + ";"
+			}
+		}
+		return key.String()
+	}
+	stem := FilenameToTitle(filepath.Base(strings.ReplaceAll(filename, `\`, "/")))
+	fromTitle := units(title)
+	fromFile := units(normalizeTitleForSort(toSimplified(stem)))
+	if fromFile == "" || fromFile == fromTitle {
+		return fromTitle
+	}
+	if fromTitle == "" {
+		return fromFile
+	}
+	return fromTitle + "/" + fromFile
+}
+
+// 每对只回调一次。按 rune 长度递增建倒排，列表尾部即满足长度界的区间。
+// 对长串 L，距离最多 k=L/5；选 k+1 个互不重叠的二元片段，单次编辑
+// 最多破坏其中一个，故必有完整片段仍在短串中（包括 4 对 5 字的边界）。
+func forEachFuzzyCandidate(titles []string, visit func(i, j int)) {
+	type bigram [2]rune
+	lengths := make([]int, len(titles))
+	order := make([]int, len(titles))
+	for i, title := range titles {
+		lengths[i] = utf8.RuneCountInString(title)
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := order[i], order[j]
+		return lengths[a] < lengths[b] || lengths[a] == lengths[b] && a < b
+	})
+
+	index := make(map[bigram][]int)
+	seen := make([]int, len(titles))
+	var probes []bigram
+	for _, i := range order {
+		chars := []rune(titles[i])
+		n := len(chars)
+		// 精确同名已在上一轮处理；不足 4 字不可能与不同标题达到 0.80。
+		if n < 4 {
+			continue
+		}
+		k := n / 5
+		probes = probes[:0]
+		for p := 1; p < n; p += 2 {
+			probes = append(probes, bigram{chars[p-1], chars[p]})
+		}
+		// 优先探测稀有片段，避免所有标题都扫一遍常见前缀的长列表。
+		sort.Slice(probes, func(a, b int) bool { return len(index[probes[a]]) < len(index[probes[b]]) })
+		for _, gram := range probes[:k+1] {
+			list := index[gram]
+			for p := len(list) - 1; p >= 0; p-- {
+				j := list[p]
+				if lengths[j] < n-k {
+					break
+				}
+				if seen[j] != i+1 {
+					seen[j] = i + 1
+					visit(j, i)
+				}
+			}
+		}
+		// 短串必须索引所有相邻位置，插入/删除会移动片段边界。
+		for p := 1; p < n; p++ {
+			gram := bigram{chars[p-1], chars[p]}
+			list := index[gram]
+			if len(list) == 0 || list[len(list)-1] != i {
+				index[gram] = append(list, i)
+			}
+		}
+	}
+}
+
+type fuzzyTitleGroup struct {
+	members       []int
+	minSimilarity float64
+}
+
+func fuzzyTitleGroups(titles []string) []fuzzyTitleGroup {
+	parent := make([]int, len(titles))
+	size := make([]int, len(titles))
+	minimum := make([]float64, len(titles))
+	for i := range titles {
+		parent[i], size[i], minimum[i] = i, 1, 1
+	}
+	root := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	// 合并所有命中边（含桥接两组的边），只统计命中边的最低相似度，不再组内全量重算。
+	forEachFuzzyCandidate(titles, func(i, j int) {
+		sim := titleSimilarity(titles[i], titles[j])
+		if sim < 0.80 {
+			return
+		}
+		a, b := root(i), root(j)
+		if size[a] < size[b] {
+			a, b = b, a
+		}
+		if a != b {
+			parent[b] = a
+			size[a] += size[b]
+		}
+		if minimum[b] < minimum[a] {
+			minimum[a] = minimum[b]
+		}
+		if sim < minimum[a] {
+			minimum[a] = sim
+		}
+	})
+	var groups []fuzzyTitleGroup
+	positions := make(map[int]int)
+	for i := range titles {
+		r := root(i)
+		if size[r] < 2 {
+			continue
+		}
+		pos, ok := positions[r]
+		if !ok {
+			pos = len(groups)
+			positions[r] = pos
+			groups = append(groups, fuzzyTitleGroup{minSimilarity: minimum[r]})
+		}
+		groups[pos].members = append(groups[pos].members, i)
+	}
+	return groups
 }
 
 // hasDuplicateAuthor 检查作者列表中是否有相同的非空作者
@@ -1102,7 +1276,7 @@ func DeleteReadingHistoryByComicIDs(comicIDs []string, userID string) (int, erro
 	}
 	ids := uniqueStrings(comicIDs)
 
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return 0, err
 	}
@@ -1139,12 +1313,12 @@ func DeleteAllReadingHistory(userID string) (int, error) {
 	if userID == "" {
 		return 0, fmt.Errorf("userID is required")
 	}
-	res, err := db.Exec(`DELETE FROM "ReadingSession" WHERE "userId" = ?`, userID)
+	res, err := writeDB.Exec(`DELETE FROM "ReadingSession" WHERE "userId" = ?`, userID)
 	if err != nil {
 		return 0, err
 	}
 	deleted, _ := res.RowsAffected()
-	_, _ = db.Exec(`
+	_, _ = writeDB.Exec(`
 		UPDATE "UserComicState"
 		SET "lastReadPage" = 0, "lastReadAt" = NULL, "readingStatus" = '', "totalReadTime" = 0
 		WHERE "userId" = ?

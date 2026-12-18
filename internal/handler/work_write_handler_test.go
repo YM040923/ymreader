@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -63,6 +64,7 @@ func TestWorkWriteAPIAppliesSeriesHostAndEveryPhysicalComic(t *testing.T) {
 }
 
 func TestWorkCoverSwitchFromRemoteURLToComicClearsRemoteURL(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
 	r := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)
@@ -80,8 +82,15 @@ func TestWorkCoverSwitchFromRemoteURLToComicClearsRemoteURL(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("set remote cover status=%d body=%s", response.Code, response.Body.String())
 	}
+	name := archive.WorkCoverCacheName(work.ID)
+	if err := archive.SaveThumbnail(name, []byte("remote")); err != nil {
+		t.Fatal(err)
+	}
 	response = performAuthedRequest(r, http.MethodPut, "/api/works/"+work.ID+"/cover",
 		map[string]interface{}{"coverComicId": "cover-switch-2"}, cookie)
+	if _, err := archive.StatThumbnail(name); err == nil {
+		t.Fatal("remote thumbnail survived switch to comic")
+	}
 	if response.Code != http.StatusOK {
 		t.Fatalf("switch cover status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -90,7 +99,7 @@ func TestWorkCoverSwitchFromRemoteURLToComicClearsRemoteURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if logical.CoverComicID != "cover-switch-2" || logical.CoverURL != "" || logical.CoverSource != "comic" {
+	if logical.CoverComicID != "cover-switch-2" || logical.CoverURL != "" || logical.CoverSource != "comic" || !logical.CoverLocked {
 		t.Fatalf("cover source was not switched cleanly: %#v", logical)
 	}
 }

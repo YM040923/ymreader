@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nowen-reader/nowen-reader/internal/config"
+	"github.com/nowen-reader/nowen-reader/internal/store"
 	_ "golang.org/x/image/bmp"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -62,6 +63,17 @@ func GetOPDSPSEPageImage(comicID string, pageIndex, maxWidth int) (*PageImage, e
 		return nil, fmt.Errorf("invalid OPDS-PSE page request")
 	}
 
+	if store.IsDrive115Comic(comicID) {
+		source, err := GetPageImage(comicID, pageIndex)
+		if err != nil {
+			return nil, err
+		}
+		data, err := normalizeOPDSPSEJPEG(source.Data, maxWidth)
+		if err != nil {
+			return nil, err
+		}
+		return &PageImage{Data: data, MimeType: "image/jpeg"}, nil
+	}
 	sourcePath, _, err := FindComicFilePath(comicID)
 	if err != nil {
 		return nil, err

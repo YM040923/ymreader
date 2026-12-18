@@ -1,10 +1,11 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -12,94 +13,16 @@ import (
 	"time"
 )
 
-// ============================================================
-// Cloud LLM Unified Caller (增强版)
-// ============================================================
-
-// LLMCallOptions 调用选项
 type LLMCallOptions struct {
-	// 场景标识，用于统计（如 translate, summary, tag, chat）
-	Scenario string
-	// 覆盖 config 的 MaxTokens（0 表示使用 config 的值）
-	MaxTokens int
-	// 覆盖 config 的 Temperature（nil 表示使用默认 0.3）
-	Temperature *float64
-	// 图片列表（多模态）
-	Images []ImageContent
-	// 要求兼容接口返回 JSON 对象。
-	JSONMode bool
-	// 关闭提供商的深度思考模式，适用于翻译等低复杂度任务。
+	Scenario        string
+	MaxTokens       int
+	Temperature     *float64
+	Images          []ImageContent
+	JSONMode        bool
 	DisableThinking bool
+	Context         context.Context
 }
 
-// CallCloudLLM 调用 LLM，支持重试和 token 统计。
-// 优先使用本地模型（如果启用且运行中），否则使用云端模型。
-// opts 可传 nil 使用默认选项。
-func CallCloudLLM(cfg AIConfig, systemPrompt, userPrompt string, opts *LLMCallOptions) (string, error) {
-	// 优先尝试本地模型
-	if cfg.EnableLocalAI && LocalAI.IsRunning() {
-		result, err := callLocalLLM(cfg, systemPrompt, userPrompt, opts)
-		if err == nil {
-			return result, nil
-		}
-		log.Printf("[AI] 本地模型调用失败，回退到云端: %v", err)
-	}
-
-	if !cfg.EnableCloudAI || cfg.CloudAPIKey == "" {
-		return "", fmt.Errorf("cloud AI not configured")
-	}
-
-	if opts == nil {
-		opts = &LLMCallOptions{}
-	}
-
-	maxRetries := normalizeAIRetryCount(cfg.MaxRetries)
-
-	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := aiRetryDelay(lastErr, attempt)
-			log.Printf("[AI] Retry %d/%d after %v (error: %v)", attempt, maxRetries, backoff, lastErr)
-			if backoff > 0 {
-				time.Sleep(backoff)
-			}
-		}
-
-		start := time.Now()
-		result, usage, err := callCloudLLMOnce(cfg, systemPrompt, userPrompt, opts)
-		duration := time.Since(start).Milliseconds()
-
-		// 记录使用量
-		record := AIUsageRecord{
-			Timestamp:       time.Now(),
-			Provider:        cfg.CloudProvider,
-			Model:           cfg.CloudModel,
-			Protocol:        usage.Protocol,
-			PromptTokens:    usage.PromptTokens,
-			OutputTokens:    usage.OutputTokens,
-			ReasoningTokens: usage.ReasoningTokens,
-			TotalTokens:     usage.TotalTokens,
-			Scenario:        opts.Scenario,
-			Success:         err == nil,
-			DurationMs:      duration,
-			ErrorType:       aiErrorKind(err),
-		}
-		recordUsage(record)
-
-		if err == nil {
-			return result, nil
-		}
-
-		lastErr = err
-		if !shouldRetryAIError(err) {
-			return "", err
-		}
-	}
-
-	return "", fmt.Errorf("AI 请求在 %d 次尝试后仍失败: %w", maxRetries+1, lastErr)
-}
-
-// tokenUsage 从 API 响应中提取的 token 使用量
 type tokenUsage struct {
 	PromptTokens    int
 	OutputTokens    int
@@ -108,650 +31,360 @@ type tokenUsage struct {
 	Protocol        string
 }
 
-// callLocalLLM 调用本地模型（通过 llama.cpp 的 OpenAI Compatible API）
-func callLocalLLM(cfg AIConfig, systemPrompt, userPrompt string, opts *LLMCallOptions) (string, error) {
+// CallCloudLLM retains the existing local-first policy for ordinary calls.
+// An explicitly selected cloud profile replaces the default, not the local model.
+func CallCloudLLM(cfg AIConfig, systemPrompt, userPrompt string, opts *LLMCallOptions) (string, error) {
 	if opts == nil {
 		opts = &LLMCallOptions{}
 	}
-
-	apiURL := LocalAI.GetAPIURL()
-	maxTokens := cfg.MaxTokens
-	if opts.MaxTokens > 0 {
-		maxTokens = opts.MaxTokens
+	if cfg.EnableLocalAI && LocalAI.IsRunning() {
+		// Never forward a cloud model, protocol or credential to llama.cpp.
+		local := AIConfig{
+			CloudProvider: "local", CloudProtocol: AIProtocolChatCompletions,
+			CloudModel: filepath.Base(cfg.LocalModelPath), CloudAPIURL: LocalAI.GetAPIURL(),
+			MaxTokens: cfg.MaxTokens, transport: cfg.transport,
+		}
+		result, err := runAIOnce(local, systemPrompt, userPrompt, opts)
+		if err == nil || !cfg.EnableCloudAI {
+			return result, err
+		}
 	}
-	if maxTokens <= 0 {
-		maxTokens = 2000
+	cfg, err := cfg.forCall(opts)
+	if err != nil {
+		return "", err
 	}
-
-	temp := 0.3
-	if opts.Temperature != nil {
-		temp = *opts.Temperature
+	if err := validateCloudCall(cfg); err != nil {
+		return "", err
 	}
+	maxRetries := normalizeAIRetryCount(cfg.MaxRetries)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(aiRetryDelay(err, attempt))
+		}
+		var result string
+		result, err = runAIOnce(cfg, systemPrompt, userPrompt, opts)
+		if err == nil || !shouldRetryAIError(err) {
+			return result, err
+		}
+	}
+	return "", fmt.Errorf("AI 请求在 %d 次尝试后仍失败: %w", maxRetries+1, err)
+}
 
+func validateCloudCall(cfg AIConfig) error {
+	if !cfg.EnableCloudAI || strings.TrimSpace(cfg.CloudAPIKey) == "" || strings.Contains(cfg.CloudAPIKey, "****") {
+		return invalidAIConfig("请启用云端 AI 并填写当前服务的 API Key")
+	}
+	if strings.TrimSpace(cfg.CloudModel) == "" {
+		return invalidAIConfig("请先选择或填写模型 ID")
+	}
+	return nil
+}
+
+func runAIOnce(cfg AIConfig, system, user string, opts *LLMCallOptions) (string, error) {
 	start := time.Now()
-	result, usage, err := callOpenAICompatible(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, opts.Images)
-	duration := time.Since(start).Milliseconds()
-
-	// 记录使用量
-	record := AIUsageRecord{
-		Timestamp:       time.Now(),
-		Provider:        "local",
-		Model:           filepath.Base(cfg.LocalModelPath),
-		Protocol:        usage.Protocol,
-		PromptTokens:    usage.PromptTokens,
-		OutputTokens:    usage.OutputTokens,
-		ReasoningTokens: usage.ReasoningTokens,
-		TotalTokens:     usage.TotalTokens,
-		Scenario:        opts.Scenario,
-		Success:         err == nil,
-		DurationMs:      duration,
-		ErrorType:       aiErrorKind(err),
-	}
-	recordUsage(record)
-
-	return result, err
+	text, usage, err := callCloudLLMOnce(cfg, system, user, opts)
+	recordAICall(cfg, opts, start, usage, err)
+	return text, err
 }
 
-// callCloudLLMOnce 单次调用（不重试）
-func callCloudLLMOnce(cfg AIConfig, systemPrompt, userPrompt string, opts *LLMCallOptions) (string, tokenUsage, error) {
-	provider := cfg.CloudProvider
-	apiURL := cfg.CloudAPIURL
-	if apiURL == "" {
-		if p, ok := ProviderPresets[provider]; ok {
-			apiURL = p.APIURL
-		}
-	}
+func recordAICall(cfg AIConfig, opts *LLMCallOptions, start time.Time, usage tokenUsage, err error) {
+	recordUsage(AIUsageRecord{
+		Timestamp: time.Now(), Provider: cfg.CloudProvider, Model: cfg.CloudModel, Protocol: usage.Protocol,
+		PromptTokens: usage.PromptTokens, OutputTokens: usage.OutputTokens, ReasoningTokens: usage.ReasoningTokens,
+		TotalTokens: usage.TotalTokens, Scenario: opts.Scenario, Success: err == nil,
+		DurationMs: time.Since(start).Milliseconds(), ErrorType: aiErrorKind(err),
+	})
+}
 
-	maxTokens := cfg.MaxTokens
+func callOpenAICompatible(cfg AIConfig, apiURL, system, user string, maxTokens int, temperature float64, images []ImageContent) (string, tokenUsage, error) {
+	return callOpenAICompatibleWithOptions(cfg, apiURL, system, user, maxTokens, temperature, images, nil)
+}
+
+func callOpenAICompatibleWithOptions(cfg AIConfig, apiURL, system, user string, maxTokens int, temperature float64, images []ImageContent, opts *LLMCallOptions) (string, tokenUsage, error) {
+	var options LLMCallOptions
+	if opts != nil {
+		options = *opts
+	}
+	options.MaxTokens, options.Temperature, options.Images = maxTokens, &temperature, images
+	cfg.CloudAPIURL = apiURL
+	return callCloudLLMOnce(cfg, system, user, &options)
+}
+
+// One builder for generation and streaming. Only the transport's streaming flag
+// (or Gemini operation) changes, including for multimodal requests and probes.
+func generateAI(cfg AIConfig, system, user string, opts *LLMCallOptions, stream bool) (*http.Response, AIProtocol, error) {
+	e, err := ResolveAIEndpoint(cfg, stream)
+	if err != nil {
+		return nil, "", err
+	}
+	payload, err := aiPayload(cfg, e, system, user, opts)
+	if err != nil {
+		return nil, e.Protocol, err
+	}
+	if stream && e.Protocol != AIProtocolGemini {
+		payload["stream"] = true
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, e.Protocol, &AIProviderError{Kind: AIErrorInvalidRequest, Message: "无法构造 AI 请求"}
+	}
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resp, err := aiRequest(ctx, cfg, e.Protocol, e.URL, bytes.NewReader(body), stream)
+	return resp, e.Protocol, err
+}
+
+func aiPayload(cfg AIConfig, e ResolvedAIEndpoint, system, user string, opts *LLMCallOptions) (map[string]any, error) {
+	limit := cfg.MaxTokens
 	if opts.MaxTokens > 0 {
-		maxTokens = opts.MaxTokens
+		limit = opts.MaxTokens
 	}
-	if maxTokens <= 0 {
-		maxTokens = 2000
+	if limit <= 0 {
+		limit = defaultAIConfig.MaxTokens
 	}
-
 	temp := 0.3
 	if opts.Temperature != nil {
 		temp = *opts.Temperature
 	}
-
-	switch provider {
-	case "anthropic":
-		return callAnthropic(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, opts.Images)
-	case "google":
-		return callGemini(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, opts.Images)
-	default:
-		return callOpenAICompatibleWithOptions(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, opts.Images, opts)
-	}
-}
-
-// ============================================================
-// OpenAI Compatible Provider (含多模态)
-// ============================================================
-
-func callOpenAICompatible(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent) (string, tokenUsage, error) {
-	return callOpenAICompatibleWithOptions(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temperature, images, nil)
-}
-
-func callOpenAICompatibleWithOptions(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent, opts *LLMCallOptions) (string, tokenUsage, error) {
-	endpoint, err := resolveOpenAIEndpoint(apiURL)
-	if err != nil {
-		return "", tokenUsage{}, err
-	}
-	switch endpoint.Protocol {
-	case AIProtocolResponses:
-		return callOpenAIResponses(cfg, endpoint, systemPrompt, userPrompt, maxTokens, temperature, images, opts)
-	default:
-		return callOpenAIChatCompletions(cfg, endpoint, systemPrompt, userPrompt, maxTokens, temperature, images, opts)
-	}
-}
-
-func callOpenAIChatCompletions(cfg AIConfig, endpoint ResolvedAIEndpoint, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent, opts *LLMCallOptions) (string, tokenUsage, error) {
-	// 构建 messages
-	messages := []interface{}{
-		map[string]string{"role": "system", "content": systemPrompt},
-	}
-
-	// 用户消息：如果有图片，使用多模态格式
-	if len(images) > 0 {
-		contentParts := []interface{}{
-			map[string]string{"type": "text", "text": userPrompt},
+	model := strings.ToLower(strings.TrimPrefix(cfg.CloudModel, "openai/"))
+	legacyO1 := strings.HasPrefix(model, "o1-mini") || strings.HasPrefix(model, "o1-preview")
+	reasoning := (len(model) > 1 && model[0] == 'o' && model[1] >= '1' && model[1] <= '9' && (len(model) == 2 || model[2] == '-')) || strings.HasPrefix(model, "gpt-5")
+	jsonMode := opts.JSONMode && !legacyO1 && (cfg.CloudProvider == "openai" || cfg.CloudProvider == "zhipu" || cfg.CloudProvider == "deepseek")
+	body := map[string]any{"model": cfg.CloudModel}
+	switch e.Protocol {
+	case AIProtocolAnthropic:
+		parts, err := aiParts(e.Protocol, user, opts.Images)
+		if err != nil {
+			return nil, err
 		}
-		for _, img := range images {
-			imageURL := ""
-			if img.Base64 != "" {
-				mimeType := img.MimeType
-				if mimeType == "" {
-					mimeType = "image/jpeg"
+		body["system"], body["max_tokens"] = system, limit
+		body["messages"] = []any{map[string]any{"role": "user", "content": parts}}
+		// Leave sampling to the model; some Messages models reject it outright.
+	case AIProtocolGemini:
+		parts, err := aiParts(e.Protocol, system+"\n\n"+user, opts.Images)
+		if err != nil {
+			return nil, err
+		}
+		generation := map[string]any{"maxOutputTokens": limit}
+		if temp >= 0 && !strings.HasPrefix(model, "gemini-3") {
+			generation["temperature"] = temp
+		}
+		return map[string]any{"contents": []any{map[string]any{"parts": parts}}, "generationConfig": generation}, nil
+	case AIProtocolResponses, AIProtocolChatCompletions:
+		if temp >= 0 && !reasoning && !strings.Contains(model, "deepseek-reasoner") {
+			body["temperature"] = temp
+		}
+		var messages []any
+		if e.Protocol == AIProtocolChatCompletions && system != "" {
+			if legacyO1 {
+				user = system + "\n\n" + user
+			} else {
+				role := "system"
+				if reasoning {
+					role = "developer"
 				}
-				imageURL = fmt.Sprintf("data:%s;base64,%s", mimeType, img.Base64)
-			} else if img.URL != "" {
-				imageURL = img.URL
-			}
-			if imageURL != "" {
-				contentParts = append(contentParts, map[string]interface{}{
-					"type": "image_url",
-					"image_url": map[string]string{
-						"url": imageURL,
-					},
-				})
+				messages = append(messages, map[string]string{"role": role, "content": system})
 			}
 		}
-		messages = append(messages, map[string]interface{}{
-			"role":    "user",
-			"content": contentParts,
-		})
-	} else {
-		messages = append(messages, map[string]string{
-			"role":    "user",
-			"content": userPrompt,
-		})
-	}
-
-	requestBody := map[string]interface{}{
-		"model":       cfg.CloudModel,
-		"messages":    messages,
-		"max_tokens":  maxTokens,
-		"temperature": temperature,
-	}
-	if opts != nil && opts.JSONMode && supportsOpenAIJSONMode(cfg.CloudProvider) {
-		requestBody["response_format"] = map[string]string{"type": "json_object"}
-	}
-	if opts != nil && opts.DisableThinking && cfg.CloudProvider == "zhipu" {
-		requestBody["thinking"] = map[string]string{"type": "disabled"}
-	}
-	body, _ := json.Marshal(requestBody)
-
-	client := &http.Client{Timeout: 120 * time.Second}
-	req, err := http.NewRequest("POST", endpoint.URL, strings.NewReader(string(body)))
-	if err != nil {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   err.Error(),
-			Retryable: false,
+		var content any = user
+		if len(opts.Images) > 0 {
+			parts, err := aiParts(e.Protocol, user, opts.Images)
+			if err != nil {
+				return nil, err
+			}
+			content = parts
+		}
+		messages = append(messages, map[string]any{"role": "user", "content": content})
+		format := map[string]string{"type": "json_object"}
+		if e.Protocol == AIProtocolResponses {
+			body["instructions"], body["input"], body["max_output_tokens"] = system, user, limit
+			if len(opts.Images) != 0 {
+				body["input"] = messages
+			}
+			if jsonMode {
+				body["text"] = map[string]any{"format": format}
+			}
+			return body, nil
+		}
+		body["messages"] = messages
+		u, _ := url.Parse(e.URL)
+		if reasoning || strings.EqualFold(u.Hostname(), "api.openai.com") {
+			body["max_completion_tokens"] = limit
+		} else {
+			body["max_tokens"] = limit
+		}
+		if jsonMode {
+			body["response_format"] = format
+		}
+		if opts.DisableThinking && cfg.CloudProvider == "zhipu" {
+			body["thinking"] = map[string]string{"type": "disabled"}
 		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.CloudAPIKey)
+	return body, nil
+}
 
-	resp, err := client.Do(req)
+func aiParts(protocol AIProtocol, user string, images []ImageContent) ([]any, error) {
+	text := map[string]string{"text": user}
+	switch protocol {
+	case AIProtocolResponses:
+		text["type"] = "input_text"
+	case AIProtocolChatCompletions, AIProtocolAnthropic:
+		text["type"] = "text"
+	}
+	parts := []any{text}
+	for _, img := range images {
+		mime := firstNonEmptyAI(img.MimeType, "image/jpeg")
+		uri := img.URL
+		if img.Base64 != "" {
+			uri = "data:" + mime + ";base64," + img.Base64
+		}
+		if uri == "" || (protocol == AIProtocolGemini && img.Base64 == "") {
+			return nil, &AIProviderError{Kind: AIErrorInvalidRequest, Message: "请提供有效的内嵌图片"}
+		}
+		switch protocol {
+		case AIProtocolAnthropic:
+			source := map[string]string{"type": "url", "url": img.URL}
+			if img.Base64 != "" {
+				source = map[string]string{"type": "base64", "media_type": mime, "data": img.Base64}
+			}
+			parts = append(parts, map[string]any{"type": "image", "source": source})
+		case AIProtocolGemini:
+			parts = append(parts, map[string]any{"inline_data": map[string]string{"mime_type": mime, "data": img.Base64}})
+		case AIProtocolResponses:
+			parts = append(parts, map[string]string{"type": "input_image", "image_url": uri})
+		case AIProtocolChatCompletions:
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": uri}})
+		}
+	}
+	return parts, nil
+}
+
+type geminiCandidate struct {
+	Content struct {
+		Parts []modelTextPart `json:"parts"`
+	} `json:"content"`
+	FinishReason string `json:"finishReason"`
+}
+
+func callCloudLLMOnce(cfg AIConfig, system, user string, opts *LLMCallOptions) (string, tokenUsage, error) {
+	resp, protocol, err := generateAI(cfg, system, user, opts, false)
+	usage := tokenUsage{Protocol: string(protocol)}
 	if err != nil {
-		return "", tokenUsage{}, err
+		return "", usage, err
 	}
 	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "读取 AI 响应失败: " + err.Error(),
-			Retryable:  false,
-		}
+	fail := func(kind, msg string) (string, tokenUsage, error) {
+		return "", usage, safeAIError(&AIProviderError{
+			Kind: kind, StatusCode: resp.StatusCode, Message: msg,
+			RequestID: providerRequestID(resp, providerErrorEnvelope{}),
+		}, cfg.CloudAPIKey)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", tokenUsage{}, parseAIProviderError(resp, respBody)
-	}
-
+	// Decode only answer content (not thought/reasoning blocks) and usage.
 	var data struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content string `json:"content"`
+				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
-		Usage struct {
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Type    string          `json:"type"`
+			Content []modelTextPart `json:"content"`
+		} `json:"output"`
+		Status            string `json:"status"`
+		IncompleteDetails struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+		Content    []modelTextPart   `json:"content"`
+		StopReason string            `json:"stop_reason"`
+		Candidates []geminiCandidate `json:"candidates"`
+		Error      json.RawMessage   `json:"error"`
+		Usage      struct {
 			PromptTokens           int `json:"prompt_tokens"`
 			CompletionTokens       int `json:"completion_tokens"`
+			InputTokens            int `json:"input_tokens"`
+			OutputTokens           int `json:"output_tokens"`
 			TotalTokens            int `json:"total_tokens"`
 			CompletionTokenDetails struct {
 				ReasoningTokens int `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(respBody, &data); err != nil {
-		preview := string(respBody)
-		if len(preview) > 500 {
-			preview = preview[:500]
-		}
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("无法解析 AI 响应: %v；响应片段: %s", err, preview),
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
-	}
-	if len(data.Choices) == 0 {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "AI 返回了空结果",
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
-	}
-
-	usage := tokenUsage{
-		PromptTokens:    data.Usage.PromptTokens,
-		OutputTokens:    data.Usage.CompletionTokens,
-		ReasoningTokens: data.Usage.CompletionTokenDetails.ReasoningTokens,
-		TotalTokens:     data.Usage.TotalTokens,
-		Protocol:        string(AIProtocolChatCompletions),
-	}
-	if data.Choices[0].FinishReason == "length" {
-		return "", usage, &AIProviderError{
-			Kind:       AIErrorTruncated,
-			StatusCode: resp.StatusCode,
-			Message:    "AI 输出达到 token 上限，响应被截断",
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
-	}
-	return data.Choices[0].Message.Content, usage, nil
-}
-
-func callOpenAIResponses(cfg AIConfig, endpoint ResolvedAIEndpoint, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent, opts *LLMCallOptions) (string, tokenUsage, error) {
-	requestBody := map[string]interface{}{
-		"model":             cfg.CloudModel,
-		"instructions":      systemPrompt,
-		"input":             buildResponsesInput(userPrompt, images),
-		"max_output_tokens": maxTokens,
-	}
-	if temperature >= 0 {
-		requestBody["temperature"] = temperature
-	}
-	if opts != nil && opts.JSONMode && supportsOpenAIJSONMode(cfg.CloudProvider) {
-		requestBody["text"] = map[string]interface{}{
-			"format": map[string]string{"type": "json_object"},
-		}
-	}
-
-	body, err := json.Marshal(requestBody)
-	if err != nil {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:      AIErrorInvalidRequest,
-			Message:   "无法构造 AI 请求: " + err.Error(),
-			Retryable: false,
-		}
-	}
-
-	req, err := http.NewRequest("POST", endpoint.URL, strings.NewReader(string(body)))
-	if err != nil {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   err.Error(),
-			Retryable: false,
-		}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.CloudAPIKey)
-
-	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
-	if err != nil {
-		return "", tokenUsage{}, err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "读取 AI 响应失败: " + err.Error(),
-			Retryable:  false,
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", tokenUsage{}, parseAIProviderError(resp, respBody)
-	}
-
-	var data struct {
-		Status            string `json:"status"`
-		OutputText        string `json:"output_text"`
-		IncompleteDetails struct {
-			Reason string `json:"reason"`
-		} `json:"incomplete_details"`
-		Error *struct {
-			Message string `json:"message"`
-			Code    string `json:"code"`
-		} `json:"error"`
-		Output []struct {
-			Type    string `json:"type"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"output"`
-		Usage struct {
-			InputTokens        int `json:"input_tokens"`
-			OutputTokens       int `json:"output_tokens"`
-			TotalTokens        int `json:"total_tokens"`
 			OutputTokenDetails struct {
 				ReasoningTokens int `json:"reasoning_tokens"`
 			} `json:"output_tokens_details"`
 		} `json:"usage"`
+		UsageMetadata struct {
+			PromptTokenCount     int `json:"promptTokenCount"`
+			CandidatesTokenCount int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
+			TotalTokenCount      int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
 	}
-	if err := json.Unmarshal(respBody, &data); err != nil {
-		preview := string(respBody)
-		if len(preview) > 500 {
-			preview = preview[:500]
-		}
-		return "", tokenUsage{}, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("无法解析 Responses API 响应: %v；响应片段: %s", err, preview),
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil || json.Unmarshal(body, &data) != nil {
+		return fail(AIErrorInvalidResponse, "无法解析 AI 响应，请检查接口协议与地址")
 	}
-
-	usage := tokenUsage{
-		PromptTokens:    data.Usage.InputTokens,
-		OutputTokens:    data.Usage.OutputTokens,
-		ReasoningTokens: data.Usage.OutputTokenDetails.ReasoningTokens,
-		TotalTokens:     data.Usage.TotalTokens,
-		Protocol:        string(AIProtocolResponses),
+	if len(data.Error) != 0 && string(data.Error) != "null" {
+		return "", usage, safeAIError(parseAIProviderError(resp, body), cfg.CloudAPIKey)
+	}
+	var text, finish string
+	usage.TotalTokens = data.Usage.TotalTokens
+	switch protocol {
+	case AIProtocolChatCompletions:
+		usage.PromptTokens, usage.OutputTokens = data.Usage.PromptTokens, data.Usage.CompletionTokens
+		usage.ReasoningTokens = data.Usage.CompletionTokenDetails.ReasoningTokens
+		if len(data.Choices) > 0 {
+			finish = data.Choices[0].FinishReason
+			text = chatMessageText(data.Choices[0].Message.Content)
+		}
+	case AIProtocolResponses:
+		usage.PromptTokens, usage.OutputTokens = data.Usage.InputTokens, data.Usage.OutputTokens
+		usage.ReasoningTokens = data.Usage.OutputTokenDetails.ReasoningTokens
+		if data.Status == "incomplete" && strings.Contains(data.IncompleteDetails.Reason, "max") {
+			finish = "length"
+		} else if data.Status != "" && data.Status != "completed" {
+			return fail(AIErrorInvalidResponse, "Responses API 未完成请求")
+		}
+		text = finalModelText(data.OutputText)
+		if text == "" {
+			for _, output := range data.Output {
+				if output.Type == "message" || output.Type == "" {
+					text += joinModelText(output.Content)
+				}
+			}
+		}
+	case AIProtocolAnthropic:
+		usage.PromptTokens, usage.OutputTokens = data.Usage.InputTokens, data.Usage.OutputTokens
+		text, finish = joinModelText(data.Content), data.StopReason
+	case AIProtocolGemini:
+		meta := data.UsageMetadata
+		usage.PromptTokens, usage.OutputTokens = meta.PromptTokenCount, meta.CandidatesTokenCount
+		usage.TotalTokens, usage.ReasoningTokens = meta.TotalTokenCount, meta.ThoughtsTokenCount
+		if len(data.Candidates) > 0 {
+			text, finish = joinModelText(data.Candidates[0].Content.Parts), data.Candidates[0].FinishReason
+		}
 	}
 	if usage.TotalTokens == 0 {
 		usage.TotalTokens = usage.PromptTokens + usage.OutputTokens
 	}
-
-	switch strings.ToLower(strings.TrimSpace(data.Status)) {
-	case "failed", "cancelled":
-		message := "Responses API 返回失败状态"
-		if data.Error != nil && data.Error.Message != "" {
-			message = data.Error.Message
-		}
-		return "", usage, &AIProviderError{
-			Kind:       AIErrorProvider,
-			StatusCode: resp.StatusCode,
-			Message:    message,
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
-	case "incomplete":
-		message := "AI 响应未完成"
-		kind := AIErrorInvalidResponse
-		if strings.Contains(strings.ToLower(data.IncompleteDetails.Reason), "max") {
-			message = "AI 输出达到 token 上限，响应被截断"
-			kind = AIErrorTruncated
-		}
-		return "", usage, &AIProviderError{
-			Kind:       kind,
-			StatusCode: resp.StatusCode,
-			Message:    message,
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
-	}
-
-	text := strings.TrimSpace(data.OutputText)
-	if text == "" {
-		var parts []string
-		for _, output := range data.Output {
-			for _, content := range output.Content {
-				if content.Type == "output_text" && strings.TrimSpace(content.Text) != "" {
-					parts = append(parts, content.Text)
-				}
-			}
-		}
-		text = strings.TrimSpace(strings.Join(parts, ""))
+	if err := aiFinishError(finish); err != nil {
+		return fail(err.Kind, err.Message)
 	}
 	if text == "" {
-		return "", usage, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "Responses API 返回了空结果",
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
+		return fail(AIErrorInvalidResponse, "AI 未返回有效正文，请检查模型、协议或输出上限")
 	}
-	return text, usage, nil
+	return safeAIText(text, cfg.CloudAPIKey), usage, nil
 }
 
-func buildResponsesInput(userPrompt string, images []ImageContent) interface{} {
-	if len(images) == 0 {
-		return userPrompt
-	}
-
-	content := []interface{}{
-		map[string]string{"type": "input_text", "text": userPrompt},
-	}
-	for _, img := range images {
-		imageURL := ""
-		if img.Base64 != "" {
-			mimeType := img.MimeType
-			if mimeType == "" {
-				mimeType = "image/jpeg"
-			}
-			imageURL = fmt.Sprintf("data:%s;base64,%s", mimeType, img.Base64)
-		} else if img.URL != "" {
-			imageURL = img.URL
-		}
-		if imageURL != "" {
-			content = append(content, map[string]string{
-				"type":      "input_image",
-				"image_url": imageURL,
-			})
-		}
-	}
-	return []map[string]interface{}{{
-		"role":    "user",
-		"content": content,
-	}}
-}
-
-func supportsOpenAIJSONMode(provider string) bool {
-	switch provider {
-	case "openai", "zhipu", "deepseek":
-		return true
+func aiFinishError(reason string) *AIProviderError {
+	switch strings.ToLower(reason) {
+	case "", "stop", "end_turn", "stop_sequence":
+		return nil
+	case "length", "max_tokens", "max_output_tokens":
+		return &AIProviderError{Kind: AIErrorTruncated, Message: "AI 输出达到 token 上限，响应被截断"}
 	default:
-		return false
+		return &AIProviderError{Kind: AIErrorInvalidResponse, Message: "AI 未正常完成输出"}
 	}
-}
-
-// ============================================================
-// Anthropic Provider (含多模态)
-// ============================================================
-
-// anthropicMessagesURL normalizes the configured base URL so a preset
-// ("https://api.anthropic.com"), a versioned base (".../v1") and a full
-// endpoint (".../v1/messages") all resolve to the same messages endpoint.
-func anthropicMessagesURL(apiURL string) string {
-	base := strings.TrimRight(strings.TrimSpace(apiURL), "/")
-	base = strings.TrimSuffix(base, "/v1/messages")
-	base = strings.TrimRight(strings.TrimSuffix(base, "/v1"), "/")
-	if base == "" {
-		base = "https://api.anthropic.com"
-	}
-	return base + "/v1/messages"
-}
-
-func geminiModelURL(apiURL, model, method string) string {
-	base := strings.TrimRight(strings.TrimSpace(apiURL), "/")
-	if idx := strings.Index(base, "/models/"); idx > 0 {
-		base = base[:idx]
-	}
-	if base == "" {
-		base = "https://generativelanguage.googleapis.com/v1beta"
-	}
-	return fmt.Sprintf("%s/models/%s:%s", base, model, method)
-}
-
-func callAnthropic(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent) (string, tokenUsage, error) {
-	reqURL := anthropicMessagesURL(apiURL)
-
-	// 构建 content
-	var content []interface{}
-	if len(images) > 0 {
-		for _, img := range images {
-			if img.Base64 != "" {
-				mimeType := img.MimeType
-				if mimeType == "" {
-					mimeType = "image/jpeg"
-				}
-				content = append(content, map[string]interface{}{
-					"type": "image",
-					"source": map[string]string{
-						"type":       "base64",
-						"media_type": mimeType,
-						"data":       img.Base64,
-					},
-				})
-			}
-		}
-	}
-	content = append(content, map[string]interface{}{
-		"type": "text",
-		"text": userPrompt,
-	})
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"model":       cfg.CloudModel,
-		"max_tokens":  maxTokens,
-		"temperature": temperature,
-		"system":      systemPrompt,
-		"messages":    []map[string]interface{}{{"role": "user", "content": content}},
-	})
-
-	client := &http.Client{Timeout: 120 * time.Second}
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", cfg.CloudAPIKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", tokenUsage{}, err
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		errMsg := string(respBody)
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
-		return "", tokenUsage{}, fmt.Errorf("Anthropic API error %d: %s", resp.StatusCode, errMsg)
-	}
-
-	var data struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(respBody, &data); err != nil {
-		return "", tokenUsage{}, err
-	}
-
-	usage := tokenUsage{
-		PromptTokens: data.Usage.InputTokens,
-		OutputTokens: data.Usage.OutputTokens,
-		TotalTokens:  data.Usage.InputTokens + data.Usage.OutputTokens,
-		Protocol:     "anthropic",
-	}
-
-	for _, c := range data.Content {
-		if c.Type == "text" {
-			return c.Text, usage, nil
-		}
-	}
-	return "", usage, fmt.Errorf("no text in Anthropic response")
-}
-
-// ============================================================
-// Google Gemini Provider (含多模态)
-// ============================================================
-
-func callGemini(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, images []ImageContent) (string, tokenUsage, error) {
-	model := cfg.CloudModel
-	if model == "" {
-		model = "gemini-2.0-flash"
-	}
-	reqURL := geminiModelURL(apiURL, model, "generateContent") +
-		"?key=" + url.QueryEscape(cfg.CloudAPIKey)
-
-	// 构建 parts
-	parts := []interface{}{
-		map[string]string{"text": systemPrompt + "\n\n" + userPrompt},
-	}
-	for _, img := range images {
-		if img.Base64 != "" {
-			mimeType := img.MimeType
-			if mimeType == "" {
-				mimeType = "image/jpeg"
-			}
-			parts = append(parts, map[string]interface{}{
-				"inline_data": map[string]string{
-					"mime_type": mimeType,
-					"data":      img.Base64,
-				},
-			})
-		}
-	}
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"contents": []map[string]interface{}{
-			{"parts": parts},
-		},
-		"generationConfig": map[string]interface{}{
-			"temperature":     temperature,
-			"maxOutputTokens": maxTokens,
-		},
-	})
-
-	client := &http.Client{Timeout: 120 * time.Second}
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", tokenUsage{}, err
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		errMsg := string(respBody)
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
-		return "", tokenUsage{}, fmt.Errorf("Gemini API error %d: %s", resp.StatusCode, errMsg)
-	}
-
-	var data struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-		UsageMetadata struct {
-			PromptTokenCount     int `json:"promptTokenCount"`
-			CandidatesTokenCount int `json:"candidatesTokenCount"`
-			TotalTokenCount      int `json:"totalTokenCount"`
-		} `json:"usageMetadata"`
-	}
-	if err := json.Unmarshal(respBody, &data); err != nil {
-		return "", tokenUsage{}, err
-	}
-
-	usage := tokenUsage{
-		PromptTokens: data.UsageMetadata.PromptTokenCount,
-		OutputTokens: data.UsageMetadata.CandidatesTokenCount,
-		TotalTokens:  data.UsageMetadata.TotalTokenCount,
-		Protocol:     "gemini",
-	}
-
-	if len(data.Candidates) > 0 && len(data.Candidates[0].Content.Parts) > 0 {
-		return data.Candidates[0].Content.Parts[0].Text, usage, nil
-	}
-	return "", usage, fmt.Errorf("no response from Gemini")
 }

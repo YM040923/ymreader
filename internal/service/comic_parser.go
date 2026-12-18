@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -19,9 +20,39 @@ import (
 // ============================================================
 
 type cachedReader struct {
+	open      sync.Once
 	reader    archive.Reader
+	err       error
+	refs      int // One reference for the pool and one per lease, including pending opens.
 	lastUsed  time.Time
 	signature string
+}
+
+type readerLease struct {
+	*cachedReader
+	released bool
+}
+
+func (lease *readerLease) release() {
+	readerPoolMu.Lock()
+	defer readerPoolMu.Unlock()
+	if !lease.released {
+		lease.released = true
+		lease.dropRefLocked()
+	}
+}
+
+func (cached *cachedReader) dropRefLocked() {
+	cached.refs--
+	if cached.refs == 0 && cached.err == nil {
+		cached.reader.Close()
+	}
+}
+
+func retireReaderLocked(fp string) {
+	cached := readerPool[fp]
+	delete(readerPool, fp)
+	cached.dropRefLocked()
 }
 
 var (
@@ -49,81 +80,70 @@ func cleanExpiredReaders() {
 	now := time.Now()
 	for fp, cached := range readerPool {
 		if now.Sub(cached.lastUsed) > readerPoolTTL {
-			cached.reader.Close()
-			delete(readerPool, fp)
+			retireReaderLocked(fp)
 		}
 	}
 }
 
-// getPooledReader returns a cached or new archive reader.
-// Caller must NOT call Close() on the returned reader.
-func getPooledReader(fp string) (archive.Reader, error) {
+func readerSignature(info os.FileInfo) string {
+	return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+}
+
+// Each successful acquisition must be paired with defer lease.release().
+func getPooledReader(fp string) (*readerLease, error) {
 	info, err := os.Stat(fp)
 	if err != nil {
 		return nil, err
 	}
-	signature := fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
-	// Fast path: check if reader is already cached
+	signature := readerSignature(info)
 	readerPoolMu.Lock()
-	if cached, ok := readerPool[fp]; ok && cached.signature == signature {
-		cached.lastUsed = time.Now()
-		readerPoolMu.Unlock()
-		return cached.reader, nil
+	cached := readerPool[fp]
+	if cached == nil || cached.signature != signature {
+		if cached != nil {
+			retireReaderLocked(fp)
+		} else if len(readerPool) >= readerPoolMax {
+			var oldest string
+			for path, entry := range readerPool {
+				if oldest == "" || entry.lastUsed.Before(readerPool[oldest].lastUsed) {
+					oldest = path
+				}
+			}
+			retireReaderLocked(oldest)
+		}
+		cached = &cachedReader{signature: signature, refs: 1}
+		readerPool[fp] = cached
 	}
-	if stale := readerPool[fp]; stale != nil {
-		stale.reader.Close()
-		delete(readerPool, fp)
-	}
+	cached.refs++
+	cached.lastUsed = time.Now()
 	readerPoolMu.Unlock()
 
-	// Slow path: create reader WITHOUT holding the lock
-	// (archive.NewReader can be very slow for large TXT/EPUB files)
-	reader, err := archive.NewReader(fp)
-	if err != nil {
-		return nil, err
-	}
-
-	// Re-acquire lock to store in pool
-	readerPoolMu.Lock()
-	defer readerPoolMu.Unlock()
-
-	// Double-check: another goroutine may have created the same reader
-	if cached, ok := readerPool[fp]; ok && cached.signature == signature {
-		// Someone else created it; close ours and use theirs
-		reader.Close()
-		cached.lastUsed = time.Now()
-		return cached.reader, nil
-	}
-
-	// Evict LRU if pool is full
-	if len(readerPool) >= readerPoolMax {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range readerPool {
-			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.lastUsed
+	// Reserve before opening so invalidation cannot be undone by a slow open.
+	cached.open.Do(func() {
+		cached.reader, cached.err = archive.NewReader(fp)
+		if cached.err != nil {
+			readerPoolMu.Lock()
+			if readerPool[fp] == cached {
+				retireReaderLocked(fp)
 			}
+			readerPoolMu.Unlock()
 		}
-		if oldestKey != "" {
-			readerPool[oldestKey].reader.Close()
-			delete(readerPool, oldestKey)
-		}
+	})
+	lease := &readerLease{cachedReader: cached}
+	if cached.err != nil {
+		lease.release()
+		return nil, cached.err
 	}
-
-	readerPool[fp] = &cachedReader{reader: reader, lastUsed: time.Now(), signature: signature}
-	return reader, nil
+	return lease, nil
 }
 
-// InvalidateReaderPool closes and clears all cached readers.
+// InvalidateReaderPool closes idle readers immediately and busy readers on last release.
 func InvalidateReaderPool() {
 	readerPoolMu.Lock()
 	defer readerPoolMu.Unlock()
 
-	for _, cached := range readerPool {
-		cached.reader.Close()
+	for fp := range readerPool {
+		retireReaderLocked(fp)
 	}
-	readerPool = make(map[string]*cachedReader)
 }
 
 // ============================================================
@@ -132,6 +152,7 @@ func InvalidateReaderPool() {
 
 type pageListCacheEntry struct {
 	entries       []string
+	coverPage     int
 	chapterTitles []string
 	chapterInfos  []ChapterInfo
 	isPdf         bool
@@ -145,6 +166,20 @@ var (
 	pageListCacheTTL = 5 * time.Minute
 )
 
+func pageListCacheKey(comicID, signature string) string {
+	return comicID + ":" + signature
+}
+
+func cachedPageList(key string, isNovel bool) *pageListCacheEntry {
+	pageListCacheMu.RLock()
+	defer pageListCacheMu.RUnlock()
+	cached := pageListCache[key]
+	if cached == nil || cached.isNovel != isNovel || time.Since(cached.ts) >= pageListCacheTTL {
+		return nil
+	}
+	return cached
+}
+
 func invalidatePageListCache() {
 	pageListCacheMu.Lock()
 	defer pageListCacheMu.Unlock()
@@ -153,6 +188,7 @@ func invalidatePageListCache() {
 
 // InvalidateAllCaches clears all in-memory caches.
 func InvalidateAllCaches() {
+	archive.ClearZipKindCache("")
 	invalidatePageIndexes()
 	InvalidateReaderPool()
 	invalidatePageListCache()
@@ -196,6 +232,13 @@ type PagesResult struct {
 
 // GetComicPagesEx returns pages with extended info (chapter titles for novels).
 func GetComicPagesEx(comicID string) (*PagesResult, error) {
+	return GetComicPagesContext(context.Background(), comicID)
+}
+
+func GetComicPagesContext(ctx context.Context, comicID string) (*PagesResult, error) {
+	if store.IsDrive115Comic(comicID) {
+		return Drive115().pages(ctx, comicID)
+	}
 	fp, _, err := FindComicFilePath(comicID)
 	if err != nil {
 		return nil, err
@@ -231,11 +274,9 @@ func GetComicPagesEx(comicID string) (*PagesResult, error) {
 	// Check cache for entries — 使用文件大小和修改时间作为缓存键，避免阅读进度更新导致缓存失效
 	cacheKey := comicID
 	if stat, statErr := os.Stat(fp); statErr == nil {
-		cacheKey = fmt.Sprintf("%s:%d:%d", comicID, stat.Size(), stat.ModTime().UnixNano())
+		cacheKey = pageListCacheKey(comicID, readerSignature(stat))
 	}
-	pageListCacheMu.RLock()
-	if cached, ok := pageListCache[cacheKey]; ok && time.Since(cached.ts) < pageListCacheTTL && cached.isNovel == isNovel {
-		pageListCacheMu.RUnlock()
+	if cached := cachedPageList(cacheKey, isNovel); cached != nil {
 		result := &PagesResult{Entries: cached.entries, IsNovel: isNovel, IsPdf: cached.isPdf}
 		if isNovel {
 			result.ChapterTitles = cached.chapterTitles
@@ -243,7 +284,6 @@ func GetComicPagesEx(comicID string) (*PagesResult, error) {
 		}
 		return result, nil
 	}
-	pageListCacheMu.RUnlock()
 
 	var entries []string
 	var chapterTitles []string
@@ -252,21 +292,20 @@ func GetComicPagesEx(comicID string) (*PagesResult, error) {
 
 	switch {
 	case archiveType == archive.TypePdf:
-		count, err := archive.GetPdfPageCount(fp)
+		entries, err = comicPDFPages(fp)
 		if err != nil {
 			return nil, err
-		}
-		entries = make([]string, count)
-		for i := 0; i < count; i++ {
-			entries[i] = fmt.Sprintf("page-%04d.png", i+1)
 		}
 		isPdf = true
 
 	case isNovel:
-		reader, err := getPooledReader(fp)
+		lease, err := getPooledReader(fp)
 		if err != nil {
 			return nil, err
 		}
+		defer lease.release()
+		reader := lease.reader
+		cacheKey = pageListCacheKey(comicID, lease.signature)
 		// Set comic ID for EPUB image URL rewriting
 		if archiveType == archive.TypeEpub || archiveType == archive.TypeMobi || archiveType == archive.TypeAzw3 {
 			archive.SetEpubComicID(reader, comicID)
@@ -281,10 +320,13 @@ func GetComicPagesEx(comicID string) (*PagesResult, error) {
 		chapterInfos = getChapterInfos(reader, archiveType, chapterTitles)
 
 	default:
-		reader, err := getPooledReader(fp)
+		lease, err := getPooledReader(fp)
 		if err != nil {
 			return nil, err
 		}
+		defer lease.release()
+		reader := lease.reader
+		cacheKey = pageListCacheKey(comicID, lease.signature)
 		// E-book archives in comic mode: treat embedded images as pages
 		// (epub/mobi/azw3 readers return chapter entries, not image files)
 		if archive.IsEbookType(archiveType) && !isNovel {
@@ -299,7 +341,6 @@ func GetComicPagesEx(comicID string) (*PagesResult, error) {
 		}
 	}
 
-	// Update cache — 使用包含 updatedAt 的 key
 	pageListCacheMu.Lock()
 	pageListCache[cacheKey] = &pageListCacheEntry{
 		entries:       entries,
@@ -397,10 +438,12 @@ func GetChapterContent(comicID string, chapterIndex int) (*ChapterContent, error
 		return nil, fmt.Errorf("not a novel format: %s", fp)
 	}
 
-	reader, err := getPooledReader(fp)
+	lease, err := getPooledReader(fp)
 	if err != nil {
 		return nil, err
 	}
+	defer lease.release()
+	reader := lease.reader
 
 	// Set comic ID on EPUB reader for image URL rewriting
 	if archiveType == archive.TypeEpub || archiveType == archive.TypeMobi || archiveType == archive.TypeAzw3 {
@@ -425,26 +468,11 @@ func GetChapterContent(comicID string, chapterIndex int) (*ChapterContent, error
 		return nil, fmt.Errorf("extract chapter %d: %w", chapterIndex, err)
 	}
 
-	// Get chapter title — prefer cache to avoid re-computing
-	// 使用与 GetComicPagesEx 一致的 cacheKey 格式（含 updatedAt）
 	title := ""
-	func() {
-		pageListCacheMu.RLock()
-		defer pageListCacheMu.RUnlock()
-		// 尝试用 updatedAt 增强的 key 查找
-		if comic, dbErr := store.GetComicByID(comicID); dbErr == nil && comic != nil && comic.UpdatedAt != "" {
-			key := comicID + ":" + comic.UpdatedAt
-			if cached, ok := pageListCache[key]; ok && cached.chapterTitles != nil && chapterIndex < len(cached.chapterTitles) {
-				title = cached.chapterTitles[chapterIndex]
-			}
-		}
-		// 兼容旧 key（纯 comicID）
-		if title == "" {
-			if cached, ok := pageListCache[comicID]; ok && cached.chapterTitles != nil && chapterIndex < len(cached.chapterTitles) {
-				title = cached.chapterTitles[chapterIndex]
-			}
-		}
-	}()
+	key := pageListCacheKey(comicID, lease.signature)
+	if cached := cachedPageList(key, true); cached != nil && chapterIndex < len(cached.chapterTitles) {
+		title = cached.chapterTitles[chapterIndex]
+	}
 	if title == "" {
 		titles := getChapterTitles(reader, archiveType)
 		if titles != nil && chapterIndex < len(titles) {
@@ -486,10 +514,12 @@ func GetEpubResource(comicID string, resourcePath string) (*EpubResource, error)
 		return nil, fmt.Errorf("not an EPUB file: %s", fp)
 	}
 
-	reader, err := getPooledReader(fp)
+	lease, err := getPooledReader(fp)
 	if err != nil {
 		return nil, err
 	}
+	defer lease.release()
+	reader := lease.reader
 
 	data, mimeType, err := archive.GetEpubResourceData(reader, resourcePath)
 	if err != nil {
@@ -539,13 +569,16 @@ func GetPageImageData(comicID string, pageIndex int) ([]byte, error) {
 // GetComicThumbnail returns the thumbnail and cover aspect ratio for a comic.
 func GetComicThumbnail(comicID string) ([]byte, string, float64, error) {
 	comic, dbErr := store.GetComicByID(comicID)
-	if dbErr == nil && comic != nil && strings.TrimSpace(comic.CoverImageURL) != "" {
-		cachePath := filepath.Join(config.GetThumbnailsDir(), archive.ThumbnailCacheName(comicID))
-		if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
+	name := archive.ThumbnailCacheName(comicID)
+	if dbErr == nil && comic != nil {
+		pdf := strings.EqualFold(filepath.Ext(comic.RelativePath), ".pdf") || strings.EqualFold(filepath.Ext(comic.Filename), ".pdf")
+		if data, err := archive.ReadThumbnail(name); err == nil && len(data) > 0 && (!pdf || !archive.IsPDFPlaceholder(data)) {
 			return data, archive.ThumbnailMimeType(data), 0, nil
 		}
+	}
+	if dbErr == nil && comic != nil && strings.TrimSpace(comic.CoverImageURL) != "" {
 		if err := cacheCoverAsThumbnail(comicID, comic.CoverImageURL); err == nil {
-			if data, readErr := os.ReadFile(cachePath); readErr == nil && len(data) > 0 {
+			if data, readErr := archive.ReadThumbnail(name); readErr == nil && len(data) > 0 {
 				return data, archive.ThumbnailMimeType(data), 0, nil
 			}
 		} else {
@@ -553,6 +586,9 @@ func GetComicThumbnail(comicID string) ([]byte, string, float64, error) {
 		}
 	}
 
+	if store.IsDrive115Comic(comicID) {
+		return nil, "", 0, errDriveCoverPending
+	}
 	fp, _, err := FindComicFilePath(comicID)
 	if err != nil {
 		return nil, "", 0, err

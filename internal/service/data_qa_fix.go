@@ -2,12 +2,19 @@ package service
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
+	"github.com/nowen-reader/nowen-reader/internal/archive"
+	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
-// DataQAFixResultItem represents the result of executing a single fix.
 type DataQAFixResultItem struct {
 	IssueID    string `json:"issueId"`
 	IssueType  string `json:"issueType"`
@@ -17,574 +24,280 @@ type DataQAFixResultItem struct {
 	Before     string `json:"before"`
 	After      string `json:"after"`
 	Success    bool   `json:"success"`
+	Reason     string `json:"reason,omitempty"`
 }
 
-// DataQAFixResult is the response for a real fix execution.
 type DataQAFixResult struct {
-	DryRun       bool                 `json:"dryRun"`
-	TotalExecuted int                 `json:"totalExecuted"`
-	Executed     []DataQAFixResultItem `json:"executed"`
-	Skipped      []DataQASkip          `json:"skipped"`
-	Errors       []DataQAFixResultItem `json:"errors"`
+	DryRun        bool                  `json:"dryRun"`
+	TotalExecuted int                   `json:"totalExecuted"`
+	Executed      []DataQAFixResultItem `json:"executed"`
+	Skipped       []DataQASkip          `json:"skipped"`
+	Errors        []DataQAFixResultItem `json:"errors"`
 }
 
-// ExecuteFix performs real data fixes inside a transaction.
-// It re-validates each issue before applying the fix.
-func ExecuteFix(issueTypes []string, issueIDs []string, fixAll bool) (*DataQAFixResult, error) {
-	db := store.DB()
-	if db == nil {
-		return nil, fmt.Errorf("database not initialized")
-	}
-
-	// 1. Scan current issues
-	allIssues, err := ScanDataIssues()
+func ExecuteFix(issueTypes, issueIDs []string, fixAll bool) (*DataQAFixResult, error) {
+	preview, err := BuildFixPreview(issueTypes, issueIDs, fixAll)
 	if err != nil {
-		return nil, fmt.Errorf("scan failed: %w", err)
+		return nil, err
 	}
-
-	// 2. Filter
-	typeSet := make(map[string]bool)
-	idSet := make(map[string]bool)
-	for _, t := range issueTypes {
-		typeSet[t] = true
-	}
-	for _, id := range issueIDs {
-		idSet[id] = true
-	}
-
-	result := &DataQAFixResult{
-		DryRun:   false,
-		Executed: make([]DataQAFixResultItem, 0),
-		Skipped:  make([]DataQASkip, 0),
-		Errors:   make([]DataQAFixResultItem, 0),
-	}
-
-	for _, iss := range allIssues {
-		// Apply filter
-		if !fixAll {
-			if len(typeSet) > 0 && !typeSet[iss.IssueType] {
-				continue
-			}
-			if len(idSet) > 0 && !idSet[iss.ID] {
-				continue
-			}
-		}
-
-		if !iss.AutoFixable {
-			result.Skipped = append(result.Skipped, DataQASkip{
-				IssueID: iss.ID,
-				Reason:  fmt.Sprintf("Issue type %s is not auto-fixable", iss.IssueType),
-			})
-			continue
-		}
-
-		switch iss.IssueType {
-		case "TOTAL_TIME_ZERO":
-			item, err := fixTotalTimeZero(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "RECALCULATE_TOTAL_READ_TIME",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-		case "UCS_TOTAL_TIME_ZERO":
-			item, err := fixUCSTotalTimeZero(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "RECALCULATE_UCS_TOTAL_READ_TIME",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-		case "ORPHAN_TAG":
-			item, err := fixOrphanTag(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "DELETE_ORPHAN_TAG",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-		case "ORPHAN_CATEGORY":
-			item, err := fixOrphanCategory(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "DELETE_ORPHAN_CATEGORY",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-		case "SESSION_ORPHAN":
-			item, err := fixOrphanSession(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "CLOSE_ORPHAN_SESSION",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-		case "SESSION_ZERO_DURATION":
-			item, err := fixZeroDurationSession(iss)
-			if err != nil {
-				result.Errors = append(result.Errors, DataQAFixResultItem{
-					IssueID:   iss.ID,
-					IssueType: iss.IssueType,
-					EntityID:  iss.EntityID,
-					Action:    "RECALCULATE_ZERO_DURATION_SESSION",
-					Success:   false,
-				})
-			} else {
-				result.Executed = append(result.Executed, item)
-			}
-
-				default:
-			result.Skipped = append(result.Skipped, DataQASkip{
-				IssueID: iss.ID,
-				Reason:  fmt.Sprintf("No fix logic for issue type %s", iss.IssueType),
-			})
+	result := &DataQAFixResult{Executed: []DataQAFixResultItem{}, Skipped: preview.Skipped, Errors: preview.Errors}
+	for _, p := range preview.Plans {
+		item := DataQAFixResultItem{IssueID: p.IssueID, IssueType: p.IssueType, EntityType: p.EntityType,
+			EntityID: p.EntityID, Action: p.Action, Before: p.CurrentVal}
+		err := applyQAPlan(p)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			result.Skipped = append(result.Skipped, DataQASkip{p.IssueID, "记录已变更，未写入。"})
+		case err != nil:
+			item.Reason = err.Error()
+			result.Errors = append(result.Errors, item)
+		default:
+			item.Success, item.After = true, p.ExpectedVal
+			result.Executed = append(result.Executed, item)
 		}
 	}
-
 	result.TotalExecuted = len(result.Executed)
 	return result, nil
 }
 
-func fixTotalTimeZero(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	// Re-validate: check comic still has totalReadTime <= 0
-	var currentTotal int
-	err := db.QueryRow(`SELECT "totalReadTime" FROM "Comic" WHERE "id" = ?`, iss.EntityID).Scan(&currentTotal)
+// 单项事务：会话和关联汇总同时提交，条件更新没有命中时绝不计为成功。
+func applyQAPlan(p DataQAFixPlan) error {
+	tx, err := store.DB().Begin()
 	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query comic %s: %w", iss.EntityID, err)
+		return err
 	}
-	if currentTotal > 0 {
-		return DataQAFixResultItem{
-			IssueID:   iss.ID,
-			IssueType: iss.IssueType,
-			EntityID:  iss.EntityID,
-			Action:    "RECALCULATE_TOTAL_READ_TIME",
-			Before:    fmt.Sprintf("%d", currentTotal),
-			After:     fmt.Sprintf("%d", currentTotal),
-			Success:   true,
-		}, nil // already fixed, idempotent skip
-	}
-
-	// Compute correct value
-	var sumDuration int
-	err = db.QueryRow(`
-		SELECT COALESCE(SUM("duration"), 0)
-		FROM "ReadingSession"
-		WHERE "comicId" = ? AND "duration" > 0
-	`, iss.EntityID).Scan(&sumDuration)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query sum duration: %w", err)
-	}
-	if sumDuration <= 0 {
-		return DataQAFixResultItem{}, fmt.Errorf("no positive duration found for comic %s", iss.EntityID)
-	}
-
-	// Update only if current value <= 0 (idempotent)
-	_, err = db.Exec(`
-		UPDATE "Comic" SET "totalReadTime" = ?
-		WHERE "id" = ? AND "totalReadTime" <= 0
-	`, sumDuration, iss.EntityID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("update comic %s: %w", iss.EntityID, err)
-	}
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "RECALCULATE_TOTAL_READ_TIME",
-		Before:     iss.CurrentVal,
-		After:      fmt.Sprintf("%d", sumDuration),
-		Success:    true,
-	}, nil
-}
-
-func fixUCSTotalTimeZero(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	parts := splitEntityID(iss.EntityID)
-	if len(parts) != 2 {
-		return DataQAFixResultItem{}, fmt.Errorf("invalid UCS entity ID: %s", iss.EntityID)
-	}
-	userID, comicID := parts[0], parts[1]
-
-	// Re-validate
-	var currentTotal int
-	err := db.QueryRow(`SELECT "totalReadTime" FROM "UserComicState" WHERE "userId" = ? AND "comicId" = ?`, userID, comicID).Scan(&currentTotal)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query ucs %s: %w", iss.EntityID, err)
-	}
-	if currentTotal > 0 {
-		return DataQAFixResultItem{
-			IssueID:   iss.ID,
-			IssueType: iss.IssueType,
-			EntityID:  iss.EntityID,
-			Action:    "RECALCULATE_UCS_TOTAL_READ_TIME",
-			Before:    fmt.Sprintf("%d", currentTotal),
-			After:     fmt.Sprintf("%d", currentTotal),
-			Success:   true,
-		}, nil
-	}
-
-	var sumDuration int
-	err = db.QueryRow(`
-		SELECT COALESCE(SUM("duration"), 0)
-		FROM "ReadingSession"
-		WHERE "userId" = ? AND "comicId" = ? AND "duration" > 0
-	`, userID, comicID).Scan(&sumDuration)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query sum duration: %w", err)
-	}
-	if sumDuration <= 0 {
-		return DataQAFixResultItem{}, fmt.Errorf("no positive duration found for ucs %s", iss.EntityID)
-	}
-
-	_, err = db.Exec(`
-		UPDATE "UserComicState" SET "totalReadTime" = ?
-		WHERE "userId" = ? AND "comicId" = ? AND "totalReadTime" <= 0
-	`, sumDuration, userID, comicID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("update ucs %s: %w", iss.EntityID, err)
-	}
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "RECALCULATE_UCS_TOTAL_READ_TIME",
-		Before:     iss.CurrentVal,
-		After:      fmt.Sprintf("%d", sumDuration),
-		Success:    true,
-	}, nil
-}
-
-func fixOrphanTag(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	parts := splitEntityID(iss.EntityID)
-	if len(parts) != 2 {
-		return DataQAFixResultItem{}, fmt.Errorf("invalid ComicTag entity ID: %s", iss.EntityID)
-	}
-	comicID, tagIDStr := parts[0], parts[1]
-
-	// Re-validate: confirm it's still an orphan
-	var orphanCount int
-	err := db.QueryRow(`
-		SELECT COUNT(*) FROM "ComicTag" ct
-		WHERE ct."comicId" = ? AND ct."tagId" = ?
-		AND NOT EXISTS (SELECT 1 FROM "Comic" c WHERE c."id" = ct."comicId")
-	`, comicID, tagIDStr).Scan(&orphanCount)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("validate orphan tag: %w", err)
-	}
-	if orphanCount == 0 {
-		return DataQAFixResultItem{
-			IssueID:   iss.ID,
-			IssueType: iss.IssueType,
-			EntityID:  iss.EntityID,
-			Action:    "DELETE_ORPHAN_TAG",
-			Before:    "exists",
-		After:     "already cleaned",
-		Success:   true,
-		}, nil
-	}
-
-	result, err := db.Exec(`DELETE FROM "ComicTag" WHERE "comicId" = ? AND "tagId" = ?`, comicID, tagIDStr)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("delete orphan tag: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "DELETE_ORPHAN_TAG",
-		Before:     "exists",
-		After:      fmt.Sprintf("deleted (%d rows)", rows),
-		Success:    true,
-	}, nil
-}
-
-func fixOrphanCategory(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	parts := splitEntityID(iss.EntityID)
-	if len(parts) != 2 {
-		return DataQAFixResultItem{}, fmt.Errorf("invalid ComicCategory entity ID: %s", iss.EntityID)
-	}
-	comicID, catIDStr := parts[0], parts[1]
-
-	var orphanCount int
-	err := db.QueryRow(`
-		SELECT COUNT(*) FROM "ComicCategory" cc
-		WHERE cc."comicId" = ? AND cc."categoryId" = ?
-		AND NOT EXISTS (SELECT 1 FROM "Comic" c WHERE c."id" = cc."comicId")
-	`, comicID, catIDStr).Scan(&orphanCount)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("validate orphan category: %w", err)
-	}
-	if orphanCount == 0 {
-		return DataQAFixResultItem{
-			IssueID:   iss.ID,
-			IssueType: iss.IssueType,
-			EntityID:  iss.EntityID,
-			Action:    "DELETE_ORPHAN_CATEGORY",
-			Before:    "exists",
-		After:     "already cleaned",
-		Success:   true,
-		}, nil
-	}
-
-	result, err := db.Exec(`DELETE FROM "ComicCategory" WHERE "comicId" = ? AND "categoryId" = ?`, comicID, catIDStr)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("delete orphan category: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "DELETE_ORPHAN_CATEGORY",
-		Before:     "exists",
-		After:      fmt.Sprintf("deleted (%d rows)", rows),
-		Success:    true,
-	}, nil
-}
-
-func fixOrphanSession(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	// EntityID is the session ID as string
-	sessID := iss.EntityID
-
-	// Re-validate: confirm still orphan (endedAt IS NULL, startedAt > 1h ago)
-	var endedAt sql.NullString
-	err := db.QueryRow(`SELECT "endedAt" FROM "ReadingSession" WHERE "id" = ?`, sessID).Scan(&endedAt)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query session %s: %w", sessID, err)
-	}
-	if endedAt.Valid {
-		// Already ended, idempotent skip
-		return DataQAFixResultItem{
-			IssueID:    iss.ID,
-			IssueType:  iss.IssueType,
-			EntityType: iss.EntityType,
-			EntityID:   iss.EntityID,
-			Action:     "CLOSE_ORPHAN_SESSION",
-			Before:     "NULL endedAt",
-			After:      "already closed",
-			Success:    true,
-		}, nil
-	}
-
-	// Mark as closed: endedAt = startedAt, duration = 0
-	// This does NOT accumulate totalReadTime
-	_, err = db.Exec(`
-		UPDATE "ReadingSession"
-		SET "endedAt" = "startedAt", "duration" = 0
-		WHERE "id" = ? AND "endedAt" IS NULL
-	`, sessID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("close orphan session %s: %w", sessID, err)
-	}
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "CLOSE_ORPHAN_SESSION",
-		Before:     "NULL endedAt, 0 duration",
-		After:      "endedAt=startedAt, duration=0",
-		Success:    true,
-	}, nil
-}
-
-func fixZeroDurationSession(iss DataQAIssue) (DataQAFixResultItem, error) {
-	db := store.DB()
-
-	sessID := iss.EntityID
-
-	// Re-validate: confirm still zero duration with valid endedAt > startedAt
-	var endedAt, startedAt sql.NullString
-	var duration int
-	err := db.QueryRow(`
-		SELECT "endedAt", "startedAt", "duration"
-		FROM "ReadingSession" WHERE "id" = ?
-	`, sessID).Scan(&endedAt, &startedAt, &duration)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query session %s: %w", sessID, err)
-	}
-	if !endedAt.Valid || !startedAt.Valid {
-		return DataQAFixResultItem{}, fmt.Errorf("session %s has NULL timestamps", sessID)
-	}
-	if duration > 0 {
-		// Already has valid duration, idempotent skip
-		return DataQAFixResultItem{
-			IssueID:    iss.ID,
-			IssueType:  iss.IssueType,
-			EntityType: iss.EntityType,
-			EntityID:   iss.EntityID,
-			Action:     "RECALCULATE_ZERO_DURATION_SESSION",
-			Before:     fmt.Sprintf("%d", duration),
-			After:      fmt.Sprintf("%d", duration),
-			Success:    true,
-		}, nil
-	}
-
-	// Calculate duration from timestamps
-	var computedDuration int
-	err = db.QueryRow(`
-		SELECT CAST((julianday("endedAt") - julianday("startedAt")) * 86400 AS INTEGER)
-		FROM "ReadingSession" WHERE "id" = ?
-	`, sessID).Scan(&computedDuration)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("compute duration for session %s: %w", sessID, err)
-	}
-
-	// Safety bounds: must be > 2 seconds and < 12 hours
-	if computedDuration <= 2 {
-		return DataQAFixResultItem{}, fmt.Errorf("computed duration %d too small for session %s", computedDuration, sessID)
-	}
-	if computedDuration > 43200 {
-		return DataQAFixResultItem{}, fmt.Errorf("computed duration %d exceeds 12h for session %s", computedDuration, sessID)
-	}
-
-	// Get session info for totalReadTime recalculation
-	var comicID string
-	var userID sql.NullString
-	err = db.QueryRow(`SELECT "comicId", "userId" FROM "ReadingSession" WHERE "id" = ?`, sessID).Scan(&comicID, &userID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("query session info %s: %w", sessID, err)
-	}
-
-	// Update the session duration
-	_, err = db.Exec(`
-		UPDATE "ReadingSession" SET "duration" = ?
-		WHERE "id" = ? AND "duration" <= 0
-	`, computedDuration, sessID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("update session %s: %w", sessID, err)
-	}
-
-	// Recalculate Comic.totalReadTime from SUM (not additive)
-	var comicSum int
-	err = db.QueryRow(`
-		SELECT COALESCE(SUM("duration"), 0) FROM "ReadingSession"
-		WHERE "comicId" = ? AND "duration" > 0
-	`, comicID).Scan(&comicSum)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("sum comic read time: %w", err)
-	}
-	_, err = db.Exec(`UPDATE "Comic" SET "totalReadTime" = ? WHERE "id" = ?`, comicSum, comicID)
-	if err != nil {
-		return DataQAFixResultItem{}, fmt.Errorf("update comic totalReadTime: %w", err)
-	}
-
-	// Recalculate UserComicState.totalReadTime if userId present
-	if userID.Valid && userID.String != "" {
-		var ucsSum int
-		err = db.QueryRow(`
-			SELECT COALESCE(SUM("duration"), 0) FROM "ReadingSession"
-			WHERE "userId" = ? AND "comicId" = ? AND "duration" > 0
-		`, userID.String, comicID).Scan(&ucsSum)
-		if err != nil {
-			return DataQAFixResultItem{}, fmt.Errorf("sum ucs read time: %w", err)
+	defer tx.Rollback()
+	i := p.issue
+	var res sql.Result
+	switch i.IssueType {
+	case "TOTAL_TIME_ZERO":
+		res, err = tx.Exec(`UPDATE Comic SET totalReadTime=? WHERE id=? AND totalReadTime=? AND totalReadTime<=0
+			AND (SELECT SUM(duration) FROM ReadingSession WHERE comicId=? AND duration>0)=CAST(? AS INTEGER)`,
+			p.ExpectedVal, i.comicID, p.CurrentVal, i.comicID, p.ExpectedVal)
+	case "UCS_TOTAL_TIME_ZERO":
+		res, err = tx.Exec(`UPDATE UserComicState SET totalReadTime=? WHERE userId=? AND comicId=? AND totalReadTime=? AND totalReadTime<=0
+			AND (SELECT SUM(duration) FROM ReadingSession WHERE userId=? AND comicId=? AND duration>0)=CAST(? AS INTEGER)`,
+			p.ExpectedVal, i.userID, i.comicID, p.CurrentVal, i.userID, i.comicID, p.ExpectedVal)
+	case "ORPHAN_TAG":
+		res, err = tx.Exec(`DELETE FROM ComicTag WHERE comicId=? AND tagId=? AND
+			(NOT EXISTS (SELECT 1 FROM Comic WHERE id=ComicTag.comicId) OR NOT EXISTS (SELECT 1 FROM Tag WHERE id=ComicTag.tagId))`, i.comicID, i.parentID)
+	case "ORPHAN_CATEGORY":
+		res, err = tx.Exec(`DELETE FROM ComicCategory WHERE comicId=? AND categoryId=? AND
+			(NOT EXISTS (SELECT 1 FROM Comic WHERE id=ComicCategory.comicId) OR NOT EXISTS (SELECT 1 FROM Category WHERE id=ComicCategory.categoryId))`, i.comicID, i.parentID)
+	case "SESSION_ORPHAN", "SESSION_ZERO_DURATION":
+		var current qaSession
+		if err := current.scan(tx.QueryRow(qaSessionQuery+` WHERE rs.id=?`, i.EntityID)); err != nil {
+			return err
 		}
-		_, err = db.Exec(`
-			UPDATE "UserComicState" SET "totalReadTime" = ?
-			WHERE "userId" = ? AND "comicId" = ?
-		`, ucsSum, userID.String, comicID)
-		if err != nil {
-			return DataQAFixResultItem{}, fmt.Errorf("update ucs totalReadTime: %w", err)
+		if current != *i.session || !current.issue(time.Now().UTC(), false).AutoFixable {
+			return sql.ErrNoRows
+		}
+		if i.IssueType == "SESSION_ORPHAN" {
+			res, err = tx.Exec(`UPDATE ReadingSession SET endedAt=startedAt WHERE id=? AND endedAt IS NULL AND duration=0`, current.id)
+		} else {
+			res, err = tx.Exec(`UPDATE ReadingSession SET duration=? WHERE id=? AND endedAt IS NOT NULL AND duration=0`, p.ExpectedVal, current.id)
+		}
+	case "PAGE_COUNT_ZERO", "PAGE_COUNT_NEGATIVE":
+		res, err = i.page.update(tx, p.ExpectedVal)
+	default:
+		return sql.ErrNoRows
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return sql.ErrNoRows
+	}
+	if i.IssueType == "SESSION_ZERO_DURATION" {
+		s := i.session
+		// 旧汇总可能包含已归档历史，绝不以现存会话总和下调它。
+		if _, err := tx.Exec(`UPDATE Comic SET totalReadTime=MAX(totalReadTime,
+			(SELECT SUM(duration) FROM ReadingSession WHERE comicId=? AND duration>0)) WHERE id=?`, s.comic, s.comic); err != nil {
+			return err
+		}
+		if s.user != "" {
+			if _, err := tx.Exec(`UPDATE UserComicState SET totalReadTime=MAX(totalReadTime,
+				(SELECT SUM(duration) FROM ReadingSession WHERE comicId=? AND userId=? AND duration>0))
+				WHERE comicId=? AND userId=?`, s.comic, s.user, s.comic, s.user); err != nil {
+				return err
+			}
 		}
 	}
-
-	return DataQAFixResultItem{
-		IssueID:    iss.ID,
-		IssueType:  iss.IssueType,
-		EntityType: iss.EntityType,
-		EntityID:   iss.EntityID,
-		Action:     "RECALCULATE_ZERO_DURATION_SESSION",
-		Before:     "0",
-		After:      fmt.Sprintf("%d", computedDuration),
-		Success:    true,
-	}, nil
+	return tx.Commit()
 }
 
-// PageCountRescanResult is the response for a page count rescan trigger.
+const qaPageLimit = 100
+
+type qaPage struct {
+	id, filename, relative, library, root string
+	before                                int
+	hasDriveTable                         bool
+	path                                  string
+	stamp                                 os.FileInfo
+}
+
+func scanQAPages(db *sql.DB, add func(DataQAIssue)) error {
+	// Drive115File 由迁移创建；仅初始化基础表的旧库仍须识别 115 标识，不能回退成本地。
+	var hasDrive bool
+	if err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='Drive115File')`).Scan(&hasDrive); err != nil {
+		return err
+	}
+	fields, join := `0,0`, ""
+	if hasDrive {
+		fields = `f.comicId IS NOT NULL, COALESCE(f.images<>'' OR (f.layout<>'' AND f.pages<>''),0)`
+		join = `LEFT JOIN Drive115File f ON f.comicId=c.id`
+	}
+	query := `SELECT c.id,c.title,c.pageCount,c.filename,c.relativePath,c.libraryId,COALESCE(l.rootPath,''),` + fields + `
+		FROM Comic c LEFT JOIN Library l ON l.id=c.libraryId ` + join + `
+		WHERE c.pageCount<=0 AND (c.missingSince IS NULL OR c.missingSince='')
+		AND (c.libraryId='' OR l.enabled=1 OR (l.id IS NULL AND substr(c.libraryId,1,5)='d115_'))`
+	if hasDrive {
+		query += ` AND (f.comicId IS NULL OR (f.available=1 AND f.libraryId=c.libraryId AND l.enabled=1))`
+	}
+	counts := map[string]int{}
+	return qaRows(db, query+` ORDER BY c.id`, func(rows *sql.Rows) error {
+		p := qaPage{hasDriveTable: hasDrive}
+		var title string
+		var mapped, indexed bool
+		if err := rows.Scan(&p.id, &title, &p.before, &p.filename, &p.relative, &p.library, &p.root, &mapped, &indexed); err != nil {
+			return err
+		}
+		i := DataQAIssue{IssueType: "PAGE_COUNT_ZERO", EntityType: "Comic", EntityID: p.id, Title: title,
+			Severity: "p2", CurrentVal: strconv.Itoa(p.before), Message: "请在书库管理中检查文件并手动扫描。"}
+		if p.before < 0 {
+			i.IssueType = "PAGE_COUNT_NEGATIVE"
+		}
+		switch {
+		case mapped || store.IsDrive115Comic(p.id) || store.IsDrive115Library(p.library) || store.HasDrive115Root(p.filename, p.relative, p.root):
+			i.Message = "115 页数与目录状态不一致，请在书库管理中手动核实。"
+			if !indexed && p.before == 0 {
+				i.IssueType, i.Severity = "DRIVE115_INDEX_PENDING", "info"
+				i.Message = "115 本地目录索引待补，不代表文件损坏。可在书库管理中手动选择“补齐封面和目录”。"
+			}
+		case p.eligible():
+			i.page, i.AutoFixable = &p, true
+			i.Message = "只读核验本地 CBZ/ZIP 目录，核验通过后仅更新数据库页数。"
+		}
+		if counts[i.IssueType] < 200 {
+			counts[i.IssueType]++
+			add(i)
+		}
+		return nil
+	})
+}
+
+func (p qaPage) eligible() bool {
+	ext := strings.ToLower(filepath.Ext(p.filename))
+	return (p.before == 0 || p.before == -1) && (ext == ".cbz" || ext == ".zip") &&
+		filepath.IsLocal(p.filename) && !strings.Contains(p.filename, ":") &&
+		(p.library == "" || p.root != "")
+}
+
+func (p *qaPage) count() (int, error) {
+	var roots []string
+	if p.library == "" {
+		roots = config.GetAllScanDirs()
+	} else {
+		lib, err := store.GetLibraryByID(p.library)
+		if err != nil || lib == nil || !lib.Enabled || lib.RootPath != p.root || !store.IsLocalLibrary(*lib) {
+			return 0, errors.New("书库不可用")
+		}
+		roots = lib.RootPaths
+	}
+	for _, root := range roots {
+		if root == "" || store.IsDrive115Root(root) || strings.HasPrefix(filepath.ToSlash(root), "//") {
+			continue
+		}
+		path := filepath.Join(root, p.filename)
+		actual, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(root, actual)
+		if err != nil || !filepath.IsLocal(rel) || p.path != "" {
+			return 0, errors.New("本地文件位置不唯一或不在书库内")
+		}
+		p.path = actual
+	}
+	info, err := os.Stat(p.path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || archive.DetectType(p.path) != archive.TypeZip {
+		return 0, errors.New("本地文件不可用或不是图片压缩包")
+	}
+	reader, err := archive.NewReader(p.path)
+	if err != nil {
+		return 0, errors.New("本地压缩包无法打开")
+	}
+	defer reader.Close()
+	count := len(archive.GetImageEntries(reader))
+	if count <= 0 {
+		return 0, errors.New("未能核验本地图片页数")
+	}
+	p.stamp = info
+	return count, nil
+}
+
+func (p qaPage) update(tx *sql.Tx, expected string) (sql.Result, error) {
+	now, err := os.Stat(p.path)
+	if err != nil || !os.SameFile(now, p.stamp) || !now.ModTime().Equal(p.stamp.ModTime()) || now.Size() != p.stamp.Size() {
+		return nil, sql.ErrNoRows
+	}
+	query := `UPDATE Comic SET pageCount=? WHERE id=? AND pageCount=? AND filename=? AND relativePath=? AND libraryId=?
+		AND (missingSince IS NULL OR missingSince='') AND (libraryId='' OR EXISTS
+		(SELECT 1 FROM Library WHERE id=Comic.libraryId AND enabled=1 AND rootPath=?))`
+	if p.hasDriveTable {
+		query += ` AND NOT EXISTS (SELECT 1 FROM Drive115File WHERE comicId=Comic.id)`
+	}
+	return tx.Exec(query, expected, p.id, p.before, p.filename, p.relative, p.library, p.root)
+}
+
 type PageCountRescanResult struct {
-	Queued    int      `json:"queued"`
-	ComicIDs  []string `json:"comicIds"`
-	Message   string   `json:"message"`
+	Queued   int      `json:"queued"`
+	ComicIDs []string `json:"comicIds"`
+	Updated  int      `json:"updated"`
+	Skipped  int      `json:"skipped"`
+	Message  string   `json:"message"`
 }
 
-// TriggerPageCountRescan identifies comics needing page count and returns them.
-// It does NOT directly parse files — the existing scanner handles that.
+// TriggerPageCountRescan 同步核验有界数量的本地候选；没有后台队列。
 func TriggerPageCountRescan(limit int, includeNegative bool) (*PageCountRescanResult, error) {
 	db := store.DB()
 	if db == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-
-	if limit <= 0 {
-		limit = 100
+	if limit <= 0 || limit > qaPageLimit {
+		limit = qaPageLimit
 	}
-	if limit > 500 {
-		limit = 500
-	}
-
-	comics, err := store.GetComicsNeedingPageCount(limit)
+	var candidates []DataQAIssue
+	err := scanQAPages(db, func(i DataQAIssue) {
+		if i.page != nil && len(candidates) < limit && (includeNegative || i.page.before == 0) {
+			candidates = append(candidates, i)
+		}
+	})
 	if err != nil {
-		return nil, fmt.Errorf("query comics needing page count: %w", err)
+		return nil, err
 	}
-
-	result := &PageCountRescanResult{
-		Queued:   len(comics),
-		ComicIDs: make([]string, 0, len(comics)),
-		Message:  fmt.Sprintf("Found %d comics needing page count. The background scanner will process these on next sync.", len(comics)),
+	r := &PageCountRescanResult{ComicIDs: []string{}}
+	for _, i := range candidates {
+		count, err := i.page.count()
+		if err != nil {
+			r.Skipped++
+			continue
+		}
+		err = applyQAPlan(DataQAFixPlan{issue: i, ExpectedVal: strconv.Itoa(count)})
+		if errors.Is(err, sql.ErrNoRows) {
+			r.Skipped++
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.ComicIDs = append(r.ComicIDs, i.EntityID)
+		r.Updated++
 	}
-
-	for _, c := range comics {
-		result.ComicIDs = append(result.ComicIDs, c.ID)
-	}
-
-	return result, nil
+	r.Message = fmt.Sprintf("本地 CBZ/ZIP 页数已更新 %d 项，跳过 %d 项。115 请在书库管理中手动补齐封面和目录。", r.Updated, r.Skipped)
+	return r, nil
 }

@@ -60,9 +60,9 @@ The array should have exactly one element representing the overall group verdict
 		MaxTokens: 300,
 	}
 
-	// 如果有封面数据且支持 Vision，附加封面图片
+	// 仅按图片服务的设置附加可选封面。
 	if len(coverDataList) >= 2 {
-		if preset, ok := ProviderPresets[cfg.CloudProvider]; ok && preset.SupportsVision {
+		if cfg.includeOptionalCovers() {
 			var images []ImageContent
 			for _, data := range coverDataList {
 				if len(data) > 0 {

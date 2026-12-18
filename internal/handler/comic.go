@@ -688,6 +688,14 @@ func (h *ComicHandler) DetectDuplicates(c *gin.Context) {
 
 func (h *ComicHandler) TriggerSync(c *gin.Context) {
 	result := service.ForceSyncComicsToDatabase()
+	if result.Busy {
+		c.JSON(http.StatusConflict, gin.H{"error": "已有扫描正在进行，请稍后刷新书架"})
+		return
+	}
+	if result.Failed {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "书库扫描未完成，请检查挂载和服务日志后重试", "result": result})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Force sync completed",

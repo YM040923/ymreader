@@ -68,6 +68,10 @@ func registerContentRoutes(api *gin.RouterGroup) {
 	readingActivity.Use(middleware.AuthRequired())
 	{
 		readingActivity.POST("/:id/activity", stats.RecordActivity)
+		readingActivity.GET("/:id/marks", readerMarks)
+		readingActivity.POST("/:id/marks", readerMarks)
+		readingActivity.GET("/preferences", readerPreferences)
+		readingActivity.PUT("/preferences", readerPreferences)
 	}
 
 	// 管理员专用统计（文件统计、文件夹树）
@@ -184,13 +188,9 @@ func registerContentRoutes(api *gin.RouterGroup) {
 	goalsRead.Use(middleware.AuthRequired())
 	{
 		goalsRead.GET("", goal.GetGoalProgress)
-	}
-
-	goalWrite := api.Group("")
-	goalWrite.Use(middleware.AdminRequired())
-	{
-		goalWrite.POST("/goals", goal.SetGoal)
-		goalWrite.DELETE("/goals", goal.DeleteGoal)
+		goalsRead.POST("", goal.SetGoal)
+		goalsRead.DELETE("", goal.DeleteGoal)
+		goalsRead.DELETE("/:goalType", goal.DeleteGoal)
 	}
 
 	// ============================================================

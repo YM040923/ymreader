@@ -88,21 +88,12 @@ func (h *CatalogHandler) listWorkCatalogItems(
 	c *gin.Context,
 	page, pageSize int,
 ) (*store.CatalogItemResult, error) {
-	works, err := NewWorkHandler().loadWorks(c, true)
+	works, total, err := NewWorkHandler().listPage(c, page, pageSize)
 	if err != nil {
 		return nil, err
 	}
-	total := len(works)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-	items := make([]store.CatalogItem, 0, end-start)
-	for _, work := range works[start:end] {
+	items := make([]store.CatalogItem, 0, len(works))
+	for _, work := range works {
 		items = append(items, store.CatalogItem{
 			ID:        work.ID,
 			Kind:      store.CatalogItemComic,
@@ -114,7 +105,7 @@ func (h *CatalogHandler) listWorkCatalogItems(
 	}
 	totalPages := 1
 	if total > 0 {
-		totalPages = (total + pageSize - 1) / pageSize
+		totalPages = 1 + (total-1)/pageSize
 	}
 	return &store.CatalogItemResult{
 		Items: items, Page: page, PageSize: pageSize,

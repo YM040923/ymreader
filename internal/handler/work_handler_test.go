@@ -2,7 +2,9 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -213,6 +215,108 @@ func TestWorkAPIEnforcesLibraryPermissionsAndRequestedLibraryIntersection(t *tes
 	}
 }
 
+func TestWorkRandomAcrossCatalogAndFilteredScope(t *testing.T) {
+	r := setupTestRouter(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	resetWorkCatalogCache()
+	t.Cleanup(resetWorkCatalogCache)
+	createWorkTestLibrary(t, "draw", "Draw", "private")
+	createWorkTestLibrary(t, "hidden", "Hidden", "private")
+	cookie := createWorkTestUserSession(t, "draw-reader", "draw-session")
+	if err := store.SetUserLibraryAccess("draw-reader", []store.LibraryAccessReq{{LibraryID: "draw", CanView: true}}); err != nil {
+		t.Fatal(err)
+	}
+	get := func(query string, total, count int) []service.Work {
+		t.Helper()
+		w := performAuthedRequest(r, http.MethodGet, "/api/works?libraryIds=draw,hidden&sortBy=random&"+query, nil, cookie)
+		var page struct {
+			Works []service.Work `json:"works"`
+			Total int            `json:"total"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Total != total || page.Works == nil || len(page.Works) != count {
+			t.Fatalf("%s status=%d total=%d count=%d", query, w.Code, page.Total, len(page.Works))
+		}
+		for _, work := range page.Works {
+			if work.LibraryID != "draw" {
+				t.Fatalf("unexpected library %s", work.LibraryID)
+			}
+		}
+		return page.Works
+	}
+	get("pageSize=1", 0, 0)
+	const size = 201
+	var comics []workTestComic
+	for i := 0; i < size; i++ {
+		name := fmt.Sprintf("Book%03d猫", i)
+		comics = append(comics, workTestComic{ID: name, Title: name, Path: name + ".pdf"})
+	}
+	createWorkTestComics(t, "draw", comics)
+	createWorkTestComics(t, "hidden", []workTestComic{{ID: "hidden-1", Title: "Book200猫", Path: "Book200猫.pdf"}})
+	if err := service.PersistDetectedWorksForLibraries(nil); err != nil {
+		t.Fatal(err)
+	}
+	all := fetchWorksForTest(t, r, cookie, "?libraryIds=draw&sortBy=title")
+	if len(all) != size {
+		t.Fatalf("catalog size=%d", len(all))
+	}
+	last := all[size-1]
+	if err := store.ReplaceLogicalWorkTags(last.ID, []string{"科幻 日常"}); err != nil {
+		t.Fatal(err)
+	}
+	query := "pageSize=1&tags=" + url.QueryEscape("科幻 日常") + "&search="
+	if got := get(query+url.QueryEscape("猫　 bOoK"), 1, 1)[0]; got.ID != last.ID {
+		t.Fatalf("filtered draw returned %s", got.ID)
+	}
+	get(query+url.QueryEscape("狗 Book"), 0, 0)
+	if got := get(query+"&excludeWorkId="+last.ID, 1, 1)[0]; got.ID != last.ID {
+		t.Fatalf("single available book was excluded: %s", got.ID)
+	}
+	for i := 0; i < 20; i++ {
+		if got := get("pageSize=1&search=Book00&excludeWorkId="+all[0].ID, 10, 1)[0]; got.ID == all[0].ID {
+			t.Fatal("shuffle immediately repeated the excluded book")
+		}
+	}
+	get("pageSize=1&page=202", size, 0)
+	get("pageSize=100&page=3", size, 1)
+	seen := map[string]bool{}
+	for _, work := range get("pageSize=201", size, size) {
+		seen[work.ID] = true
+	}
+	if len(seen) != size {
+		t.Fatal("shuffle duplicated works")
+	}
+	for _, work := range all[:50] {
+		delete(seen, work.ID)
+	}
+	for i := 0; i < 32; i++ {
+		if seen[get("pageSize=1", size, 1)[0].ID] {
+			break
+		}
+		if i == 31 {
+			t.Fatal("all draws restricted to first 50 titles")
+		}
+	}
+	globalWorkCatalogCache.mu.Lock()
+	defer globalWorkCatalogCache.mu.Unlock()
+	for _, entry := range globalWorkCatalogCache.entries {
+		for i := range entry.catalog.Works {
+			work := &entry.catalog.Works[i]
+			if entry.catalog.ByID[work.ID] != work {
+				t.Fatal("random order mutated shared catalog")
+			}
+		}
+	}
+}
+
+func TestFilterWorksMatchesAllTermsAcrossFieldsAndUnits(t *testing.T) {
+	works := []service.Work{{Title: "猫", Author: "Alice", Units: []service.WorkUnit{{Title: "月光"}}}, {Title: "猫", Author: "Alice"}}
+	if got := filterWorks(works, workFilters{search: " 月\tALICE  猫 "}); len(got) != 1 || len(got[0].Units) != 1 {
+		t.Fatalf("multi-term matches: %+v", got)
+	}
+}
+
 func TestFilterWorksUsesAggregatedTagsAndCategories(t *testing.T) {
 	works := []service.Work{
 		{
@@ -315,9 +419,9 @@ func TestComicsSeriesViewReturnsUnifiedWorkDTO(t *testing.T) {
 func TestWorkCatalogCacheReusesFingerprintAndIndexesByID(t *testing.T) {
 	cache := newWorkCatalogCache()
 	loads := 0
-	loader := func() ([]service.Work, error) {
+	loader := func() (*workCatalog, error) {
 		loads++
-		return []service.Work{{ID: "work-1", Title: "作品"}}, nil
+		return indexWorkCatalog([]service.Work{{ID: "work-1", Title: "作品"}}), nil
 	}
 	first, err := cache.get("reader:lib", "fingerprint-1", loader)
 	if err != nil {
@@ -402,7 +506,7 @@ type workTestComic struct {
 	Title string
 }
 
-func createWorkTestLibrary(t *testing.T, id, name, defaultAccess string) {
+func createWorkTestLibrary(t testing.TB, id, name, defaultAccess string) {
 	t.Helper()
 	if err := store.CreateLibrary(&model.Library{
 		ID: id, Name: name, Type: "comic", RootPath: "/test/" + id,
@@ -412,7 +516,7 @@ func createWorkTestLibrary(t *testing.T, id, name, defaultAccess string) {
 	}
 }
 
-func createWorkTestComics(t *testing.T, libraryID string, comics []workTestComic) {
+func createWorkTestComics(t testing.TB, libraryID string, comics []workTestComic) {
 	t.Helper()
 	rows := make([]struct {
 		ID       string

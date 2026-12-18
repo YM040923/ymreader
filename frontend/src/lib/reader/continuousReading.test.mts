@@ -1,6 +1,7 @@
 // @ts-nocheck
 import assert from "node:assert/strict";
 import {
+  adjacentReaderPage,
   anchorFromContinuousPage,
   anchorFromUnitPage,
   buildContinuousPages,
@@ -31,6 +32,8 @@ assert.deepEqual(
     ["c2-2", "u2", 1],
   ],
 );
+assert.deepEqual(buildContinuousPages(units, { u2: ["later"] }), []);
+assert.equal(buildContinuousPages([...units, { ...units[1], id: "u3" }], { u1: ["first"], u3: ["later"] }).length, 1);
 assert.equal(locateContinuousPage(pages, 2)?.unitId, "u2");
 assert.equal(locateContinuousPage(pages, 99)?.relativePage, 1);
 
@@ -39,12 +42,26 @@ assert.deepEqual(
   { unitId: "u2", page: 1, totalPages: 2 },
 );
 assert.equal(getContinuousUnitProgress([], 0), null);
+const collected = buildContinuousPages([
+  { id: "a", comicId: "archive", startPage: 4, title: "上" },
+  { id: "b", comicId: "archive", startPage: 6, title: "下" },
+  { id: "c", comicId: "other", startPage: 1, title: "续" },
+], { a: ["4", "5"], b: ["6", "7", "8"], c: ["other-1"] });
+assert.deepEqual(anchorFromContinuousPage(collected, 3), { unitId: "b", comicId: "archive", relativePage: 1, absolutePage: 7 });
+assert.deepEqual(getContinuousUnitProgress(collected, 3), { unitId: "b", page: 1, totalPages: 3 });
+assert.deepEqual(anchorFromContinuousPage(collected, 5), { unitId: "c", comicId: "other", relativePage: 0, absolutePage: 1 });
 
 assert.equal(shouldAutoAdvanceChapter(true, "single"), true);
 assert.equal(shouldAutoAdvanceChapter(true, "double"), true);
 assert.equal(shouldAutoAdvanceChapter(true, "webtoon"), true);
 assert.equal(shouldAutoAdvanceChapter(false, "single"), false);
 
+assert.equal(adjacentReaderPage("single", 3, -1, true), 2);
+assert.equal(adjacentReaderPage("double", 0, 1, true), 1);
+assert.equal(adjacentReaderPage("double", 2, 1, true), 3);
+assert.equal(adjacentReaderPage("double", 2, -1, true), 0);
+assert.equal(adjacentReaderPage("double", 3, 1, false), 4);
+assert.equal(adjacentReaderPage("double", 5, -1, false), 2);
 assert.equal(isAtForwardBoundary("single", 1, 2), true);
 assert.equal(isAtForwardBoundary("double", 1, 4), false);
 assert.equal(isAtForwardBoundary("double", 2, 4), true);

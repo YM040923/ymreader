@@ -30,10 +30,12 @@ func ListEmbeddedImages(comicID string) ([]EmbeddedImageInfo, bool, error) {
 	archiveType := archive.DetectType(fp)
 	switch archiveType {
 	case archive.TypeEpub:
-		reader, err := getPooledReader(fp)
+		lease, err := getPooledReader(fp)
 		if err != nil {
 			return nil, true, err
 		}
+		defer lease.release()
+		reader := lease.reader
 		paths := archive.ListEpubEmbeddedImages(reader)
 		out := make([]EmbeddedImageInfo, len(paths))
 		for i, p := range paths {
@@ -41,10 +43,12 @@ func ListEmbeddedImages(comicID string) ([]EmbeddedImageInfo, bool, error) {
 		}
 		return out, true, nil
 	case archive.TypeMobi, archive.TypeAzw3:
-		reader, err := getPooledReader(fp)
+		lease, err := getPooledReader(fp)
 		if err != nil {
 			return nil, true, err
 		}
+		defer lease.release()
+		reader := lease.reader
 		count := archive.CountMobiEmbeddedImages(reader)
 		out := make([]EmbeddedImageInfo, count)
 		for i := 0; i < count; i++ {
@@ -65,10 +69,12 @@ func GetEmbeddedImageData(comicID string, index int) (*EmbeddedImageData, error)
 	}
 
 	archiveType := archive.DetectType(fp)
-	reader, err := getPooledReader(fp)
+	lease, err := getPooledReader(fp)
 	if err != nil {
 		return nil, err
 	}
+	defer lease.release()
+	reader := lease.reader
 
 	switch archiveType {
 	case archive.TypeEpub:

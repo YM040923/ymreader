@@ -1,13 +1,12 @@
 package service
 
 import (
+	"log"
 	"math"
 	"math/rand"
 	"sort"
 	"strings"
 	"time"
-
-	"log"
 
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -24,97 +23,109 @@ type ScoredComic struct {
 	Genre    string               `json:"genre"`
 	Filename string               `json:"filename"`
 	Tags     []store.ComicTagInfo `json:"tags"`
+
+	// Only view=work adds these fields. ID always identifies a physical file,
+	// including for AI authorization; WorkID is the shelf/navigation identity.
+	WorkID           string  `json:"workId,omitempty"`
+	Type             string  `json:"type,omitempty"`
+	CoverAspectRatio float64 `json:"coverAspectRatio,omitempty"`
 }
 
-// GetRecommendations returns personalized comic recommendations.
-// seed > 0 时会在评分上添加随机扰动，使每次刷新结果不同。
-func GetRecommendations(limit int, excludeRead bool, contentType string, seed int64, filterLibraryIDs bool, libraryIDs ...string) ([]ScoredComic, error) {
-	allComics, err := store.GetAllComicsForRecommendation(filterLibraryIDs, libraryIDs...)
-	if err != nil {
-		log.Printf("[Recommendation] GetAllComicsForRecommendation error: %v (libraryIDs=%v)", err, libraryIDs)
-		return nil, err
-	}
-	if len(allComics) == 0 {
-		log.Printf("[Recommendation] no comics found (libraryIDs=%v)", libraryIDs)
-		return []ScoredComic{}, nil
-	}
+type RecommendationOptions struct {
+	WorkView    bool
+	ContentType string
+	Limit       int
+	ExcludeRead bool
+	Seed        int64
+	PreviousIDs []string
+}
 
-	// 先按内容类型过滤候选集，再基于过滤后的内容构建用户画像
-	// 这样可以确保：1) 画像仅反映目标类型的用户偏好；2) 无匹配内容时直接返回空结果
-	var candidates []store.RecommendationComic
-	for _, comic := range allComics {
-		// Legacy data may have empty type; treat empty as "comic" since most content is comics
-		if contentType == "novel" && comic.Type != "novel" {
+// RecommendationRepresentative never uses a metadata host, cover override or
+// stale cursor as a file ID. A projected edition may have hidden the old file.
+func RecommendationRepresentative(work *Work) *WorkUnit {
+	var first *WorkUnit
+	for i := range work.Units {
+		u := &work.Units[i]
+		if u.ComicID == "" || u.WorkID != work.ID {
 			continue
 		}
-		if contentType == "comic" && comic.Type != "comic" && comic.Type != "" {
-			continue
+		if u.ComicID == work.RepresentativeComicID {
+			return u
 		}
-		candidates = append(candidates, comic)
+		if first == nil {
+			first = u
+		}
 	}
+	return first
+}
 
-	// Debug: log type distribution
-	typeCounts := map[string]int{}
-	for _, c := range allComics {
-		typeCounts[c.Type]++
+// GetRecommendations takes only user-scoped inputs. In work view the catalog
+// already owns grouping, manual membership, edition selection and progress;
+// the only individual files eligible in that view are novels.
+func GetRecommendations(works []Work, files []store.ComicListItem, opts RecommendationOptions) []ScoredComic {
+	previous := make(map[string]bool, len(opts.PreviousIDs))
+	for _, id := range opts.PreviousIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			previous[id] = true
+		}
 	}
-	log.Printf("[Recommendation] allComics=%d, contentType=%q, candidates=%d, typeDistribution=%v, libraryIDs=%v",
-		len(allComics), contentType, len(candidates), typeCounts, libraryIDs)
-
-	// 过滤后无匹配内容，直接返回空结果
-	if len(candidates) == 0 {
-		return []ScoredComic{}, nil
-	}
-
-	// 基于过滤后的候选集构建用户画像，确保推荐偏好与目标内容类型一致
-	profile := buildUserProfile(candidates)
-
-	// 根据 seed 创建随机源（seed==0 时不添加随机扰动）
-	var rng *rand.Rand
-	if seed > 0 {
-		rng = rand.New(rand.NewSource(seed))
-	}
-
-	var scored []ScoredComic
-	for _, comic := range candidates {
-
-		if excludeRead && comic.LastReadPage > 0 && comic.PageCount > 0 {
-			progress := float64(comic.LastReadPage) / float64(comic.PageCount)
-			if progress >= 0.9 {
+	candidates := make([]recommendationCandidate, 0, len(works)+len(files))
+	if opts.WorkView && opts.ContentType != "novel" {
+		seen := make(map[string]bool, len(works))
+		for i := range works {
+			w := &works[i]
+			rep := RecommendationRepresentative(w)
+			if w.ID == "" || rep == nil || seen[w.ID] {
 				continue
 			}
+			seen[w.ID] = true
+			c := recommendationCandidate{ScoredComic: ScoredComic{
+				ID: rep.ComicID, WorkID: w.ID, Type: "comic", Filename: rep.RelativePath,
+				Title: w.Title, Author: w.Author, Genre: w.Genre, Tags: w.Tags,
+				CoverURL: w.CoverURL, CoverAspectRatio: w.CoverAspectRatio,
+			}}
+			c.previous = previous[w.ID]
+			// ContinuePage is an absolute page in ONE archive, not a work offset.
+			for j := range w.Units {
+				u := &w.Units[j]
+				c.previous = c.previous || previous[u.ComicID]
+				if !c.previous && len(previous) > 0 {
+					for k := range u.Editions {
+						if previous[u.Editions[k].ComicID] {
+							c.previous = true
+							break
+						}
+					}
+				}
+				c.progress += recommendationProgress(u.ReadingStatus, u.LastReadPage, u.PageCount, u.LastReadAt)
+			}
+			c.progress /= float64(len(w.Units))
+			c.setReading(w.ReadingStatus, w.LastReadAt, w.TotalReadTime, w.IsFavorite, w.Rating)
+			c.setMetadata(w.LibraryID, w.Categories, w.ExternalRating, w.ExternalRatingMax)
+			candidates = append(candidates, c)
 		}
-
-		score, reasons := calculateRecommendationScore(comic, profile)
-
-		// 添加随机扰动（±20%），使刷新结果有变化
-		if rng != nil && score > 0 {
-			jitter := 0.8 + rng.Float64()*0.4 // 0.8 ~ 1.2
-			score *= jitter
+	}
+	for i := range files {
+		f := &files[i]
+		kind := firstNonEmpty(f.ComicType, "comic")
+		if f.ID == "" || (opts.WorkView && kind != "novel") ||
+			(opts.ContentType == "comic" || opts.ContentType == "novel") && kind != opts.ContentType {
+			continue
 		}
-
-		scored = append(scored, ScoredComic{
-			ID:       comic.ID,
-			Title:    comic.Title,
-			Score:    score,
-			Reasons:  reasons,
-			CoverURL: store.BuildComicCoverURL(comic.ID),
-			Author:   comic.Author,
-			Genre:    comic.Genre,
-			Filename: comic.Filename,
-			Tags:     comic.Tags,
-		})
+		c := recommendationCandidate{ScoredComic: ScoredComic{
+			ID: f.ID, Filename: f.Filename, Title: f.Title, Author: f.Author,
+			Genre: f.Genre, Tags: f.Tags, CoverURL: f.CoverURL,
+		}}
+		if opts.WorkView {
+			c.Type, c.CoverAspectRatio = kind, f.CoverAspectRatio
+		}
+		c.previous = previous[f.ID]
+		c.progress = recommendationProgress(f.ReadingStatus, f.LastReadPage, f.PageCount, f.LastReadAt)
+		c.setReading(f.ReadingStatus, f.LastReadAt, f.TotalReadTime, f.IsFavorite, f.Rating)
+		c.setMetadata(f.LibraryID, f.Categories, f.ExternalRating, &f.ExternalRatingMax)
+		candidates = append(candidates, c)
 	}
-
-	// 使用 sort.Slice 替代冒泡排序，O(n²) → O(n log n)
-	sort.Slice(scored, func(i, j int) bool {
-		return scored[i].Score > scored[j].Score
-	})
-
-	if limit > 0 && len(scored) > limit {
-		scored = scored[:limit]
-	}
-	return scored, nil
+	return rankRecommendations(candidates, opts)
 }
 
 // GetSimilarComics returns comics similar to a given comic.
@@ -283,164 +294,220 @@ func GetSimilarComics(comicID string, limit int, filterLibraryIDs bool, libraryI
 // Internal
 // ============================================================
 
-type userProfile struct {
-	tagWeights    map[string]float64
-	genreWeights  map[string]float64
-	authorWeights map[string]float64
-	avgRating     float64
+type recommendationCandidate struct {
+	ScoredComic
+	library, author          string
+	genres, tags, categories []string
+	progress, engagement     float64
+	rank                     float64
+	previous                 bool
 }
 
-func buildUserProfile(comics []store.RecommendationComic) userProfile {
-	p := userProfile{
-		tagWeights:    map[string]float64{},
-		genreWeights:  map[string]float64{},
-		authorWeights: map[string]float64{},
+func recommendationProgress(status string, page, count int, at *string) float64 {
+	if status == "finished" || (at != nil && count > 0 && page >= count-1) {
+		return 1
+	}
+	if count <= 0 || page <= 0 {
+		return 0
+	}
+	return min(1, float64(page)/float64(count))
+}
+
+func (c *recommendationCandidate) setReading(status string, at *string, seconds int, favorite bool, rating *int) {
+	if status == "finished" {
+		c.progress = 1
+	}
+	c.engagement = 3*c.progress + min(5, float64(seconds)/600)
+	if favorite {
+		c.engagement += 4
+	}
+	if at != nil {
+		if last, err := time.Parse(time.RFC3339Nano, *at); err == nil {
+			age := time.Since(last)
+			if age < 7*24*time.Hour {
+				c.engagement += 2
+			}
+			if age < 24*time.Hour {
+				c.Score -= 10
+			} else if age < 3*24*time.Hour {
+				c.Score -= 5
+			}
+		}
+	}
+	if rating != nil {
+		c.engagement += 2 * float64(*rating-3)
+		if *rating >= 4 {
+			c.Score += 4
+			c.Reasons = append(c.Reasons, "highly_rated")
+		} else if *rating <= 2 {
+			c.Score -= 8
+		}
+	}
+	// Long series contribute at most one bounded vote, not one per volume.
+	c.engagement = max(0, min(10, c.engagement))
+	if c.progress >= 0.9 {
+		c.Score -= 8
+	} else if c.progress == 0 && at == nil && seconds == 0 && status != "reading" {
+		c.Score += 6
+		c.Reasons = append(c.Reasons, "unread")
+	}
+}
+
+func (c *recommendationCandidate) setMetadata(library string, categories []store.ComicCategoryInfo, rating, scale *float64) {
+	c.library = library
+	c.author = strings.ToLower(strings.TrimSpace(c.Author))
+	c.genres = uniqueNonEmptyStrings(strings.FieldsFunc(strings.ToLower(c.Genre), func(r rune) bool {
+		return strings.ContainsRune(",，、/;；|", r)
+	}))
+	for _, tag := range c.Tags {
+		c.tags = append(c.tags, strings.ToLower(tag.Name))
+	}
+	c.tags = uniqueNonEmptyStrings(c.tags)
+	for _, category := range categories {
+		c.categories = append(c.categories, strings.ToLower(firstNonEmpty(category.Slug, category.Name)))
+	}
+	c.categories = uniqueNonEmptyStrings(c.categories)
+	// Light cold-start signals. Unknown page counts and sparse metadata do not
+	// disqualify a title. Never compare ratings on different scales directly.
+	if c.author != "" {
+		c.Score++
+	}
+	if len(c.tags)+len(c.genres)+len(c.categories) > 0 {
+		c.Score += 2
+	}
+	if rating != nil && scale != nil && *scale > 0 && *rating >= 0 && *rating <= *scale {
+		quality := *rating / *scale
+		c.Score += 6 * quality
+		if quality >= 0.8 && (len(c.Reasons) == 0 || c.Reasons[0] != "highly_rated") {
+			c.Reasons = append(c.Reasons, "highly_rated")
+		}
+	}
+}
+
+type recommendationWeights map[string]float64
+
+func (weights recommendationWeights) add(keys []string, vote float64) {
+	for _, key := range keys {
+		if key != "" {
+			weights[key] += vote
+		}
+	}
+}
+
+func (c *recommendationCandidate) match(weights recommendationWeights, keys []string, reason string, ceiling float64) {
+	var total float64
+	for _, key := range keys {
+		// A work is not evidence of a preference for itself.
+		total += max(0, weights[key]-c.engagement)
+	}
+	if total > 0 {
+		c.Score += ceiling * total / (total + 6)
+		c.Reasons = append(c.Reasons, reason)
+	}
+}
+
+func rankRecommendations(candidates []recommendationCandidate, opts RecommendationOptions) []ScoredComic {
+	authors, genres := recommendationWeights{}, recommendationWeights{}
+	tags, categories := recommendationWeights{}, recommendationWeights{}
+	for i := range candidates {
+		c := &candidates[i]
+		if c.engagement > 0 {
+			authors.add([]string{c.author}, c.engagement)
+			genres.add(c.genres, c.engagement)
+			tags.add(c.tags, c.engagement)
+			categories.add(c.categories, c.engagement)
+		}
 	}
 
-	var totalRating float64
-	var ratedCount int
-
-	for _, c := range comics {
-		engagement := calculateEngagement(c)
-		if engagement <= 0 {
-			continue
+	var rng *rand.Rand
+	if opts.Seed != 0 {
+		rng = rand.New(rand.NewSource(opts.Seed))
+	}
+	pool := make([]*recommendationCandidate, 0, len(candidates))
+	for i := range candidates {
+		c := &candidates[i]
+		if opts.ExcludeRead && c.progress >= 0.9 {
+			continue // still part of the profile above
 		}
-
-		for _, t := range c.Tags {
-			p.tagWeights[t.Name] += engagement
+		baseReasons := c.Reasons
+		c.Reasons = []string{}
+		c.match(tags, c.tags, "tag_match", 24)
+		c.match(genres, c.genres, "genre_match", 18)
+		c.match(authors, []string{c.author}, "same_author", 20)
+		c.match(categories, c.categories, "same_category", 8)
+		c.Reasons = append(c.Reasons, baseReasons...)
+		c.Score = math.Max(0, c.Score)
+		c.rank = c.Score
+		if rng != nil {
+			// Explore even on a cold shelf full of ties or zero scores. Keep
+			// the reported relevance score independent of the random draw.
+			c.rank += (6 + c.Score*0.25) * rng.Float64()
 		}
+		pool = append(pool, c)
+	}
+	sort.Slice(pool, func(i, j int) bool {
+		a, b := pool[i], pool[j]
+		if a.previous != b.previous {
+			return !a.previous
+		}
+		if a.rank != b.rank {
+			return a.rank > b.rank
+		}
+		return a.ID < b.ID
+	})
 
-		if c.Genre != "" {
-			for _, g := range strings.Split(c.Genre, ",") {
-				g = strings.TrimSpace(g)
-				if g != "" {
-					p.genreWeights[g] += engagement
+	limit := opts.Limit
+	if limit <= 0 || limit > len(pool) {
+		limit = len(pool)
+	}
+	result := make([]ScoredComic, 0, limit)
+	usedAuthors, usedGenres, usedLibraries := map[string]int{}, map[string]int{}, map[string]int{}
+	for len(result) < limit {
+		best := 0
+		if opts.WorkView {
+			// Rerank within the fresh tier first. Reuse previous titles only
+			// after exhausting alternatives, even for very skewed profiles.
+			bestRank := math.Inf(-1)
+			for i, c := range pool {
+				if c.previous != pool[0].previous || c.rank <= bestRank {
+					break
+				}
+				rank := c.rank - float64(8*usedAuthors[c.author]+min(4, usedLibraries[c.library]))
+				if len(c.genres) > 0 {
+					rank -= float64(2 * min(4, usedGenres[c.genres[0]]))
+				}
+				if rank > bestRank {
+					best, bestRank = i, rank
 				}
 			}
 		}
-
-		if c.Author != "" {
-			p.authorWeights[c.Author] += engagement
+		c := pool[best]
+		if c.author != "" {
+			usedAuthors[c.author]++
 		}
-
-		if c.Rating != nil {
-			totalRating += float64(*c.Rating)
-			ratedCount++
+		if len(c.genres) > 0 {
+			usedGenres[c.genres[0]]++
 		}
-	}
-
-	if ratedCount > 0 {
-		p.avgRating = totalRating / float64(ratedCount)
-	} else {
-		p.avgRating = 3
-	}
-	return p
-}
-
-func calculateEngagement(c store.RecommendationComic) float64 {
-	var score float64
-
-	readTime := c.TotalReadTime
-	if readTime > 0 {
-		score += math.Min(float64(readTime)/600, 5)
-	}
-
-	if c.PageCount > 0 && c.LastReadPage > 0 {
-		progress := float64(c.LastReadPage) / float64(c.PageCount)
-		score += progress * 3
-	}
-
-	if c.Rating != nil {
-		score += (float64(*c.Rating) - 2.5) * 2
-	}
-
-	if c.IsFavorite {
-		score += 3
-	}
-
-	if c.LastReadAt != nil {
-		daysSince := time.Since(*c.LastReadAt).Hours() / 24
-		if daysSince < 7 {
-			score += 2
-		} else if daysSince < 30 {
-			score += 1
+		usedLibraries[c.library]++
+		if c.CoverURL == "" {
+			c.CoverURL = store.BuildComicCoverURL(c.ID)
 		}
+		result = append(result, c.ScoredComic)
+		// Keep the remainder ordered without shifting the whole catalog.
+		copy(pool[1:], pool[:best])
+		pool = pool[1:]
 	}
-
-	return score
-}
-
-func calculateRecommendationScore(c store.RecommendationComic, profile userProfile) (float64, []string) {
-	var score float64
-	var reasons []string
-
-	// Tag match
-	var tagScore float64
-	for _, t := range c.Tags {
-		tagScore += profile.tagWeights[t.Name]
-	}
-	if tagScore > 0 {
-		normalized := math.Min(tagScore/10, 30)
-		score += normalized
-		if normalized > 5 {
-			reasons = append(reasons, "tag_match")
-		}
-	}
-
-	// Genre match
-	if c.Genre != "" {
-		var genreScore float64
-		for _, g := range strings.Split(c.Genre, ",") {
-			g = strings.TrimSpace(g)
-			genreScore += profile.genreWeights[g]
-		}
-		if genreScore > 0 {
-			normalized := math.Min(genreScore/10, 25)
-			score += normalized
-			if normalized > 5 {
-				reasons = append(reasons, "genre_match")
+	// If the entire shelf fits, a draw can only reorder it. Do not show an
+	// identical ordered batch on a shuffle when at least two titles exist.
+	if opts.WorkView && opts.Seed != 0 && len(result) > 1 && len(result) == len(opts.PreviousIDs) {
+		for i, c := range result {
+			if opts.PreviousIDs[i] != c.ID && opts.PreviousIDs[i] != c.WorkID {
+				return result
 			}
 		}
+		result[0], result[1] = result[1], result[0]
 	}
-
-	// Author match
-	if c.Author != "" {
-		if w := profile.authorWeights[c.Author]; w > 0 {
-			normalized := math.Min(w/5, 20)
-			score += normalized
-			reasons = append(reasons, "same_author")
-		}
-	}
-
-	// Rating prediction
-	if c.Rating != nil && float64(*c.Rating) >= profile.avgRating {
-		score += (float64(*c.Rating) - profile.avgRating) * 3
-		reasons = append(reasons, "highly_rated")
-	}
-
-	// Unread bonus
-	if c.LastReadPage == 0 && c.PageCount > 0 {
-		score += 5
-		reasons = append(reasons, "unread")
-	}
-
-	// Recency penalty
-	if c.LastReadAt != nil {
-		daysSince := time.Since(*c.LastReadAt).Hours() / 24
-		if daysSince < 1 {
-			score -= 10
-		} else if daysSince < 3 {
-			score -= 5
-		}
-	}
-
-	if score < 0 {
-		score = 0
-	}
-	if reasons == nil {
-		reasons = []string{}
-	}
-	return score, reasons
+	return result
 }
 
 // IsNovelFilename 判断文件名是否为小说格式

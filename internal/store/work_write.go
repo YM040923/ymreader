@@ -24,7 +24,7 @@ type WorkOrderUpdate struct {
 }
 
 func ReplaceWorkTags(seriesID string, comicIDs, tagNames []string) error {
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func ReplaceWorkTags(seriesID string, comicIDs, tagNames []string) error {
 }
 
 func AddWorkTags(seriesIDs, comicIDs, tagNames []string) error {
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func RemoveWorkTags(seriesIDs, comicIDs, tagNames []string) error {
 	if len(comicIDs) == 0 || len(tagNames) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -125,7 +125,7 @@ func RemoveWorkTags(seriesIDs, comicIDs, tagNames []string) error {
 }
 
 func ReplaceWorkCategories(comicIDs, slugs []string) error {
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -187,20 +187,33 @@ func UpdateWorkMetadata(hostType, hostID string, update WorkMetadataUpdate) erro
 }
 
 func GetComicWorkStatuses(comicIDs []string) (map[string]string, error) {
-	result := make(map[string]string)
 	if len(comicIDs) == 0 || !workColumnExists("Comic", "status") {
-		return result, nil
+		return map[string]string{}, nil
 	}
-	for _, comicID := range uniqueWorkIDs(comicIDs) {
-		var status string
-		err := db.QueryRow(`SELECT "status" FROM "Comic" WHERE "id" = ?`, comicID).Scan(&status)
-		if err == sql.ErrNoRows {
-			continue
-		}
+	return queryWorkValues[string](comicIDs, `SELECT "id", "status" FROM "Comic" WHERE "id" IN `)
+}
+
+func queryWorkValues[T string | int](ids []string, query string) (map[string]T, error) {
+	result := make(map[string]T)
+	ids = uniqueWorkIDs(ids)
+	for start := 0; start < len(ids); start += batchSize {
+		batch := ids[start:min(start+batchSize, len(ids))]
+		rows, err := db.Query(query+`(`+placeholders(len(batch))+`)`, anyStrings(batch)...)
 		if err != nil {
 			return nil, err
 		}
-		result[comicID] = status
+		for rows.Next() {
+			var id string
+			var value T
+			if err := rows.Scan(&id, &value); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[id] = value
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -252,7 +265,7 @@ func UpdateWorkCover(hostType, hostID, coverComicID, coverURL string, aspectRati
 		return UpdateLogicalWorkCover(hostID, update)
 	}
 	if hostType == "series" {
-		tx, err := db.Begin()
+		tx, err := writeDB.Begin()
 		if err != nil {
 			return err
 		}
@@ -266,6 +279,9 @@ func UpdateWorkCover(hostType, hostID, coverComicID, coverURL string, aspectRati
 		if coverComicID != "" {
 			sets = append(sets, `"coverComicId" = ?`)
 			args = append(args, coverComicID)
+			if coverURL == "" {
+				sets = append(sets, `"coverUrl" = ''`)
+			}
 		}
 		if aspectRatio > 0 {
 			sets = append(sets, `"coverAspectRatio" = ?`)
@@ -287,12 +303,8 @@ func UpdateWorkCover(hostType, hostID, coverComicID, coverURL string, aspectRati
 	return UpdateComicFields(hostID, fields)
 }
 
-func DeleteWorkComics(comicIDs []string) (int64, error) {
-	return BatchDeleteComics(uniqueWorkIDs(comicIDs))
-}
-
 func ReorderWorkHosts(orders []WorkOrderUpdate) error {
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
@@ -313,22 +325,10 @@ func ReorderWorkHosts(orders []WorkOrderUpdate) error {
 }
 
 func GetWorkSortOrders(workIDs []string) (map[string]int, error) {
-	result := make(map[string]int)
 	if len(workIDs) == 0 || !workTableExists("WorkPreference") {
-		return result, nil
+		return map[string]int{}, nil
 	}
-	for _, workID := range uniqueWorkIDs(workIDs) {
-		var order int
-		err := db.QueryRow(`SELECT "sortOrder" FROM "WorkPreference" WHERE "workId" = ?`, workID).Scan(&order)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		result[workID] = order
-	}
-	return result, nil
+	return queryWorkValues[int](workIDs, `SELECT "workId", "sortOrder" FROM "WorkPreference" WHERE "workId" IN `)
 }
 
 func ensureTagIDsTx(tx *sql.Tx, names []string) ([]int64, error) {

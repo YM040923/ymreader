@@ -1,93 +1,81 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
-import { ReaderOptions, defaultReaderOptions } from "@/types/reader";
+import { useCallback, useMemo } from "react";
+import { type ReaderOptions, defaultReaderOptions } from "@/types/reader";
 import {
-  READER_OPTIONS_BY_WORK_KEY,
-  resolveReaderOptions,
-  splitReaderOptionsUpdate,
+  READER_OPTIONS_BY_WORK_KEY, resolveReaderOptions, splitReaderOptionsUpdate,
 } from "@/lib/reader-options-storage";
+import { useReaderPreferences } from "./useReaderSync";
 
-const STORAGE_KEY = "reader-options";
-
-function readStoredJSON(key: string): unknown {
-  const stored = localStorage.getItem(key);
-  return stored ? JSON.parse(stored) : undefined;
+function stored(key: string) {
+  return JSON.parse(localStorage.getItem(key) || "{}") ?? {};
 }
 
-/**
- * 管理阅读器选项。
- * 无 scope 时读写全局默认值；有 scope 时，阅读布局字段按作品覆盖保存。
- */
-export function useReaderOptions(scopeId?: string) {
-  const [options, setOptions] = useState<ReaderOptions>(defaultReaderOptions);
-  const scopeToken = scopeId ?? "__global__";
-  const [hydratedScope, setHydratedScope] = useState<string | null>(null);
+function encode(partial: Partial<ReaderOptions>) {
+  const { mode, direction, infiniteScroll, ...fields } = partial;
+  const result: Record<string, unknown> = { ...fields };
+  if (mode || infiniteScroll !== undefined) {
+    result.webMode = mode === "strip" ? mode : infiniteScroll ? "webtoon" : mode ?? "single";
+  }
+  if (direction) result.webDirection = direction;
+  return result;
+}
 
-  useEffect(() => {
-    try {
-      setOptions(resolveReaderOptions(
-        defaultReaderOptions,
-        readStoredJSON(STORAGE_KEY),
-        readStoredJSON(READER_OPTIONS_BY_WORK_KEY),
-        scopeId,
-      ));
-    } catch {
-      setOptions(defaultReaderOptions);
+function decode(values: Record<string, unknown>): Partial<ReaderOptions> {
+  const result: Partial<ReaderOptions> = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (!Object.prototype.hasOwnProperty.call(defaultReaderOptions, key)) continue;
+    if (key === "detailCoverMode" && value !== "flat" && value !== "floating") continue;
+    if (key === "imageFilterPreset" ? typeof value === "string" :
+        typeof value === typeof defaultReaderOptions[key as keyof ReaderOptions]) {
+      Object.assign(result, { [key]: value });
     }
-    setHydratedScope(scopeToken);
-  }, [scopeId, scopeToken]);
+  }
+  const mode = values.webMode ?? values.appMode;
+  const dir = values.webDirection ?? values.appDirection;
+  if (mode === "webtoon" || mode === "strip" || mode === "single" || mode === "double") {
+    result.mode = mode;
+    result.infiniteScroll = mode === "webtoon";
+  }
+  if (dir === "ttb" || dir === "rtl" || dir === "ltr") result.direction = dir;
+  return result;
+}
 
+export function useReaderOptions(scopeId = "", libraryId = "") {
+  const global = useReaderPreferences("comic", "global", () => encode(stored("reader-options")));
+  const library = useReaderPreferences("comic", libraryId ? `library:${libraryId}` : "", () => ({}));
+  const scoped = useReaderPreferences("comic", scopeId, () =>
+    encode(splitReaderOptionsUpdate(stored(READER_OPTIONS_BY_WORK_KEY)[scopeId] ?? {}).scoped));
+  const inherited = useMemo(() => ({
+    ...defaultReaderOptions, ...decode(global.values), ...decode(library.values),
+  }), [global.values, library.values]);
+  const options = useMemo(() => resolveReaderOptions(inherited, {}, {
+    [scopeId]: decode(scoped.values),
+  }, scopeId), [inherited, scopeId, scoped.values]);
+  const updateGlobal = global.update;
+  const updateScoped = scoped.update;
   const updateOptions = useCallback((partial: Partial<ReaderOptions>) => {
-    setOptions((prev) => {
-      const next = { ...prev, ...partial };
-      try {
-        if (!scopeId) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-          return next;
-        }
-
-        const { scoped, global } = splitReaderOptionsUpdate(partial);
-
-        if (Object.keys(global).length > 0) {
-          const storedGlobal = readStoredJSON(STORAGE_KEY);
-          const globalBase =
-            typeof storedGlobal === "object" && storedGlobal !== null
-              ? storedGlobal
-              : {};
-          localStorage.setItem(
-            STORAGE_KEY,
-            JSON.stringify({ ...defaultReaderOptions, ...globalBase, ...global }),
-          );
-        }
-
-        if (Object.keys(scoped).length > 0) {
-          const storedMap = readStoredJSON(READER_OPTIONS_BY_WORK_KEY);
-          const scopedMap =
-            typeof storedMap === "object" && storedMap !== null
-              ? storedMap as Record<string, Partial<ReaderOptions>>
-              : {};
-          localStorage.setItem(
-            READER_OPTIONS_BY_WORK_KEY,
-            JSON.stringify({
-              ...scopedMap,
-              [scopeId]: {
-                ...(scopedMap[scopeId] || {}),
-                ...scoped,
-              },
-            }),
-          );
-        }
-      } catch {
-        // localStorage 不可用时仍保留当前会话内的设置。
-      }
-      return next;
-    });
-  }, [scopeId]);
-
+    if (!scopeId) {
+      updateGlobal(encode(partial));
+      return;
+    }
+    const parts = splitReaderOptionsUpdate(partial);
+    updateGlobal(encode(parts.global));
+    updateScoped(encode(parts.scoped));
+  }, [scopeId, updateGlobal, updateScoped]);
+  // Never clear the global channel: it also owns detail preferences and app-only keys.
+  // Encode webMode/webDirection explicitly rather than falling back to the app's values.
+  const resetReader = useCallback(() => {
+    const { mode, direction, continuousReading, readerBackground, fitMode, containerWidth,
+      pageFlipEffect, progressTracking, defaultOverlay, showTranslate, showAIChat } = defaultReaderOptions;
+    updateGlobal(encode({ mode, direction, continuousReading, readerBackground, fitMode, containerWidth,
+      pageFlipEffect, progressTracking, defaultOverlay, showTranslate, showAIChat }));
+  }, [updateGlobal]);
   return {
-    options,
-    updateOptions,
-    loaded: hydratedScope === scopeToken,
+    options, inherited, updateOptions,
+    loaded: global.ready && library.ready && scoped.ready,
+    error: global.error || library.error || scoped.error,
+    hasOverride: Object.keys(scoped.values).length > 0,
+    reset: scopeId ? scoped.reset : resetReader,
   };
 }

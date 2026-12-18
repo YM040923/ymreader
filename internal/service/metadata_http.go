@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const maxRetries429 = 3
+
 func retryAfterFromHeader(resp *http.Response, fallback time.Duration) time.Duration {
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {

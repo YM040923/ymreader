@@ -1,9 +1,43 @@
-import type { NovelBookmark } from "./text-reader-types";
+import type { NovelBookmark, TextHighlight } from "./text-reader-types";
 
-const clampPositionRatio = (value: unknown): number => {
+export const clampPositionRatio = (value: unknown): number => {
   const ratio = typeof value === "number" && Number.isFinite(value) ? value : 0;
   return Math.min(1, Math.max(0, ratio));
 };
+
+export function normalizeNovelHighlights(value: unknown): TextHighlight[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item, index) => {
+    if (!item || typeof item.text !== "string" || !item.text.trim()) return [];
+    const chapterIndex = Number(item.chapterIndex);
+    if (!Number.isInteger(chapterIndex) || chapterIndex < 0) return [];
+    const timestamp = Number(item.timestamp);
+    return [{
+      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `legacy-hl-${chapterIndex}-${timestamp || 0}-${index}`,
+      chapterIndex,
+      text: item.text,
+      note: typeof item.note === "string" ? item.note : undefined,
+      color: typeof item.color === "string" ? item.color : "#fbbf24",
+      timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now(),
+    }];
+  });
+}
+
+export async function loadLegacyMarks<T>(
+  key: string,
+  normalize: (raw: unknown) => T[],
+  backup: (key: string, fallback: unknown) => Promise<unknown>,
+  fallbackIfEmpty = false,
+): Promise<T[]> {
+  try {
+    const stored = localStorage.getItem(key);
+    if (stored !== null) {
+      const items = normalize(JSON.parse(stored));
+      if (items.length || !fallbackIfEmpty) return items;
+    }
+  } catch { /* 本地不可用或 JSON 损坏时读取旧备份 */ }
+  return normalize(await backup(key, []));
+}
 
 const createBookmarkID = (): string => {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {

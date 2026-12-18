@@ -16,16 +16,18 @@ import (
 type StatsHandler struct{}
 
 type readingActivityRequest struct {
-	ClientSessionID string `json:"clientSessionId"`
-	Page            int    `json:"page"`
-	TotalPages      int    `json:"totalPages"`
-	ActiveSeconds   int    `json:"activeSeconds"`
-	Sequence        int    `json:"sequence"`
-	Finalize        bool   `json:"finalize"`
-	TrackProgress   *bool  `json:"trackProgress"`
-	WorkID          string `json:"workId"`
-	UnitID          string `json:"unitId"`
-	RelativePage    int    `json:"relativePage"`
+	ClientSessionID string   `json:"clientSessionId"`
+	Page            int      `json:"page"`
+	TotalPages      int      `json:"totalPages"`
+	ActiveSeconds   int      `json:"activeSeconds"`
+	Sequence        int      `json:"sequence"`
+	Finalize        bool     `json:"finalize"`
+	TrackProgress   *bool    `json:"trackProgress"`
+	WorkID          string   `json:"workId"`
+	UnitID          string   `json:"unitId"`
+	RelativePage    int      `json:"relativePage"`
+	PositionRatio   *float64 `json:"positionRatio"`
+	ReplayAtMs      *int64   `json:"replayAtMs"`
 }
 
 // NewStatsHandler creates a new StatsHandler.
@@ -37,7 +39,8 @@ func NewStatsHandler() *StatsHandler {
 func (h *StatsHandler) RecordActivity(c *gin.Context) {
 	comicID := c.Param("id")
 	var body readingActivityRequest
-	if err := c.ShouldBindJSON(&body); err != nil || body.ClientSessionID == "" || len(body.ClientSessionID) > 128 || body.Sequence <= 0 || body.ActiveSeconds < 0 {
+	if err := c.ShouldBindJSON(&body); err != nil || body.ClientSessionID == "" || len(body.ClientSessionID) > 128 || body.Sequence <= 0 || body.ActiveSeconds < 0 ||
+		(body.PositionRatio != nil && (*body.PositionRatio < 0 || *body.PositionRatio > 1 || body.Page < 0)) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid reading activity"})
 		return
 	}
@@ -52,14 +55,15 @@ func (h *StatsHandler) RecordActivity(c *gin.Context) {
 	input := store.ReadingActivityInput{
 		ComicID: comicID, UserID: getUserID(c), ClientSessionID: body.ClientSessionID,
 		Page: body.Page, TotalPages: body.TotalPages, ActiveSeconds: body.ActiveSeconds,
-		Sequence: body.Sequence, Finalize: body.Finalize, TrackProgress: trackProgress,
+		Sequence: body.Sequence, Finalize: body.Finalize, TrackProgress: trackProgress, PositionRatio: body.PositionRatio,
+		ReplayAtMs: body.ReplayAtMs,
 	}
 	if body.WorkID != "" || body.UnitID != "" {
 		if body.WorkID == "" || body.UnitID == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "workId and unitId must be provided together"})
 			return
 		}
-		catalog, err := NewWorkHandler().loadWorkCatalog(c)
+		catalog, err := NewWorkHandler().readCatalog(c, &store.WorkShelfQuery{WorkID: body.WorkID, Limit: 1})
 		if err != nil {
 			writeWorkReadError(c, err)
 			return
@@ -106,7 +110,7 @@ func (h *StatsHandler) RecordActivity(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to record reading activity"})
 		return
 	}
-	response := gin.H{"success": true, "page": result.Page, "totalPages": result.TotalPages}
+	response := gin.H{"success": true, "page": result.Page, "totalPages": result.TotalPages, "positionAccepted": result.PositionAccepted}
 	if result.WorkProgress != nil {
 		response["progress"] = result.WorkProgress
 	}
@@ -336,7 +340,7 @@ func (h *StatsHandler) getWorkReadingAnalytics(c *gin.Context) (*service.WorkRea
 }
 
 func (h *StatsHandler) getWorkReadingInputs(c *gin.Context) ([]service.Work, []store.ComicListItem, []store.ReadingSessionRecord, error) {
-	works, err := NewWorkHandler().loadWorks(c, false)
+	works, err := NewWorkHandler().loadWorks(c)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -366,12 +370,13 @@ func (h *StatsHandler) getWorkReadingInputs(c *gin.Context) ([]service.Work, []s
 // GET /api/stats/files — 文件统计
 func (h *StatsHandler) GetFileStats(c *gin.Context) {
 	if !strings.EqualFold(c.Query("scope"), "physical") {
-		works, err := NewWorkHandler().loadWorks(c, false)
+		catalog, err := NewWorkHandler().loadWorkCatalog(c)
 		if err != nil {
 			writeWorkReadError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, service.BuildWorkFileStats(works))
+		catalog.fileStatsOnce.Do(func() { catalog.fileStats = service.BuildWorkFileStats(catalog.Works) })
+		c.JSON(http.StatusOK, catalog.fileStats)
 		return
 	}
 	stats, err := store.GetFileStats()
@@ -385,12 +390,13 @@ func (h *StatsHandler) GetFileStats(c *gin.Context) {
 // GET /api/stats/folder-tree — 文件夹树形统计
 func (h *StatsHandler) GetFolderTreeStats(c *gin.Context) {
 	if !strings.EqualFold(c.Query("scope"), "physical") {
-		works, err := NewWorkHandler().loadWorks(c, false)
+		catalog, err := NewWorkHandler().loadWorkCatalog(c)
 		if err != nil {
 			writeWorkReadError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, service.BuildWorkFolderTree(works))
+		catalog.folderOnce.Do(func() { catalog.folders = service.BuildWorkFolderTree(catalog.Works) })
+		c.JSON(http.StatusOK, catalog.folders)
 		return
 	}
 	tree, err := store.GetFolderTreeStats()

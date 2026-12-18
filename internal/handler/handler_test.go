@@ -22,7 +22,7 @@ func init() {
 }
 
 // setupTestRouter creates a test router with a temporary database.
-func setupTestRouter(t *testing.T) *gin.Engine {
+func setupTestRouter(t testing.TB) *gin.Engine {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -41,7 +41,7 @@ func setupTestRouter(t *testing.T) *gin.Engine {
 }
 
 // registerAndLogin registers an admin user and returns the session cookie.
-func registerAndLogin(t *testing.T, r *gin.Engine) string {
+func registerAndLogin(t testing.TB, r *gin.Engine) string {
 	t.Helper()
 
 	// Register
@@ -123,6 +123,12 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if _, ok := resp["uptime"]; !ok {
 		t.Error("Expected 'uptime' field in response")
+	}
+	if seconds, ok := resp["uptimeSeconds"].(float64); !ok || seconds < 0 || seconds != float64(int64(seconds)) {
+		t.Errorf("Expected whole uptime seconds, got %v", resp["uptimeSeconds"])
+	}
+	if resp["buildTime"] != AppBuildTime {
+		t.Errorf("Expected build time %q, got %v", AppBuildTime, resp["buildTime"])
 	}
 	if _, ok := resp["runtime"]; !ok {
 		t.Error("Expected 'runtime' field in response")
@@ -1024,11 +1030,17 @@ func TestDataQAHandler_Issues_AdminOK(t *testing.T) {
 		t.Errorf("Expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 
-	var resp map[string]interface{}
+	var resp struct {
+		Issues  []json.RawMessage `json:"issues"`
+		Summary *struct {
+			TotalIssues int `json:"totalIssues"`
+			Info        int `json:"info"`
+		} `json:"summary"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("Failed to parse response: %v", err)
 	}
-	if _, ok := resp["issues"]; !ok {
-		t.Error("Expected 'issues' field")
+	if resp.Issues == nil || resp.Summary == nil || resp.Summary.TotalIssues+resp.Summary.Info != len(resp.Issues) {
+		t.Errorf("Inconsistent issue summary: %+v for %d rows", resp.Summary, len(resp.Issues))
 	}
 }

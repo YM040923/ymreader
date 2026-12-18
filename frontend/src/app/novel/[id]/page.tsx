@@ -1,8 +1,13 @@
 "use client";
 
-import { apiPath } from "@/lib/base-path";
-import { useState, useEffect, useCallback, useRef } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useAuth } from "@/lib/auth-context";
+import { useReaderPreferences } from "@/hooks/useReaderSync";
+import { novelPreferences, readLegacyNovelPreferences } from "@/components/reader/novel-preferences";
+import { clampPositionRatio } from "@/components/reader/novel-bookmarks";
+import { initialNovelPosition } from "@/components/reader/novel-position";
+import type { NovelPosition } from "@/components/reader/text-reader-types";
 import {
   useComicPages,
   useComicDetail,
@@ -14,20 +19,27 @@ import {
 } from "@/hooks/useComics";
 import TextReaderView from "@/components/reader/TextReaderView";
 import NovelToolbar from "@/components/reader/NovelToolbar";
+import { RelatedEditions } from "@/components/EditionPicker";
 import { Heart, Star, Tag, X, Plus, Trash2 } from "lucide-react";
 import { useTranslation, useLocale } from "@/lib/i18n";
 import ForbiddenPage from "@/components/ForbiddenPage";
 import { calculateReadingProgress } from "@/lib/progress";
 import { useTheme } from "@/lib/theme-context";
-import type { ReaderTheme } from "@/components/reader/ReaderToolbar";
+
 import AIChatPanel from "@/components/reader/AIChatPanel";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { useReadingActivity } from "@/hooks/useReadingActivity";
 
 export default function NovelReaderPage() {
-  const params = useParams();
+  const comicId = useParams().id as string;
+  const { user } = useAuth();
+  const params = useSearchParams();
+  const chapter = params.get("chapter") ?? params.get("page");
+  return <NovelSession key={JSON.stringify([user?.id, comicId, chapter])} comicId={comicId} chapter={chapter} />;
+}
+
+function NovelSession({ comicId, chapter }: { comicId: string; chapter: string | null }) {
   const router = useRouter();
-  const comicId = params.id as string;
   const t = useTranslation();
   const { locale } = useLocale();
   const { aiConfigured } = useAIStatus();
@@ -42,35 +54,41 @@ export default function NovelReaderPage() {
   } = useComicPages(comicId);
 
   // Comic detail from DB
-  const { comic: comicDetail, refetch: refetchDetail } =
-    useComicDetail(comicId);
-
+  const { comic: comicDetail, loading: detailLoading, refetch: refetchDetail } = useComicDetail(comicId);
+  const { values, ready, update, error: preferenceError } = useReaderPreferences("novel", "global", readLegacyNovelPreferences);
+  const { theme: globalTheme } = useTheme();
+  const preferences = useMemo(() => novelPreferences(values, globalTheme === "light" ? "day" : "night"), [values, globalTheme]);
+  const readerTheme = preferences.theme;
   const title = apiTitle || comicDetail?.title || t.reader.unknownComic;
-  const isLoading = apiLoading;
   const totalChapters = apiChapters.length;
 
   // 如果后端检测到不是小说（如图片为主的 MOBI/AZW3），自动重定向到漫画阅读器
   useEffect(() => {
-    if (!apiLoading && !isNovel) {
+    if (!apiLoading && !apiError && !isNovel) {
       router.replace(`/reader/${comicId}`);
     }
-  }, [apiLoading, isNovel, comicId, router]);
+  }, [apiLoading, apiError, isNovel, comicId, router]);
 
   // State
-  const [currentPage, setCurrentPage] = useState(0);
+  // target 只在导航时替换，滚动只更新 confirmed；异步回调必须属于最新一次跳转。
+  const [target, setTarget] = useState<NovelPosition | null>(null);
+  const activeTarget = useRef<NovelPosition | null>(null);
+  const [confirmed, setConfirmed] = useState<NovelPosition | null>(null);
+  const currentPage = target?.chapterIndex ?? 0;
+  const isLoading = apiLoading || (!apiError && totalChapters > 0 && (!target || (!ready && !preferenceError)));
+  const handlePositionChange = useCallback((source: NovelPosition, ratio: number) => {
+    if (source !== activeTarget.current) return;
+    const positionRatio = clampPositionRatio(ratio);
+    setConfirmed(prev => prev?.chapterIndex === source.chapterIndex && prev.positionRatio === positionRatio
+      ? prev : { chapterIndex: source.chapterIndex, positionRatio });
+  }, []);
   const [toolbarVisible, setToolbarVisible] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showInfoPanel, setShowInfoPanel] = useState(false);
   const [newTag, setNewTag] = useState("");
   const [isFavorite, setIsFavorite] = useState(false);
   const [rating, setRating] = useState<number>(0);
-  const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => {
-    if (typeof window !== "undefined") {
-      return (localStorage.getItem("novelReaderTheme") as ReaderTheme) || "night";
-    }
-    return "night";
-  });
-  const { theme: globalTheme } = useTheme();
+
   // 章节文本缓存（用于 AI Chat 上下文）
   const [currentChapterText, setCurrentChapterText] = useState("");
 
@@ -81,34 +99,11 @@ export default function NovelReaderPage() {
   const [isTTSPlaying, setIsTTSPlaying] = useState(false);
   const [isAutoScrolling, setIsAutoScrolling] = useState(false);
 
-  // Sync readerTheme with global theme（仅初始化时同步，之后用户可独立选择）
-  useEffect(() => {
-    const saved = localStorage.getItem("novelReaderTheme");
-    if (!saved) {
-      setReaderTheme(globalTheme === "light" ? "day" : "night");
-    }
-  }, [globalTheme]);
-
-  // 保存主题到 localStorage
-  useEffect(() => {
-    localStorage.setItem("novelReaderTheme", readerTheme);
-  }, [readerTheme]);
-
-  // 监听来自 TextReaderView 设置面板的主题切换事件
-  useEffect(() => {
-    const handleThemeChange = (e: Event) => {
-      const detail = (e as CustomEvent).detail as ReaderTheme;
-      if (detail) setReaderTheme(detail);
-    };
-    window.addEventListener('novel-theme-change', handleThemeChange);
-    return () => window.removeEventListener('novel-theme-change', handleThemeChange);
-  }, []);
-
-  const [activityReadyComicID, setActivityReadyComicID] = useState("");
   const { finish: finishReadingActivity } = useReadingActivity({
     comicId,
-    enabled: activityReadyComicID === comicId && totalChapters > 0,
-    page: currentPage,
+    enabled: !!comicDetail && !!confirmed && totalChapters > 0,
+    page: confirmed?.chapterIndex ?? currentPage,
+    positionRatio: confirmed?.positionRatio,
     totalPages: totalChapters,
   });
   const handleBack = useCallback(async () => {
@@ -116,35 +111,34 @@ export default function NovelReaderPage() {
     router.back("/books");
   }, [finishReadingActivity, router]);
 
-  // Restore reading progress when comic detail loads
+  const handlePageChange = useCallback((page: number, ratio = 0) => {
+    const next = {
+      chapterIndex: Math.max(0, Math.min(totalChapters - 1, page)),
+      positionRatio: clampPositionRatio(ratio),
+    };
+    activeTarget.current = next;
+    setTarget(next);
+  }, [totalChapters]);
+
   useEffect(() => {
-    if (comicDetail && totalChapters > 0) {
-      if (comicDetail.lastReadPage > 0 && comicDetail.lastReadPage < totalChapters) {
-        setCurrentPage(comicDetail.lastReadPage);
-      }
-      setIsFavorite(comicDetail.isFavorite);
-      setRating(comicDetail.rating || 0);
-      setActivityReadyComicID(comicId);
+    if (!comicDetail) return;
+    setIsFavorite(comicDetail.isFavorite);
+    setRating(comicDetail.rating || 0);
+  }, [comicDetail]);
+
+  // 详情重取不能覆盖阅读中的章节。章节规则重排只在目录替换时重新定位。
+  const previousChapters = useRef<typeof apiChapters | null>(null);
+  useEffect(() => {
+    if (apiLoading || !totalChapters || detailLoading || previousChapters.current === apiChapters) return;
+    previousChapters.current = apiChapters;
+    if (target) {
+      handlePageChange(currentPage, currentPage >= totalChapters ? 0 :
+        confirmed?.chapterIndex === currentPage ? confirmed.positionRatio : target.positionRatio);
+      return;
     }
-  }, [comicDetail, comicId, totalChapters]);
-
-  // 获取当前章节文本（用于 AI Chat 上下文）
-  useEffect(() => {
-    if (totalChapters === 0) return;
-    const chapter = apiChapters[currentPage];
-    if (!chapter) return;
-
-    fetch(apiPath(`/api/comics/${comicId}/chapter/${currentPage}`))
-      .then((res) => res.ok ? res.json() : null)
-      .then((data) => {
-        if (data?.content) {
-          // 简单 strip HTML tags
-          const text = data.content.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
-          setCurrentChapterText(text.length > 3000 ? text.slice(0, 3000) : text);
-        }
-      })
-      .catch(() => {});
-  }, [currentPage, totalChapters, comicId, apiChapters]);
+    const initial = initialNovelPosition(chapter, totalChapters, comicDetail);
+    handlePageChange(initial.chapterIndex, initial.positionRatio);
+  }, [apiChapters, apiLoading, chapter, comicDetail, confirmed, currentPage, detailLoading, handlePageChange, target, totalChapters]);
 
   // 监听 TTS 和自动翻页状态变化（从 TextReaderView 同步到工具栏）
   useEffect(() => {
@@ -176,7 +170,7 @@ export default function NovelReaderPage() {
   // Keyboard navigation (Escape, F, I)
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (showInfoPanel) return;
+      if (showInfoPanel || e.defaultPrevented || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if (e.key === "Escape") {
         if (isFullscreen) {
@@ -244,14 +238,6 @@ export default function NovelReaderPage() {
     setToolbarVisible((v) => !v);
   }, []);
 
-  const handlePageChange = useCallback(
-    (page: number) => {
-      const clamped = Math.max(0, Math.min(totalChapters - 1, page));
-      setCurrentPage(clamped);
-    },
-    [totalChapters]
-  );
-
   // Favorite toggle
   const handleToggleFavorite = async () => {
     const result = await toggleComicFavorite(comicId);
@@ -292,7 +278,7 @@ export default function NovelReaderPage() {
   if (isLoading) {
     return (
       <div className="flex h-screen items-center justify-center bg-black relative overflow-hidden">
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(59,130,246,0.04)_0%,transparent_70%)] pointer-events-none" />
+        <div className="absolute inset-0 bg-accent/5 pointer-events-none" />
         <div className="flex flex-col items-center gap-5">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-white/10 border-t-accent" />
           <p className="text-sm font-medium text-white/50">{t.reader.loading || "正在加载..."}</p>
@@ -357,10 +343,14 @@ export default function NovelReaderPage() {
       {/* Text Reader View */}
       <TextReaderView
         chapters={apiChapters}
-        currentPage={currentPage}
+        target={target!}
         onPageChange={handlePageChange}
+        onPositionChange={handlePositionChange}
+        onChapterText={setCurrentChapterText}
         onTapCenter={handleTapCenter}
-        readerTheme={readerTheme}
+        preferences={preferences}
+        updatePreferences={update}
+        preferenceError={preferenceError}
         externalShowTOC={showTOC}
         externalShowSettings={showSettingsPanel}
         onShowTOCChange={setShowTOC}
@@ -379,7 +369,7 @@ export default function NovelReaderPage() {
         onBack={() => { void handleBack(); }}
         onChapterChange={handlePageChange}
         onToggleFullscreen={toggleFullscreen}
-        onThemeChange={setReaderTheme}
+        onThemeChange={(theme) => update({ theme })}
         onShowInfo={() => setShowInfoPanel(true)}
         onShowTOC={() => setShowTOC(true)}
         onShowSettings={() => setShowSettingsPanel(true)}
@@ -436,6 +426,8 @@ export default function NovelReaderPage() {
             <h2 className="mb-4 sm:mb-6 pr-8 text-lg font-semibold text-white">
               {title}
             </h2>
+
+            <RelatedEditions comicId={comicId} beforeOpen={finishReadingActivity} />
 
             {/* Favorite */}
             <div className="mb-4 sm:mb-6">

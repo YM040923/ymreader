@@ -55,11 +55,14 @@ func (h *MetadataHandler) Search(c *gin.Context) {
 		return
 	}
 
-	results := service.SearchMetadata(query, sources, lang, contentType)
+	results, notice := service.ManualMetadataSearch(query, sources, lang, contentType)
 	if results == nil {
 		results = []service.ComicMetadata{}
 	}
-	c.JSON(200, gin.H{"results": results})
+	if c.Query("matchedOnly") == "1" && contentType == "comic" {
+		results = service.MatchingComicResults(query, results)
+	}
+	c.JSON(200, gin.H{"results": results, "notice": notice})
 }
 
 // POST /api/metadata/apply
@@ -96,38 +99,34 @@ func (h *MetadataHandler) Apply(c *gin.Context) {
 		}
 	}
 
-	comic, err := service.ApplyMetadata(body.ComicID, body.Metadata, body.Lang, body.Overwrite, service.ApplyOption{SkipCover: body.SkipCover})
-	if err != nil {
+	overwrite := body.Overwrite && body.Metadata.ManualReplacementAllowed()
+	comic, err := service.ApplyMetadata(body.ComicID, body.Metadata, body.Lang, overwrite, service.ApplyOption{SkipCover: body.SkipCover})
+	status := service.MetadataStatus(err)
+	if status == "skipped" {
+		c.JSON(200, gin.H{"comic": comic, "status": status, "message": err.Error()})
+		return
+	}
+	if status == "failed" {
 		log.Printf("[metadata] apply failed for comic %s: %v", body.ComicID, err)
 		c.JSON(500, gin.H{"error": "Failed to apply metadata: " + err.Error()})
 		return
 	}
 
-	// 记录同步日志
+	// Log only committed fields, not incoming values vetoed by overwrite.
 	fields := map[string]interface{}{}
-	if body.Metadata.Title != "" {
-		fields["title"] = body.Metadata.Title
-	}
-	if body.Metadata.Author != "" {
-		fields["author"] = body.Metadata.Author
-	}
-	if body.Metadata.Publisher != "" {
-		fields["publisher"] = body.Metadata.Publisher
-	}
-	if body.Metadata.Description != "" {
-		fields["description"] = body.Metadata.Description
-	}
-	if body.Metadata.Language != "" {
-		fields["language"] = body.Metadata.Language
-	}
-	if body.Metadata.Genre != "" {
-		fields["genre"] = body.Metadata.Genre
-	}
-	if body.Metadata.Source != "" {
-		fields["metadataSource"] = body.Metadata.Source
-	}
-	if body.Metadata.Year != nil {
-		fields["year"] = *body.Metadata.Year
+	if comic != nil {
+		for key, value := range map[string]string{
+			"title": comic.Title, "author": comic.Author, "publisher": comic.Publisher,
+			"description": comic.Description, "language": comic.Language, "genre": comic.Genre,
+			"metadataSource": comic.MetadataSource,
+		} {
+			if prevValues[key] != value {
+				fields[key] = value
+			}
+		}
+		if comic.Year != nil && prevValues["year"] != *comic.Year {
+			fields["year"] = *comic.Year
+		}
 	}
 	syncSource := c.GetHeader("X-Sync-Source")
 	if syncSource == "" {
@@ -137,7 +136,11 @@ func (h *MetadataHandler) Apply(c *gin.Context) {
 	userIDStr, _ := userID.(string)
 	_ = store.InsertSyncLog(body.ComicID, "scrape_apply", syncSource, userIDStr, fields, prevValues)
 
-	c.JSON(200, gin.H{"comic": comic})
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
+	c.JSON(200, gin.H{"comic": comic, "status": status, "message": message})
 }
 
 // POST /api/metadata/scan
@@ -160,6 +163,10 @@ func (h *MetadataHandler) Scan(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "Comic not found"})
 		return
 	}
+	if service.ManualMetadata(comic.MetadataSource) || store.IsDrive115Comic(comic.ID) || store.IsDrive115Library(comic.LibraryID) {
+		respondMetadataScan(c, comic, "none", service.ErrMetadataProtected)
+		return
+	}
 
 	// Find actual file path
 	resolved, err := service.GlobalFileResolver.ResolveContentPath(comic.ID)
@@ -172,15 +179,8 @@ func (h *MetadataHandler) Scan(c *gin.Context) {
 	// Try extracting ComicInfo.xml first
 	comicInfo, _ := service.ExtractComicInfoFromArchive(filePath)
 	if comicInfo != nil && comicInfo.Title != "" {
-		result, err := service.ApplyMetadata(body.ComicID, *comicInfo, body.Lang, false, service.ApplyOption{SkipCover: body.SkipCover})
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Failed to apply metadata"})
-			return
-		}
-		c.JSON(200, gin.H{
-			"comic":  result,
-			"source": "comicinfo",
-		})
+		result, err := service.ApplyAutomaticComicMetadata(body.ComicID, *comicInfo, body.Lang, false, body.SkipCover)
+		respondMetadataScan(c, result, "comicinfo", err)
 		return
 	}
 
@@ -201,26 +201,25 @@ func (h *MetadataHandler) Scan(c *gin.Context) {
 		scanContentType = "novel"
 	}
 
-	results := service.SearchMetadata(searchQuery, nil, body.Lang, scanContentType)
-	if len(results) == 0 {
+	target := service.ComicMatchTarget(comic)
+	report, searchErr := service.SearchMetadataForTarget(c.Request.Context(), searchQuery, comic.LibraryID, body.Lang, scanContentType, target, nil, body.SkipCover, nil)
+	if searchErr != nil {
+		c.JSON(200, gin.H{"comic": comic, "source": "none", "message": searchErr.Error()})
+		return
+	}
+	match, detail, matchErr := report.Resolve(c.Request.Context(), target, nil)
+	matchErr = service.MetadataWithDetail(matchErr, detail)
+	if matchErr != nil {
 		c.JSON(200, gin.H{
 			"comic":   comic,
 			"source":  "none",
-			"message": "No metadata found online",
+			"message": matchErr.Error(),
 		})
 		return
 	}
 
-	// Apply best match — scan 是用户主动触发的，使用 overwrite 覆盖旧数据
-	updated, err := service.ApplyMetadata(body.ComicID, results[0], body.Lang, true, service.ApplyOption{SkipCover: body.SkipCover})
-	if err != nil {
-		c.JSON(500, gin.H{"error": "Failed to apply metadata"})
-		return
-	}
-	c.JSON(200, gin.H{
-		"comic":  updated,
-		"source": results[0].Source,
-	})
+	updated, err := service.ApplyAutomaticComicMetadata(body.ComicID, match, body.Lang, true, body.SkipCover)
+	respondMetadataScan(c, updated, match.Source, err)
 }
 
 // POST /api/metadata/novel-scan — 小说专用刮削接口
@@ -244,6 +243,10 @@ func (h *MetadataHandler) NovelScan(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "Comic not found"})
 		return
 	}
+	if service.ManualMetadata(comic.MetadataSource) || store.IsDrive115Comic(comic.ID) || store.IsDrive115Library(comic.LibraryID) {
+		respondMetadataScan(c, comic, "none", service.ErrMetadataProtected)
+		return
+	}
 
 	// 查找文件路径
 	resolved, err := service.GlobalFileResolver.ResolveContentPath(comic.ID)
@@ -258,15 +261,8 @@ func (h *MetadataHandler) NovelScan(c *gin.Context) {
 	if ext == ".epub" {
 		epubMeta, err := service.ExtractEpubMetadata(filePath)
 		if err == nil && epubMeta != nil && epubMeta.Title != "" {
-			result, err := service.ApplyMetadata(body.ComicID, *epubMeta, body.Lang, false, service.ApplyOption{SkipCover: body.SkipCover})
-			if err != nil {
-				c.JSON(500, gin.H{"error": "Failed to apply metadata"})
-				return
-			}
-			c.JSON(200, gin.H{
-				"comic":  result,
-				"source": "epub_opf",
-			})
+			result, err := service.ApplyAutomaticComicMetadata(body.ComicID, *epubMeta, body.Lang, false, body.SkipCover)
+			respondMetadataScan(c, result, "epub_opf", err)
 			return
 		}
 	}
@@ -288,26 +284,38 @@ func (h *MetadataHandler) NovelScan(c *gin.Context) {
 		return
 	}
 
-	results := service.SearchMetadata(searchQuery, nil, body.Lang, "novel")
-	if len(results) == 0 {
+	report, searchErr := service.SearchAutomaticMetadataReport(searchQuery, comic.LibraryID, body.Lang, "novel")
+	if searchErr != nil {
+		respondMetadataScan(c, comic, "none", searchErr)
+		return
+	}
+	match, detail, matchErr := report.Resolve(c.Request.Context(), service.ComicMatchTarget(comic), nil)
+	matchErr = service.MetadataWithDetail(matchErr, detail)
+	if matchErr != nil {
 		c.JSON(200, gin.H{
 			"comic":   comic,
 			"source":  "none",
-			"message": "No metadata found online",
+			"message": matchErr.Error(),
 		})
 		return
 	}
 
-	// 应用最佳匹配结果 — novel-scan 是用户主动触发的，使用 overwrite 覆盖旧数据
-	updated, err := service.ApplyMetadata(body.ComicID, results[0], body.Lang, true, service.ApplyOption{SkipCover: body.SkipCover})
-	if err != nil {
-		c.JSON(500, gin.H{"error": "Failed to apply metadata"})
-		return
-	}
-	c.JSON(200, gin.H{
-		"comic":  updated,
-		"source": results[0].Source,
-	})
+	updated, err := service.ApplyAutomaticComicMetadata(body.ComicID, match, body.Lang, true, body.SkipCover)
+	respondMetadataScan(c, updated, match.Source, err)
 }
 
-// POST /api/metadata/batch — SSE stream
+func respondMetadataScan(c *gin.Context, comic *store.ComicListItem, source string, err error) {
+	status := service.MetadataStatus(err)
+	if status == "failed" {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	if status == "skipped" {
+		source = "none"
+	}
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
+	c.JSON(200, gin.H{"comic": comic, "source": source, "status": status, "message": message})
+}

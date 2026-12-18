@@ -89,6 +89,60 @@ func TestParseTencentComicSeries(t *testing.T) {
 	}
 }
 
+func TestTencentComicSeriesGraph(t *testing.T) {
+	const name = "仙子请听我解释"
+	desc := strings.Repeat("简介", 41)
+	body := `<script type="application/ld+json">{broken}</script>
+	<script data-id="work" TYPE = 'application/ld+json'>
+	{"@context":"https://schema.org","@graph":[
+		{"@type":"BreadcrumbList","name":"漫画"},
+		{"@type":"Book","name":"仙子请听我解释","author":"小说作者"},
+		{"@type":"ComicSeries","name":"仙子请听我解释","url":"https://ac.qq.com/Comic/comicInfo/id/656998",
+		 "description":"` + desc + `","author":[{"@type":"Person","name":"爱豆喵漫画"}],
+		 "genre":["古风","穿越","修仙","热血","虚拟世界","玄幻"],
+		 "publisher":{"name":"腾讯动漫"},"copyrightYear":2024,"dateModified":"2026-01-01",
+		 "aggregateRating":{"ratingValue":"9.5","bestRating":10}}
+	]}</script>`
+	series := parseTencentComicSeries(body)
+	meta := buildTencentMetadata(tencentSearchItem{id: "656998", title: name, coverURL: "https://manhua.acimg.cn/a.jpg/420"}, series)
+	if meta.detailUnavailable || meta.Title != name || meta.Author != "爱豆喵漫画" || meta.Description != desc || meta.Publisher != "腾讯动漫" {
+		t.Fatalf("@graph 详情缺失或串书: %+v", meta)
+	}
+	if meta.Genre != "古风, 穿越, 修仙, 热血, 虚拟世界, 玄幻" || meta.Year != nil || meta.CoverURL != "https://manhua.acimg.cn/a.jpg/420" {
+		t.Fatalf("题材、年份或搜索封面错误: %+v", meta)
+	}
+	if meta.ExternalRating == nil || *meta.ExternalRating != 9.5 || meta.ExternalRatingMax == nil || *meta.ExternalRatingMax != 10 || meta.ExternalRatingSource != "tencent" {
+		t.Fatalf("评分错误: %+v", meta)
+	}
+}
+
+func TestTencentDetailIdentity(t *testing.T) {
+	const body = `<script type="application/ld+json">[
+		{"@type":"ComicSeries","name":"同名作品","url":"/Comic/comicInfo/id/101","author":"另一作者"},
+		{"@graph":[{"@type":["CreativeWork","ComicSeries"],"name":"同名作品","@id":"https://ac.qq.com/Comic/comicInfo/id/102#series",
+		 "author":["甲",{"name":"乙"},"甲"],"publisher":"出版方","image":[{"url":"//manhua.acimg.cn/cover/420"}],
+		 "genre":[1,"古风",null,"古风"],"aggregateRating":{"ratingValue":"NaN"}}]}
+	]</script>`
+	if parseTencentComicSeries(body) != nil || parseTencentSeriesForID(body, "103") != nil {
+		t.Fatal("不能默认取第一部同名漫画")
+	}
+	item := tencentSearchItem{id: "102", title: "同名作品（别名）", coverURL: "https://manhua.acimg.cn/search/420"}
+	meta := buildTencentMetadata(item, parseTencentSeriesForID(body, item.id))
+	if meta.Title != "同名作品" || meta.Author != "甲, 乙" || meta.Genre != "古风" || meta.ExternalRating != nil || meta.Publisher != "出版方" || meta.CoverURL != "https://manhua.acimg.cn/cover/420" || len(meta.Aliases) != 1 || meta.Aliases[0] != item.title {
+		t.Fatalf("没有选中对应 ID 的独立节点: %+v", meta)
+	}
+	novel := tencentSearchItem{id: "102", title: "同名作品（小说）"}
+	if got := buildTencentMetadata(novel, parseTencentSeriesForID(body, novel.id)); !got.detailUnavailable || got.Author != "" {
+		t.Fatalf("不能把小说标记当成漫画别名: %+v", got)
+	}
+	for _, bad := range []*tencentComicSeries{nil, parseTencentSeriesForID(body, "101"), {Name: "其他漫画"}} {
+		got := buildTencentMetadata(item, bad)
+		if !got.detailUnavailable || got.Title != item.title || got.CoverURL != item.coverURL || got.Author != "" {
+			t.Fatalf("无效详情覆盖了搜索结果: %+v", got)
+		}
+	}
+}
+
 func TestBuildTencentMetadataFromFixture(t *testing.T) {
 	items := parseTencentSearchItems(tencentSearchFixture)
 	series := parseTencentComicSeries(tencentDetailFixture)
@@ -114,6 +168,33 @@ func TestBuildTencentMetadataFromFixture(t *testing.T) {
 	fallback := buildTencentMetadata(items[1], nil)
 	if fallback.Title != "中国惊奇先生（神鬼七杀令）" || fallback.CoverURL == "" {
 		t.Fatalf("详情缺失时的兜底结果不完整: %+v", fallback)
+	}
+}
+
+func TestTencentPageRatingFallback(t *testing.T) {
+	const page = `<script type="application/ld+json">{"@type":"ComicSeries","name":"示例","url":"https://ac.qq.com/Comic/comicInfo/id/123"}</script>`
+	const rating = `评分：<strong class="ui-text-orange">9.5</strong> (<span>816</span>人评分)`
+	for _, tc := range []struct {
+		body string
+		want float64
+	}{
+		{page + rating, 9.5},
+		{tencentDetailFixture + rating, 9},
+		{page + rating + rating, 0},
+		{page + strings.Replace(rating, "9.5", "816", 1), 0},
+		{page + strings.Replace(rating, "评分：", "人气：", 1), 0},
+	} {
+		s := parseTencentComicSeries(tc.body)
+		if s == nil {
+			t.Fatal("missing comic")
+		}
+		m := buildTencentMetadata(tencentSearchItem{id: s.ID, title: s.Name}, s)
+		if tc.want == 0 && m.ExternalRating != nil || tc.want != 0 && (m.ExternalRating == nil || *m.ExternalRating != tc.want) {
+			t.Fatalf("rating %v want %v", derefRating(m.ExternalRating), tc.want)
+		}
+	}
+	if parseTencentSeriesForID(page+rating, "124") != nil {
+		t.Fatal("rating cannot validate a different work")
 	}
 }
 
@@ -195,7 +276,14 @@ func TestTencentComicIDFromQuery(t *testing.T) {
 		"https://ac.qq.com/Comic/comicInfo/id/649765": "649765",
 		"http://ac.qq.com/Comic/comicInfo/id/649765":  "649765",
 		"ac.qq.com/Comic/comicInfo/id/649765":         "649765",
-		"/Comic/comicInfo/id/649765":                  "649765",
+		"/Comic/comicInfo/id/649765":                              "649765",
+		"https://ac.qq.com/Comic/comicInfo/id/649765?from=share": "649765",
+		"https://m.ac.qq.com/comic/index/id/649765#part":         "649765",
+		"https://ac.qq.com.evil.invalid/Comic/comicInfo/id/649765": "",
+		"https://ac.qq.com@other.invalid/Comic/comicInfo/id/649765": "",
+		"https://other.invalid/Comic/comicInfo/id/649765": "",
+		"https://ac.qq.com/Comic/comicInfo/id/649765abc": "",
+		"https://ac.qq.comcomic/649765": "",
 		"大龟甲师":                                        "",
 		"神印王座外传 大龟甲师":                                 "",
 		"神印王座":                                        "",
@@ -230,8 +318,8 @@ func TestSearchTencentComicByIDLive(t *testing.T) {
 			t.Errorf("[%s] 作者/封面缺失: %+v", query, r)
 		}
 		if r.ExternalRating == nil || *r.ExternalRating <= 0 {
-			t.Errorf("[%s] 评分缺失", query)
+			t.Fatalf("[%s] 评分缺失", query)
 		}
-		t.Logf("[%s] %s | 作者=%s | 分类=%s | 评分=%v", query, r.Title, r.Author, r.Genre, *r.ExternalRating)
+		t.Logf("[%s] %s | 作者=%s | 分类=%s | 评分=%v | 简介字数=%d", query, r.Title, r.Author, r.Genre, *r.ExternalRating, len([]rune(r.Description)))
 	}
 }

@@ -17,6 +17,7 @@ export interface ApiComic {
   fileSize: number;
   addedAt: string;
   lastReadPage: number;
+  positionRatio?: number;
   lastReadAt: string | null;
   isFavorite: boolean;
   rating: number | null;

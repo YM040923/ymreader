@@ -592,6 +592,7 @@ func TestOPDSPDFWorkKeepsPhysicalAcquisition(t *testing.T) {
 }
 
 func TestOPDSWorkCoverUsesPersistentLogicalWorkCache(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
 	router := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)

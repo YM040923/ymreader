@@ -1,7 +1,12 @@
 "use client";
 
 import { apiPath } from "@/lib/base-path";
-import { useState, useEffect, useCallback } from "react";
+import { apiClient } from "@/lib/apiClient";
+import { useDialogA11y } from "@/lib/dialog-a11y";
+import { useState, useEffect, useCallback, useRef } from "react";
+import Link from 'next/link';
+import { loadReaderAccess } from './UserGroupManagementPanel';
+import { accessSummary, saveGrants, togglePermission, type GrantStep, type GroupRights } from '@/app/settings/permissions';
 import {
   Users,
   Crown,
@@ -28,7 +33,6 @@ import {
 import { useAuth } from "@/lib/auth-context";
 import {
   fetchLibraries,
-  fetchUserLibraryAccess,
   setUserLibraryAccess,
   type Library,
   type LibraryAccess,
@@ -38,7 +42,6 @@ import {
   fetchGroupMembers,
   setGroupMembers,
   type UserGroup,
-  type GroupMember,
 } from "@/api/userGroups";
 import { notifyLibraryAccessChanged } from "@/hooks/useComics";
 
@@ -53,16 +56,27 @@ interface UserItem {
 type RegistrationMode = "open" | "invite" | "closed";
 type LibraryPermissionField = 'canView' | 'canDownload' | 'canManage';
 
-function applyLibraryPermissionToggle(access: LibraryAccess, field: LibraryPermissionField): LibraryAccess {
-  const next = { ...access, [field]: !access[field] };
-  if ((field === 'canDownload' || field === 'canManage') && next[field]) {
-    next.canView = true;
-  }
-  if (field === 'canView' && !next.canView) {
-    next.canDownload = false;
-    next.canManage = false;
-  }
-  return next;
+const applyLibraryPermissionToggle = togglePermission;
+
+async function updateAiEnabled(userId: string, aiEnabled: boolean) {
+  const res = await fetch(apiPath('/api/auth/users'), {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: "updateAiEnabled", userId, aiEnabled }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) throw new Error(data.error || '更新 AI 权限失败');
+}
+
+// This API replaces the entire membership. Read the latest list just before
+// writing so another user's changes made while the form was open are retained.
+async function changeMembership(groupId: string, userId: string, join: boolean) {
+  const { users } = await fetchGroupMembers(groupId);
+  if (!Array.isArray(users)) throw new Error('未取得成员列表');
+  const ids = new Set(users.filter(member => member.isMember).map(member => member.id));
+  if (ids.has(userId) === join) return;
+  if (join) ids.add(userId);
+  else ids.delete(userId);
+  await setGroupMembers(groupId, [...ids]);
 }
 
 function effectiveLibraryAccess(accessList: LibraryAccess[]): LibraryAccess[] {
@@ -74,6 +88,47 @@ const REG_MODE_OPTIONS: { value: RegistrationMode; label: string; desc: string; 
   { value: "invite", label: "邀请制", desc: "仅管理员可以创建新用户", icon: <UserPlus className="h-4 w-4" /> },
   { value: "closed", label: "关闭注册", desc: "不再允许新用户加入", icon: <Lock className="h-4 w-4" /> },
 ];
+
+function ReaderPasswordReset({ reader }: { reader: UserItem }) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  return <details className="text-sm">
+    <summary className="cursor-pointer text-accent">重置读者密码</summary>
+    <form className="mt-2 space-y-2" onSubmit={async (event) => {
+      event.preventDefault();
+      if (busy) return;
+      const form = event.currentTarget;
+      const data = new FormData(form);
+      if (data.get("newPassword") !== data.get("confirmPassword")) {
+        setMessage("两次输入的新密码不一致");
+        return;
+      }
+      if (!window.confirm(`确认重置 @${reader.username} 的密码？该读者需要在所有设备重新登录。`)) return;
+      setBusy(true);
+      setMessage("");
+      try {
+        await apiClient.put("/api/auth/users", { action: "resetReaderPassword", userId: reader.id,
+          oldPassword: data.get("oldPassword"), newPassword: data.get("newPassword") });
+        setMessage("密码已重置，读者需重新登录。");
+      } catch (reason) {
+        setMessage(reason && typeof reason === "object" && "message" in reason ? String(reason.message) : "未能重置，请重试");
+      } finally {
+        form.reset();
+        setBusy(false);
+      }
+    }}>
+      {[["oldPassword", "管理员本人密码"], ["newPassword", "读者新密码（8 至 72 字节）"], ["confirmPassword", "确认读者新密码"]].map(([name, label]) => (
+        <label key={name} className="block text-xs text-muted">{label}
+          <input className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-foreground" type="password" name={name} disabled={busy} required
+            autoComplete={name === "oldPassword" ? "current-password" : "new-password"}
+            onKeyDown={e => { if (e.key === "Enter" && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) e.preventDefault(); }} />
+        </label>
+      ))}
+      <button type="submit" disabled={busy} className="rounded-lg bg-accent px-3 py-2 text-xs text-white disabled:opacity-50">{busy ? "正在重置…" : "重置密码并退出旧登录"}</button>
+      {message && <p role="status" className="text-xs text-foreground">{message}</p>}
+    </form>
+  </details>;
+}
 
 export function UserManagementPanel() {
   const { user: currentUser } = useAuth();
@@ -103,7 +158,8 @@ export function UserManagementPanel() {
   };
 
   // 注册策略
-  const [registrationMode, setRegistrationMode] = useState<RegistrationMode>("open");
+  const [registrationMode, setRegistrationMode] = useState<RegistrationMode>();
+  const [registrationError, setRegistrationError] = useState(false);
   const [savingMode, setSavingMode] = useState(false);
 
   // 创建用户表单
@@ -127,9 +183,21 @@ export function UserManagementPanel() {
   const [editingUser, setEditingUser] = useState<UserItem | null>(null);
   const [editLibAccess, setEditLibAccess] = useState<LibraryAccess[]>([]);
   const [editGroupIds, setEditGroupIds] = useState<string[]>([]);
-  const [editGroupMembersMap, setEditGroupMembersMap] = useState<Record<string, string[]>>({});
+  const [editGroups, setEditGroups] = useState<(GroupRights & { member: boolean })[]>([]);
+  const [editLibraries, setEditLibraries] = useState<(Library & LibraryAccess)[]>([]);
+  const [editAi, setEditAi] = useState(false);
+  const [editError, setEditError] = useState('');
   const [editLoading, setEditLoading] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
+  const [accessError, setAccessError] = useState('');
+  const editRequest = useRef(0);
+  const [aiSaving, setAiSaving] = useState(false);
+  const closeEdit = () => {
+    if (editSaving) return;
+    editRequest.current++;
+    setEditingUser(null);
+  };
+  useDialogA11y(!!editingUser, "edit-reader", closeEdit);
 
   // 确认删除
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -142,7 +210,7 @@ export function UserManagementPanel() {
       setSuccess(msg);
       setError("");
     }
-    setTimeout(() => { setError(""); setSuccess(""); }, 3000);
+    // Keep failures visible until the next action, including after a partial save.
   }, []);
 
   const fetchUsers = useCallback(async () => {
@@ -159,25 +227,22 @@ export function UserManagementPanel() {
   }, [showMessage]);
 
   const fetchSettings = useCallback(async () => {
+    setRegistrationError(false);
     try {
-      const res = await fetch(apiPath("/api/site-settings"));
-      if (!res.ok) return;
+      const res = await fetch(apiPath('/api/site-settings'));
       const data = await res.json();
-      if (data.registrationMode) {
-        setRegistrationMode(data.registrationMode);
-      }
-    } catch { /* ignore */ }
+      if (!res.ok || !REG_MODE_OPTIONS.some(option => option.value === data.registrationMode)) throw new Error();
+      setRegistrationMode(data.registrationMode);
+    } catch { setRegistrationError(true); }
   }, []);
 
   const fetchLibsAndGroups = useCallback(async () => {
     try {
-      const [libs, groups] = await Promise.all([
-        fetchLibraries(),
-        fetchUserGroups(),
-      ]);
+      const [libs, groups] = await Promise.all([fetchLibraries(), fetchUserGroups()]);
       setLibraries(libs);
       setUserGroups(groups);
-    } catch { /* ignore */ }
+      setAccessError('');
+    } catch { setAccessError('无法读取书库或权限组，请刷新后重试。'); }
   }, []);
 
   useEffect(() => {
@@ -226,31 +291,20 @@ export function UserManagementPanel() {
 
       const userId = data.user.id;
 
-      // 2. 如果是普通用户，保存书库权限
-      const selectedAccess = effectiveLibraryAccess(selectedLibAccess);
-      if (newRole === "user" && selectedAccess.length > 0) {
-        try {
-          await setUserLibraryAccess(userId, selectedAccess);
-          notifyLibraryAccessChanged();
-        } catch (err) {
-          console.error("Failed to set library access:", err);
+      const steps: GrantStep[] = [];
+      if (newRole === 'user') {
+        if (newAiEnabled !== !!data.user.aiEnabled) {
+          steps.push({ label: 'AI 权限', save: () => updateAiEnabled(userId, newAiEnabled) });
         }
-      }
-
-      // 3. 如果是普通用户且选择了权限组，保存组成员关系
-      if (newRole === "user" && selectedGroupIds.length > 0) {
+        const selectedAccess = effectiveLibraryAccess(selectedLibAccess);
+        if (selectedAccess.length) steps.push({ label: '直接书库授权', save: () => setUserLibraryAccess(userId, selectedAccess) });
         for (const groupId of selectedGroupIds) {
-          try {
-            const groupMembersData = await fetchGroupMembers(groupId);
-            const existingIds = (groupMembersData.users || [])
-              .filter((m: GroupMember & { isMember: boolean }) => m.isMember)
-              .map((m: GroupMember & { isMember: boolean }) => m.id);
-            await setGroupMembers(groupId, [...existingIds, userId]);
-          } catch (err) {
-            console.error(`Failed to add user to group ${groupId}:`, err);
-          }
+          const group = userGroups.find(g => g.id === groupId);
+          steps.push({ label: `加入组「${group?.name || groupId}」`, save: () => changeMembership(groupId, userId, true) });
         }
       }
+      const failures = await saveGrants(steps);
+      if (steps.length) notifyLibraryAccessChanged();
 
       // 重置表单
       setShowCreateForm(false);
@@ -262,7 +316,8 @@ export function UserManagementPanel() {
       setSelectedLibAccess([]);
       setSelectedGroupIds([]);
       setShowAdvanced(false);
-      showMessage(`用户 "${data.user.username}" 创建成功`);
+      if (failures.length) showMessage(`用户「${data.user.username}」已创建，以下授权未确认：${failures.join('；')}。请编辑该用户核对，不要重复创建。`, true);
+      else showMessage(`用户「${data.user.username}」创建成功`);
       fetchUsers();
     } catch (err) {
       showMessage(err instanceof Error ? err.message : "创建用户失败", true);
@@ -273,82 +328,54 @@ export function UserManagementPanel() {
 
   // 打开编辑用户弹窗
   const handleOpenEdit = async (user: UserItem) => {
+    const request = ++editRequest.current;
     setEditingUser(user);
+    setEditAi(user.aiEnabled);
+    setEditError('');
     setEditLoading(true);
-    setEditLibAccess([]);
-    setEditGroupIds([]);
-    setEditGroupMembersMap({});
-
     try {
-      // 获取用户的书库权限
-      if (user.role !== "admin") {
-        const accessData = await fetchUserLibraryAccess(user.id);
-        const userLibAccess = (accessData.libraries || []).map(l => ({
-          libraryId: l.id,
-          canView: !!l.canView,
-          canDownload: !!l.canDownload,
-          canManage: !!l.canManage
-        }));
-        setEditLibAccess(userLibAccess);
-      }
-
-      // 获取用户所属的权限组
-      const groupMembership: Record<string, string[]> = {};
-      const userGroupIds: string[] = [];
-      for (const group of userGroups) {
-        try {
-          const membersData = await fetchGroupMembers(group.id);
-          const members = membersData.users || [];
-          groupMembership[group.id] = members
-            .filter((m: GroupMember & { isMember: boolean }) => m.isMember)
-            .map((m: GroupMember & { isMember: boolean }) => m.id);
-          if (members.some((m: GroupMember & { isMember: boolean }) => m.isMember && m.id === user.id)) {
-            userGroupIds.push(group.id);
-          }
-        } catch { /* ignore */ }
-      }
-      setEditGroupMembersMap(groupMembership);
-      setEditGroupIds(userGroupIds);
+      if (user.role === 'admin') return;
+      const data = await loadReaderAccess(user.id, await fetchUserGroups());
+      if (request !== editRequest.current) return;
+      setEditLibraries(data.libraries);
+      setEditLibAccess(data.libraries.map(l => ({
+        libraryId: l.id, canView: !!l.canView, canDownload: !!l.canDownload, canManage: !!l.canManage,
+      })));
+      setEditGroups(data.groups);
+      setEditGroupIds(data.groups.filter(g => g.member).map(g => g.id));
     } catch (err) {
-      console.error("Failed to load user edit data:", err);
+      if (request === editRequest.current) setEditError(`授权读取不完整，已禁止保存。${err instanceof Error ? err.message : ''}`);
     } finally {
-      setEditLoading(false);
+      if (request === editRequest.current) setEditLoading(false);
     }
   };
 
-  // 保存编辑用户
   const handleSaveEdit = async () => {
-    if (!editingUser) return;
-    setEditSaving(true);
-    try {
-      // 保存书库权限（仅普通用户）
-      if (editingUser.role !== "admin") {
-        await setUserLibraryAccess(editingUser.id, effectiveLibraryAccess(editLibAccess));
-        notifyLibraryAccessChanged();
-      }
-
-      // 保存权限组成员关系
-      for (const group of userGroups) {
-        const currentMembers = editGroupMembersMap[group.id] || [];
-        const shouldBeMember = editGroupIds.includes(group.id);
-        const isCurrentlyMember = currentMembers.includes(editingUser.id);
-
-        if (shouldBeMember && !isCurrentlyMember) {
-          // 添加用户到组
-          await setGroupMembers(group.id, [...currentMembers, editingUser.id]);
-        } else if (!shouldBeMember && isCurrentlyMember) {
-          // 从组中移除用户
-          await setGroupMembers(group.id, currentMembers.filter((id) => id !== editingUser.id));
-        }
-      }
-
-      showMessage("用户权限已更新");
-      setEditingUser(null);
-    } catch (err) {
-      showMessage(err instanceof Error ? err.message : "更新失败", true);
-    } finally {
-      setEditSaving(false);
+    if (!editingUser || editingUser.role === 'admin' || editLoading || editSaving || editError) return;
+    const userId = editingUser.id;
+    const steps: GrantStep[] = [];
+    if (editAi !== editingUser.aiEnabled) steps.push({ label: 'AI 权限', save: () => updateAiEnabled(userId, editAi) });
+    if (editLibAccess.some((access, index) => {
+      const original = editLibraries[index];
+      return access.canView !== original.canView || access.canDownload !== original.canDownload || access.canManage !== original.canManage;
+    })) steps.push({ label: '直接书库授权', save: () => setUserLibraryAccess(userId, effectiveLibraryAccess(editLibAccess)) });
+    for (const group of editGroups) {
+      const join = editGroupIds.includes(group.id);
+      if (join !== group.member) steps.push({ label: `${join ? '加入' : '退出'}组「${group.name}」`, save: () => changeMembership(group.id, userId, join) });
     }
+    setEditSaving(true);
+    const failures = await saveGrants(steps);
+    setEditSaving(false);
+    if (steps.length) {
+      notifyLibraryAccessChanged();
+      void fetchUsers();
+    }
+    if (failures.length) {
+      setEditError(`以下授权未确认：${failures.join('；')}。其他修改可能已生效，请关闭并重新打开核对。`);
+      return;
+    }
+    showMessage(steps.length ? '用户权限已更新' : '权限未改变');
+    setEditingUser(null);
   };
 
   // 更新角色
@@ -370,19 +397,14 @@ export function UserManagementPanel() {
 
   // 更新 AI 权限
   const handleUpdateAiEnabled = async (userId: string, aiEnabled: boolean) => {
+    setAiSaving(true);
     try {
-      const res = await fetch(apiPath("/api/auth/users"), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "updateAiEnabled", userId, aiEnabled }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "更新失败");
-      showMessage(aiEnabled ? "已启用 AI 权限" : "已关闭 AI 权限");
-      fetchUsers();
+      await updateAiEnabled(userId, aiEnabled);
+      showMessage(aiEnabled ? '已启用 AI 权限' : '已关闭 AI 权限');
+      await fetchUsers();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "更新 AI 权限失败", true);
-    }
+      showMessage(err instanceof Error ? err.message : '更新 AI 权限失败', true);
+    } finally { setAiSaving(false); }
   };
 
   // 删除用户
@@ -416,22 +438,7 @@ export function UserManagementPanel() {
     }
   };
 
-  // 获取用户有效权限来源
-  const getAccessSources = (user: UserItem, libId: string): string[] => {
-    if (user.role === "admin") return ["管理员"];
-    const sources: string[] = [];
-    // 直接授权
-    if (editLibAccess.some(a => a.libraryId === libId && (a.canView || a.canDownload || a.canManage))) sources.push("直接授权");
-    // 权限组继承
-    for (const groupId of editGroupIds) {
-      const groupLibs = editGroupMembersMap[groupId] || [];
-      // 这里简化处理，实际需要检查组的书库权限
-    }
-    // 公开书库
-    const lib = libraries.find((l) => l.id === libId);
-    if (lib?.defaultAccess === "public") sources.push("公开书库");
-    return sources.length > 0 ? sources : ["无权限"];
-  };
+  const inherited = editGroups.filter(group => editGroupIds.includes(group.id));
 
   if (currentUser?.role !== "admin") {
     return (
@@ -445,32 +452,39 @@ export function UserManagementPanel() {
   return (
     <div className="space-y-6">
       {/* 消息提示 */}
+      <div className="ys-heading">
+        <h2>用户管理</h2>
+        <p>注册策略、列表中的角色和 AI 开关立即保存。创建用户或编辑权限时，表单内的授权在提交后生效。</p>
+        <div className="ys-actions mt-3"><Link href="/settings?tab=user-groups">管理权限组</Link><Link href="/settings?tab=ai">配置 AI 服务</Link><Link href="/settings?tab=account&highlight=password">修改自己的密码</Link></div>
+      </div>
+      {accessError && <div className="ys-actions"><p role="alert">{accessError}</p><button className="ys-secondary" onClick={fetchLibsAndGroups}>重试</button></div>}
       {(error || success) && (
-        <div className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-sm ${
+        <div role={error ? 'alert' : 'status'} className={`sticky top-1 z-10 flex items-center gap-2 rounded-xl bg-card shadow-sm px-4 py-3 text-sm ${
           error
-            ? "border-red-500/30 bg-red-500/10 text-red-400"
-            : "border-green-500/30 bg-green-500/10 text-green-400"
+            ? "text-red-400"
+            : "text-green-400"
         }`}>
           {error ? <AlertTriangle className="h-4 w-4 shrink-0" /> : <Check className="h-4 w-4 shrink-0" />}
           {error || success}
         </div>
       )}
 
-      {/* ══════ 注册策略 ══════ */}
-      <section className="rounded-2xl border border-border/40 bg-card overflow-hidden">
+      <section id="registration" className="rounded-2xl bg-card shadow-sm overflow-hidden">
         <div className="px-5 py-4 border-b border-border/30">
           <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
             <Shield className="h-4 w-4 text-accent" />
             注册策略
           </h3>
-          <p className="text-xs text-muted mt-1">控制新用户如何加入系统</p>
+          <p className="text-xs text-muted mt-1">控制新用户如何加入系统，选择后立即保存。</p>
+          {registrationError && <div className="ys-actions"><p role="alert">无法读取注册策略。</p><button className="ys-secondary" onClick={fetchSettings}>重试</button></div>}
         </div>
         <div className="p-4 grid gap-2">
           {REG_MODE_OPTIONS.map((opt) => (
             <button
               key={opt.value}
-              disabled={savingMode}
-              onClick={() => updateRegistrationMode(opt.value)}
+              disabled={!registrationMode || savingMode}
+              aria-pressed={registrationMode === opt.value}
+              onClick={() => { if (registrationMode !== opt.value) void updateRegistrationMode(opt.value); }}
               className={`relative flex items-center gap-3.5 rounded-xl border px-4 py-3.5 text-left transition-all ${
                 registrationMode === opt.value
                   ? "border-accent/50 bg-accent/5"
@@ -500,8 +514,7 @@ export function UserManagementPanel() {
         </div>
       </section>
 
-      {/* ══════ 用户列表 ══════ */}
-      <section className="rounded-2xl border border-border/40 bg-card overflow-hidden">
+      <section id="users" className="rounded-2xl bg-card shadow-sm overflow-hidden">
         <div className="px-5 py-4 border-b border-border/30 flex items-center justify-between">
           <div>
             <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
@@ -615,7 +628,7 @@ export function UserManagementPanel() {
               {/* 可访问的库（仅普通用户） */}
               {newRole === "user" && libraries.length > 0 && (
                 <div>
-                  <label className="text-xs text-muted mb-2 block">可访问的库</label>
+                  <p className="text-sm text-muted mb-2">直接书库授权 · 公开书库无需勾选也可查看，下载或管理需单独授予。</p>
                   <div className="grid grid-cols-1 gap-2">
                     {libraries.filter((l) => l.enabled).map((lib) => {
                       const access = getLibAccess(lib.id, false);
@@ -634,9 +647,9 @@ export function UserManagementPanel() {
                             )}
                           </div>
                         </div>
-                        <div className="flex gap-4 ml-6 text-sm">
+                        <div className="flex flex-wrap gap-4 ml-6 text-sm">
                           <label className="flex items-center gap-1.5 cursor-pointer">
-                            <input type="checkbox" checked={access.canView || isPublic} disabled={isPublic} onChange={() => toggleLibAccess(lib.id, 'canView', false)} className="rounded border-border text-accent focus:ring-accent" /> 查看
+                            <input type="checkbox" checked={access.canView} onChange={() => toggleLibAccess(lib.id, 'canView', false)} className="rounded border-border text-accent focus:ring-accent" /> 查看
                           </label>
                           <label className="flex items-center gap-1.5 cursor-pointer">
                             <input type="checkbox" checked={access.canDownload} onChange={() => toggleLibAccess(lib.id, 'canDownload', false)} className="rounded border-border text-accent focus:ring-accent" /> 下载
@@ -778,6 +791,7 @@ export function UserManagementPanel() {
                     <div className="flex items-center gap-1.5 shrink-0">
                       {/* 编辑权限 */}
                       <button
+                        disabled={aiSaving}
                         onClick={() => handleOpenEdit(u)}
                         className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted hover:bg-accent/10 hover:text-accent transition-colors"
                         title="编辑权限"
@@ -789,6 +803,8 @@ export function UserManagementPanel() {
                       {/* AI 权限开关 */}
                       {!isAdmin && (
                         <button
+                          disabled={aiSaving}
+                          aria-pressed={u.aiEnabled}
                           onClick={() => handleUpdateAiEnabled(u.id, !u.aiEnabled)}
                           className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs transition-colors ${
                             u.aiEnabled
@@ -855,16 +871,16 @@ export function UserManagementPanel() {
       {/* ══════ 编辑用户弹窗 ══════ */}
       {editingUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-lg max-h-[80vh] overflow-y-auto rounded-2xl bg-card border border-border shadow-xl">
+          <div id="edit-reader" role="dialog" aria-modal="true" aria-labelledby="edit-reader-title" className="w-full max-w-lg max-h-[80vh] overflow-y-auto rounded-2xl bg-card border border-border shadow-xl">
             <div className="sticky top-0 bg-card border-b border-border/30 px-5 py-4 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-foreground">编辑用户权限</h3>
+                <h3 id="edit-reader-title" className="text-sm font-semibold text-foreground">编辑用户</h3>
                 <p className="text-xs text-muted mt-0.5">
                   {editingUser.nickname || editingUser.username} (@{editingUser.username})
                 </p>
               </div>
               <button
-                onClick={() => setEditingUser(null)}
+                disabled={editSaving} onClick={closeEdit}
                 className="p-1.5 rounded-lg text-muted hover:text-foreground hover:bg-card-hover transition-colors"
               >
                 <X className="h-4 w-4" />
@@ -873,8 +889,13 @@ export function UserManagementPanel() {
 
             {editLoading ? (
               <div className="p-8 text-center text-muted animate-pulse">加载中...</div>
-            ) : (
+            ) : editError ? (
               <div className="p-5 space-y-4">
+                <p role="alert" className="text-sm text-[color:var(--color-danger)]">{editError}</p>
+                <button type="button" className="ys-secondary" onClick={closeEdit}>关闭并核对</button>
+              </div>
+            ) : (
+              <fieldset className="min-w-0 p-5 space-y-4" disabled={editSaving}>
                 {/* 角色信息 */}
                 <div className="flex items-center gap-2">
                   {editingUser.role === "admin" ? (
@@ -891,6 +912,10 @@ export function UserManagementPanel() {
                   )}
                 </div>
 
+                {editingUser.role === "user" && editingUser.id !== currentUser.id && (
+                  <ReaderPasswordReset key={editingUser.id} reader={editingUser} />
+                )}
+
                 {/* 管理员提示 */}
                 {editingUser.role === "admin" && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs text-amber-600 dark:text-amber-400">
@@ -898,14 +923,16 @@ export function UserManagementPanel() {
                   </div>
                 )}
 
-                {/* 可访问的库（仅普通用户） */}
-                {editingUser.role !== "admin" && libraries.length > 0 && (
+                {editingUser.role !== 'admin' && <>
+                  <label className="flex min-h-11 items-center gap-2"><input type="checkbox" className="accent-[var(--ym-action)]" checked={editAi} onChange={e => setEditAi(e.target.checked)} />允许使用 AI</label>
+                  <p className="text-sm text-muted">勾选项只代表直接授权。下方预览合并公开权限和已选权限组，点击保存后生效。</p>
+                </>}
+                {editingUser.role !== "admin" && editLibraries.length > 0 && (
                   <div>
-                    <label className="text-xs text-muted mb-2 block">可访问的库</label>
+                    <h4 className="mb-2 text-sm font-semibold">直接授权与有效权限预览</h4>
                     <div className="grid grid-cols-1 gap-2">
-                      {libraries.filter((l) => l.enabled).map((lib) => {
+                      {editLibraries.map((lib) => {
                         const access = getLibAccess(lib.id, true);
-                        const isPublic = lib.defaultAccess === "public";
                         return (
                         <div
                           key={lib.id}
@@ -915,14 +942,12 @@ export function UserManagementPanel() {
                             <BookOpen className="h-3.5 w-3.5 shrink-0 text-muted" />
                             <div className="min-w-0 flex-1">
                               <div className="text-sm text-foreground truncate">{lib.name}</div>
-                              {isPublic && (
-                                <div className="text-[10px] text-green-500">公开书库默认可查看</div>
-                              )}
+                              <p className="mt-1 text-sm leading-relaxed text-muted">{accessSummary(lib, access, inherited)}</p>
                             </div>
                           </div>
-                          <div className="flex gap-4 ml-6 text-sm">
+                          <div className="flex flex-wrap gap-4 ml-6 text-sm">
                             <label className="flex items-center gap-1.5 cursor-pointer">
-                              <input type="checkbox" checked={access.canView || isPublic} disabled={isPublic} onChange={() => toggleLibAccess(lib.id, 'canView', true)} className="rounded border-border text-accent focus:ring-accent" /> 查看
+                              <input type="checkbox" checked={access.canView} onChange={() => toggleLibAccess(lib.id, 'canView', true)} className="rounded border-border text-accent focus:ring-accent" /> 查看
                             </label>
                             <label className="flex items-center gap-1.5 cursor-pointer">
                               <input type="checkbox" checked={access.canDownload} onChange={() => toggleLibAccess(lib.id, 'canDownload', true)} className="rounded border-border text-accent focus:ring-accent" /> 下载
@@ -938,12 +963,15 @@ export function UserManagementPanel() {
                 )}
 
                 {/* 权限组（仅普通用户） */}
-                {editingUser.role !== "admin" && userGroups.length > 0 && (
+                {editingUser.role !== "admin" && editGroups.length > 0 && (
                   <div>
-                    <label className="text-xs text-muted mb-2 block">所属权限组</label>
-                    <p className="text-[10px] text-muted mb-2">权限组用于批量分配书库权限，用户可属于多个组</p>
+                    <h4 className="text-sm font-semibold mb-2">所属权限组</h4>
+                    <p className="text-sm text-muted mb-2">允许同时加入多个组。取消一项不会撤销其他来源授予的权限。</p>
+                    {inherited.length > 0 && <div className="ys-actions mb-3">
+                      {inherited.map(group => <Link key={group.id} target="_blank" rel="noreferrer" href={`/settings?tab=user-groups&groupId=${encodeURIComponent(group.id)}`}>查看「{group.name}」授权</Link>)}
+                    </div>}
                     <div className="grid grid-cols-1 gap-2">
-                      {userGroups.map((group) => (
+                      {editGroups.map((group) => (
                         <label
                           key={group.id}
                           className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 cursor-pointer transition-all ${
@@ -976,7 +1004,7 @@ export function UserManagementPanel() {
                 {/* 操作按钮 */}
                 <div className="flex items-center gap-2 justify-end pt-2 border-t border-border/30">
                   <button
-                    onClick={() => setEditingUser(null)}
+                    disabled={editSaving} onClick={closeEdit}
                     className="rounded-lg px-3 py-1.5 text-xs text-muted hover:text-foreground hover:bg-card-hover transition-colors"
                   >
                     取消
@@ -992,7 +1020,7 @@ export function UserManagementPanel() {
                     </button>
                   )}
                 </div>
-              </div>
+              </fieldset>
             )}
           </div>
         </div>

@@ -4,7 +4,7 @@ import Image from "next/image";
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { ReaderTheme } from "@/components/reader/ReaderToolbar";
 import type { FitMode } from "@/types/reader";
-import { useImagePreloader } from "@/hooks/useImagePreloader";
+import { useImagePreloader, useReaderImage } from "@/hooks/useImagePreloader";
 
 interface SinglePageViewProps {
   pages: string[];
@@ -19,6 +19,8 @@ interface SinglePageViewProps {
   preloadCount?: number;
   /** 漫画 ID，用于触发后端预热 */
   comicId?: string;
+  physicalPage?: number;
+  physicalTotal?: number;
   /** 翻页超出边界时触发："next" 表示翻过最后一页，"prev" 表示翻到第一页之前 */
   onBoundaryReached?: (direction: "next" | "prev") => void;
   imageFilter?: string;
@@ -36,12 +38,14 @@ export default function SinglePageView({
   containerWidth,
   preloadCount = 3,
   comicId,
+  physicalPage,
+  physicalTotal,
   onBoundaryReached,
   imageFilter = "",
 }: SinglePageViewProps) {
-  const [imageLoaded, setImageLoaded] = useState(false);
-  const [imageError, setImageError] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
+  const preloads = useImagePreloader(pages, currentPage, preloadCount, comicId, physicalPage, physicalTotal);
+  const image = useReaderImage(pages[currentPage], preloads);
+  const { ref: imgRef, loaded: imageLoaded, error: imageError, retryCount } = image;
   const [scale, setScale] = useState(1);
   // 拖拽平移偏移量（缩放后或图片本身溢出视口时可拖拽查看）
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
@@ -58,10 +62,6 @@ export default function SinglePageView({
   // 标记touch事件已处理翻页，防止后续合成click再次触发
   const touchHandledRef = useRef(false);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
-
-  // Preload next N pages
-  useImagePreloader(pages, currentPage, preloadCount, comicId);
 
   // 根据图片实际渲染尺寸计算可平移边界。使用 offsetWidth/offsetHeight
   // 避免父级 transform 影响测量，从而同时支持 100% 比例的横向双页图和缩放后的图片。
@@ -93,11 +93,8 @@ export default function SinglePageView({
     return bounds.x > 1 || bounds.y > 1;
   }, [getPanBounds]);
 
-  // Reset loaded state and scale when page changes
+  // Reset scale when the page changes.
   useEffect(() => {
-    setImageLoaded(false);
-    setImageError(false);
-    setRetryCount(0);
     setScale(1);
     setTranslate({ x: 0, y: 0 });
     // 清除翻页动画
@@ -120,15 +117,6 @@ export default function SinglePageView({
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, [clampTranslate, scale]);
-
-  // 检查缓存图片：组件挂载时或页码变化后，如果图片已在浏览器缓存中加载完成，
-  // onLoad 可能不会触发，需要手动检查 img.complete 来解除 loading 状态
-  useEffect(() => {
-    const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      setImageLoaded(true);
-    }
-  });
 
   // 带动画的翻页
   const goToPage = useCallback((page: number, dir: "left" | "right") => {
@@ -449,7 +437,7 @@ export default function SinglePageView({
               </p>
               <p className={`text-xs ${readerTheme === "day" ? "text-gray-400" : "text-white/40"}`}>{retryCount > 0 ? `已重试 ${retryCount} 次，请检查网络` : "请检查网络后重试"}</p>
               <button
-                onClick={(e) => { e.stopPropagation(); setImageError(false); setImageLoaded(false); setRetryCount((c) => c + 1); }}
+                onClick={(e) => { e.stopPropagation(); image.retry(); }}
                 className="mt-2 min-h-[44px] rounded-lg bg-accent/20 px-5 py-2 text-sm font-medium text-accent hover:bg-accent/30 active:bg-accent/40 transition-colors"
               >
                 重试
@@ -461,25 +449,29 @@ export default function SinglePageView({
           /* eslint-disable-next-line @next/next/no-img-element */
           <img
             ref={imgRef}
-            key={currentPage}
-            src={pages[currentPage]}
+            key={image.key}
+            fetchPriority="high"
+            data-reader-url={pages[currentPage]}
+            src={image.src}
             alt={`Page ${currentPage + 1}`}
-            className={`${getImageClass()} transition-opacity duration-200 ${
+            className={`${getImageClass()} ${comicId?.startsWith('c115_') ? '' : 'transition-opacity duration-200'} ${
               imageLoaded ? "opacity-100" : "opacity-0"
             }`}
             onLoad={() => {
-              setImageLoaded(true);
+              image.onLoad();
               requestAnimationFrame(() => {
                 setTranslate((prev) => clampTranslate(prev, scale));
               });
             }}
-            onError={() => setImageError(true)}
+            onError={image.onError}
             draggable={false}
             style={imageFilter ? { filter: imageFilter } : undefined}
           />
         ) : (
           <Image
-            key={currentPage}
+            ref={imgRef}
+            key={image.key}
+            fetchPriority="high"
             src={pages[currentPage]}
             alt={`Page ${currentPage + 1}`}
             fill
@@ -488,7 +480,8 @@ export default function SinglePageView({
             }`}
             style={imageFilter ? { filter: imageFilter } : undefined}
             priority
-            onLoad={() => setImageLoaded(true)}
+            onLoad={image.onLoad}
+            onError={image.onError}
             sizes="100vw"
           />
         )}

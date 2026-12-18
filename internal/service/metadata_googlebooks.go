@@ -35,7 +35,8 @@ func SearchGoogleBooks(query, lang string) []ComicMetadata {
 	defer resp.Body.Close()
 
 	var data struct {
-		Items []struct {
+		TotalItems *int `json:"totalItems"`
+		Items      []struct {
 			VolumeInfo struct {
 				Title         string   `json:"title"`
 				Authors       []string `json:"authors"`
@@ -59,7 +60,10 @@ func SearchGoogleBooks(query, lang string) []ComicMetadata {
 		return nil
 	}
 
-	var results []ComicMetadata
+	if data.Items == nil && (data.TotalItems == nil || *data.TotalItems != 0) {
+		return nil
+	}
+	results := make([]ComicMetadata, 0, len(data.Items))
 	for _, item := range data.Items {
 		vi := item.VolumeInfo
 

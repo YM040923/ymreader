@@ -6,7 +6,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +31,9 @@ type Work struct {
 	CoverComicID          string                    `json:"coverComicId"`
 	CoverURL              string                    `json:"coverUrl,omitempty"`
 	CoverAspectRatio      float64                   `json:"coverAspectRatio"`
+	FileCount             int                       `json:"fileCount"`
+	Formats               []string                  `json:"formats,omitempty"`
+	Depth                 int                       `json:"-"`
 	ItemCount             int                       `json:"itemCount"`
 	CompletedItemCount    int                       `json:"completedItemCount"`
 	PageCount             int                       `json:"pageCount"`
@@ -69,13 +71,22 @@ type Work struct {
 // WorkUnit is a readable volume/chapter/section. StartPage is the absolute
 // page offset in the physical Comic. LastReadPage is relative to this Unit.
 type WorkUnit struct {
-	ID               string  `json:"id"`
-	WorkID           string  `json:"workId"`
-	ComicID          string  `json:"comicId"`
-	Title            string  `json:"title"`
-	DisplayLabel     string  `json:"displayLabel"`
-	RelativePath     string  `json:"relativePath,omitempty"`
-	InternalPath     string  `json:"internalPath,omitempty"`
+	ID               string     `json:"id"`
+	WorkID           string     `json:"workId"`
+	ComicID          string     `json:"comicId"`
+	Title            string     `json:"title"`
+	DisplayLabel     string     `json:"displayLabel"`
+	Supplement       bool       `json:"supplement"`
+	RelativePath     string     `json:"relativePath,omitempty"`
+	InternalPath     string     `json:"internalPath,omitempty"`
+	Format           string     `json:"format,omitempty"`
+	FileSize         int64      `json:"fileSize"`
+	EditionMode      string     `json:"editionMode,omitempty"`
+	Editions         []WorkUnit `json:"editions,omitempty"`
+	Copies           int        `json:"copies,omitempty"`
+	driveEdition     *driveEdition
+	editionKey       string
+	archivePages     int
 	StartPage        int     `json:"startPage"`
 	PageCount        int     `json:"pageCount"`
 	CoverPage        int     `json:"coverPage"`
@@ -85,9 +96,14 @@ type WorkUnit struct {
 	LastReadPage     int     `json:"lastReadPage"`
 	LastReadAt       *string `json:"lastReadAt,omitempty"`
 	ReadingStatus    string  `json:"readingStatus,omitempty"`
+	FileFavorite     bool    `json:"-"`
+	FileRating       *int    `json:"-"`
+	FileReadTime     int     `json:"-"`
 }
 
 type WorkBuildOptions struct {
+	Placements           map[string]map[string]workmodel.Placement
+	Layouts              map[string]store.LibraryLayout
 	ProbeInternalArchive bool
 	ResolveComicPath     func(store.ComicListItem) (string, bool)
 }
@@ -98,9 +114,38 @@ type workAccumulator struct {
 	standalone map[string]bool
 }
 
+func BuildLibraryWorks(items []store.ComicListItem, opts WorkBuildOptions) ([]Work, error) {
+	layouts := opts.Layouts
+	if layouts == nil {
+		var err error
+		layouts, err = store.LibraryLayouts()
+		if err != nil {
+			return nil, err
+		}
+		opts.Layouts = layouts
+	}
+	if opts.Placements == nil {
+		opts.Placements = make(map[string]map[string]workmodel.Placement)
+		for _, item := range items {
+			if _, found := opts.Placements[item.LibraryID]; found {
+				continue
+			}
+			plan, err := store.LibraryFolderPlan(item.LibraryID, layouts[item.LibraryID])
+			if err != nil {
+				return nil, err
+			}
+			opts.Placements[item.LibraryID] = plan
+		}
+	}
+	return BuildWorksFromComicList(items, opts), nil
+}
+
 // BuildWorksFromComicList converts every supported physical layout into the
 // same Work -> Unit -> Page model.
 func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions) []Work {
+	if opts.ProbeInternalArchive && opts.ResolveComicPath == nil {
+		opts.ResolveComicPath = workPathResolver()
+	}
 	sortedItems := append([]store.ComicListItem(nil), items...)
 	sort.SliceStable(sortedItems, func(i, j int) bool {
 		if sortedItems[i].LibraryID != sortedItems[j].LibraryID {
@@ -114,6 +159,20 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 		return sortedItems[i].ID < sortedItems[j].ID
 	})
 
+	if opts.Placements == nil {
+		paths := make(map[string][]string)
+		for _, item := range sortedItems {
+			rel := normalizeWorkPath(firstNonEmpty(item.RelativePath, item.Filename))
+			if rel != "" {
+				paths[item.LibraryID] = append(paths[item.LibraryID], rel)
+			}
+		}
+		opts.Placements = make(map[string]map[string]workmodel.Placement, len(paths))
+		for id, names := range paths {
+			layout := opts.Layouts[id]
+			opts.Placements[id] = workmodel.PlanFolders(names, layout.Depth, layout.FolderRules)
+		}
+	}
 	byKey := make(map[string]*workAccumulator)
 	keys := make([]string, 0)
 	for _, item := range sortedItems {
@@ -121,7 +180,16 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 		if rel == "" {
 			continue
 		}
-		root, itemLabel, standaloneFile := splitWorkRoot(rel, item.Title)
+		depth := opts.Layouts[item.LibraryID].Depth
+		originalRoot, originalLabel, originalFile := splitWorkRoot(rel, item.Title)
+		p, ok := opts.Placements[item.LibraryID][rel]
+		if !ok {
+			p = workmodel.PlanFolders([]string{rel}, depth, opts.Layouts[item.LibraryID].FolderRules)[rel]
+		}
+		root, itemLabel, standaloneFile := p.Root, p.Label, p.Standalone
+		if depth == 0 && root == originalRoot && !config.IsSupportedArchive(rel) && !strings.Contains(rel, "/") {
+			itemLabel = originalLabel
+		}
 		if root == "" {
 			continue
 		}
@@ -145,27 +213,50 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 			byKey[key] = acc
 			keys = append(keys, key)
 		}
+		if root == rel && standaloneFile && config.IsSupportedArchive(root) {
+			acc.work.Title = strings.TrimSuffix(path.Base(root), path.Ext(root))
+		}
+		acc.work.Depth = depth
 		acc.sources[item.ID] = item
 		acc.standalone[item.ID] = standaloneFile
+		// Keep the pre-inference unit ID even when the displayed book changes.
+		unitOwner := stableWorkID(item.LibraryID, originalRoot)
+		if originalFile || originalLabel == "" || originalLabel == "." {
+			originalLabel = "全文"
+		}
 		acc.work.FileSize += item.FileSize
 		acc.work.PageCount += item.PageCount
 
 		internalLayout := archiveLayout{}
-		if opts.ProbeInternalArchive && standaloneFile && isZipLike(rel) {
-			resolver := opts.ResolveComicPath
-			if resolver == nil {
-				resolver = func(candidate store.ComicListItem) (string, bool) {
-					return resolveWorkComicPath(candidate, rel)
+		if opts.ProbeInternalArchive {
+			if store.IsDrive115Library(item.LibraryID) {
+				internalLayout = driveArchiveLayout(item.DriveLayout)
+			} else if isComicContainer(rel) {
+				if filePath, ok := opts.ResolveComicPath(item); ok {
+					internalLayout = probeArchiveLayout(filePath)
 				}
-			}
-			if filePath, ok := resolver(item); ok {
-				internalLayout = probeArchiveLayout(filePath)
 			}
 		}
 		if len(internalLayout.Units) > 0 {
-			for _, chapter := range internalLayout.Units {
-				appendWorkUnit(acc.work, item, chapter.Title, chapter.DisplayLabel, chapter.Path, chapter.StartPage, chapter.PageCount, chapter.CoverPage)
+			prefix := ""
+			if !standaloneFile {
+				prefix = itemLabel + " / "
 			}
+			for _, chapter := range internalLayout.Units {
+				title, label := chapter.Title, chapter.DisplayLabel
+				if internalLayout.Numbered {
+					title = formatNumberedChapter(title)
+					label = title
+				}
+				appendWorkUnit(acc.work, item, title, prefix+label, chapter.Path, chapter.StartPage, chapter.PageCount, chapter.CoverPage)
+				idPrefix := ""
+				if depth == 0 && !originalFile {
+					idPrefix = originalLabel + " / "
+				}
+				acc.work.Units[len(acc.work.Units)-1].ID = chapter.unitID(unitOwner, item.ID, idPrefix)
+			}
+			// Covers outside chapter folders count once per archive, not once per unit.
+			acc.work.Units[len(acc.work.Units)-1].archivePages = internalLayout.TotalPages
 			if item.PageCount <= 0 {
 				acc.work.PageCount += internalLayout.TotalPages
 			}
@@ -177,6 +268,7 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 			label = "全文"
 		}
 		appendWorkUnit(acc.work, item, label, label, "", 0, item.PageCount, 0)
+		acc.work.Units[len(acc.work.Units)-1].ID = stableUnitID(unitOwner, item.ID, "", originalLabel)
 	}
 
 	result := make([]Work, 0, len(keys))
@@ -186,8 +278,8 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 		result = append(result, *acc.work)
 	}
 	sort.SliceStable(result, func(i, j int) bool {
-		if result[i].Title != result[j].Title {
-			return naturalLess(result[i].Title, result[j].Title)
+		if order := workmodel.NaturalCompare(result[i].Title, result[j].Title); order != 0 {
+			return order < 0
 		}
 		return result[i].ID < result[j].ID
 	})
@@ -196,32 +288,7 @@ func BuildWorksFromComicList(items []store.ComicListItem, opts WorkBuildOptions)
 
 func finalizeWork(acc *workAccumulator) {
 	work := acc.work
-	// 番外/特别篇统一排到正篇之后；组内仍按原始标签自然排序。
-	ranks := make([]int, len(work.Units))
-	order := make([]int, len(work.Units))
-	for i := range work.Units {
-		ranks[i] = unitSortRank(stripUnitWorkPrefix(work.Units[i].DisplayLabel, work.Title))
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool {
-		left, right := order[a], order[b]
-		if ranks[left] != ranks[right] {
-			return ranks[left] < ranks[right]
-		}
-		leftUnit, rightUnit := work.Units[left], work.Units[right]
-		if leftUnit.DisplayLabel != rightUnit.DisplayLabel {
-			return naturalLess(leftUnit.DisplayLabel, rightUnit.DisplayLabel)
-		}
-		if leftUnit.StartPage != rightUnit.StartPage {
-			return leftUnit.StartPage < rightUnit.StartPage
-		}
-		return leftUnit.ID < rightUnit.ID
-	})
-	sortedUnits := make([]WorkUnit, len(work.Units))
-	for i, index := range order {
-		sortedUnits[i] = work.Units[index]
-	}
-	work.Units = sortedUnits
+	sortWorkUnits(work.Units, work.Title)
 	for i := range work.Units {
 		work.Units[i].SortIndex = i
 		// 展示名统一成腾讯动漫/哔哩哔哩漫画的写法；排序仍用上面的原始标签，
@@ -264,6 +331,9 @@ func finalizeWork(acc *workAccumulator) {
 		work.MetadataHostID = representative.ID
 		if acc.standalone[representative.ID] && strings.TrimSpace(representative.Title) != "" {
 			work.Title = strings.TrimSpace(representative.Title)
+			if work.Title == path.Base(work.RootPath) && config.IsSupportedArchive(work.RootPath) {
+				work.Title = strings.TrimSuffix(work.Title, path.Ext(work.Title))
+			}
 		}
 	}
 	aggregateWorkOrdering(work, sources)
@@ -282,7 +352,7 @@ func finalizeWork(acc *workAccumulator) {
 	coverSource := chooseCoverSource(work.Units, acc.sources, sources)
 	if coverSource != nil {
 		work.CoverComicID = coverSource.ID
-		work.CoverURL = firstNonEmpty(coverSource.CoverURL, store.BuildComicCoverURL(coverSource.ID))
+		work.CoverURL = comicCoverURL(*coverSource)
 		work.CoverAspectRatio = coverSource.CoverAspectRatio
 	}
 	if work.CoverAspectRatio <= 0 && representative != nil {
@@ -375,6 +445,42 @@ func ApplySeriesMetadata(works []Work, summaries []store.SeriesSummary) {
 	}
 }
 
+func applyLogicalFields(work *Work, metadata store.LogicalWork) {
+	if strings.TrimSpace(metadata.Title) != "" {
+		work.Title = metadata.Title
+	}
+	if metadata.Author != "" {
+		work.Author = metadata.Author
+	}
+	if metadata.Publisher != "" {
+		work.Publisher = metadata.Publisher
+	}
+	if metadata.Year != nil {
+		work.Year = cloneInt(metadata.Year)
+	}
+	if metadata.Description != "" {
+		work.Description = metadata.Description
+	}
+	if metadata.Language != "" {
+		work.Language = metadata.Language
+	}
+	if metadata.Genre != "" {
+		work.Genre = metadata.Genre
+	}
+	if metadata.Status != "" {
+		work.Status = metadata.Status
+	}
+	if metadata.MetadataSource != "" {
+		work.MetadataSource = metadata.MetadataSource
+	}
+	if metadata.ExternalRating != nil {
+		work.ExternalRating = cloneFloat64(metadata.ExternalRating)
+		work.ExternalRatingMax = cloneFloat64(metadata.ExternalRatingMax)
+		work.ExternalRatingSource = metadata.ExternalRatingSource
+	}
+	work.StoredCoverURL = metadata.CoverURL
+}
+
 func ApplyLogicalWorkMetadata(
 	works []Work,
 	persisted map[string]store.LogicalWork,
@@ -390,42 +496,10 @@ func ApplyLogicalWorkMetadata(
 		work.SeriesID = ""
 		work.MetadataHostType = "work"
 		work.MetadataHostID = work.ID
-		if strings.TrimSpace(metadata.Title) != "" {
-			work.Title = metadata.Title
-		}
-		if metadata.Author != "" {
-			work.Author = metadata.Author
-		}
-		if metadata.Publisher != "" {
-			work.Publisher = metadata.Publisher
-		}
-		if metadata.Year != nil {
-			work.Year = cloneInt(metadata.Year)
-		}
-		if metadata.Description != "" {
-			work.Description = metadata.Description
-		}
-		if metadata.Language != "" {
-			work.Language = metadata.Language
-		}
-		if metadata.Genre != "" {
-			work.Genre = metadata.Genre
-		}
-		if metadata.Status != "" {
-			work.Status = metadata.Status
-		}
-		if metadata.MetadataSource != "" {
-			work.MetadataSource = metadata.MetadataSource
-		}
-		if metadata.ExternalRating != nil {
-			work.ExternalRating = cloneFloat64(metadata.ExternalRating)
-			work.ExternalRatingMax = cloneFloat64(metadata.ExternalRatingMax)
-			work.ExternalRatingSource = metadata.ExternalRatingSource
-		}
+		applyLogicalFields(work, metadata)
 		if metadata.CoverComicID != "" {
 			work.CoverComicID = metadata.CoverComicID
 		}
-		work.StoredCoverURL = metadata.CoverURL
 		work.CoverLocked = metadata.CoverLocked
 		if metadata.CoverURL != "" {
 			work.CoverURL = store.BuildLogicalWorkCoverURL(work.ID)
@@ -502,25 +576,21 @@ func ApplyWorkSortOrders(works []Work, orders map[string]int) {
 func ApplyUserWorkProgress(works []Work, progressByWork map[string]store.UserWorkProgress) {
 	for workIndex := range works {
 		work := &works[workIndex]
-		progress, ok := progressByWork[work.ID]
-		if !ok {
+		if progress, ok := progressByWork[work.ID]; ok {
+			applyWorkCursor(work, progress)
+		}
+	}
+}
+
+func applyWorkCursor(work *Work, progress store.UserWorkProgress) {
+	for index := range work.Units {
+		unit := &work.Units[index]
+		if unit.ID != progress.UnitID || unit.ComicID != progress.ComicID {
 			continue
 		}
-		unitIndex := -1
-		for index := range work.Units {
-			unit := work.Units[index]
-			if unit.ID == progress.UnitID && unit.ComicID == progress.ComicID {
-				unitIndex = index
-				break
-			}
-		}
-		if unitIndex < 0 {
-			continue
-		}
-		unit := &work.Units[unitIndex]
-		if progress.RelativePage < 0 || unit.PageCount <= 0 || progress.RelativePage >= unit.PageCount ||
+		if progress.RelativePage < 0 || progress.RelativePage >= unit.PageCount ||
 			progress.AbsolutePage != unit.StartPage+progress.RelativePage {
-			continue
+			return
 		}
 		readAt := progress.UpdatedAt.UTC().Format(time.RFC3339Nano)
 		work.ContinueComicID = progress.ComicID
@@ -535,6 +605,7 @@ func ApplyUserWorkProgress(works []Work, progressByWork map[string]store.UserWor
 		if unit.ReadingStatus == "" || unit.ReadingStatus == "unread" {
 			unit.ReadingStatus = "reading"
 		}
+		return
 	}
 }
 
@@ -561,6 +632,13 @@ func aggregateWorkReadingStatus(sources []store.ComicListItem) string {
 	return "unread"
 }
 
+func comicCoverURL(item store.ComicListItem) string {
+	if strings.TrimSpace(item.CoverURL) != "" {
+		return item.CoverURL
+	}
+	return store.BuildComicCoverURL(item.ID)
+}
+
 func appendWorkUnit(work *Work, item store.ComicListItem, title, displayLabel, internalPath string, startPage, pageCount, coverPage int) {
 	title = strings.TrimSpace(title)
 	displayLabel = strings.TrimSpace(displayLabel)
@@ -576,12 +654,20 @@ func appendWorkUnit(work *Work, item store.ComicListItem, title, displayLabel, i
 	if internalPath != "" || unitTitle == "" || strings.EqualFold(unitTitle, work.Title) {
 		unitTitle = firstNonEmpty(title, label)
 	}
-	coverURL := firstNonEmpty(item.CoverURL, store.BuildComicCoverURL(item.ID))
+	coverURL := comicCoverURL(item)
 	if internalPath != "" {
-		if coverPage < startPage {
-			coverPage = startPage
+		coverPage = startPage
+		if store.IsDrive115Comic(item.ID) {
+			coverURL = ""
+			if !item.DriveUnavailable {
+				name := archive.ChapterThumbnailName(item.ID, item.DriveRevision, startPage)
+				if info, err := archive.StatThumbnail(name); err == nil {
+					coverURL = config.JoinBasePath(fmt.Sprintf("/api/comics/%s/thumbnail?chapter=%d&v=%d", item.ID, startPage, info.ModTime().UnixNano()))
+				}
+			}
+		} else {
+			coverURL = config.JoinBasePath(fmt.Sprintf("/api/comics/%s/page/%d?thumbnail=chapter", item.ID, coverPage))
 		}
-		coverURL = config.JoinBasePath(fmt.Sprintf("/api/comics/%s/page/%d", item.ID, coverPage))
 	}
 	work.Units = append(work.Units, WorkUnit{
 		ID:               stableUnitID(work.ID, item.ID, internalPath, label),
@@ -596,6 +682,9 @@ func appendWorkUnit(work *Work, item store.ComicListItem, title, displayLabel, i
 		CoverPage:        coverPage,
 		CoverURL:         coverURL,
 		CoverAspectRatio: item.CoverAspectRatio,
+		FileFavorite:     item.IsFavorite,
+		FileRating:       item.Rating,
+		FileReadTime:     item.TotalReadTime,
 	})
 }
 
@@ -885,6 +974,15 @@ type archiveUnit struct {
 	StartPage    int
 	PageCount    int
 	CoverPage    int
+	PriorPath    string `json:",omitempty"`
+	PriorLabel   string `json:",omitempty"`
+}
+
+func (ch archiveUnit) unitID(workID, comicID, prefix string) string {
+	if ch.PriorPath != "" {
+		return stableUnitID(workID, comicID, ch.PriorPath, prefix+ch.PriorLabel)
+	}
+	return stableUnitID(workID, comicID, ch.Path, prefix+ch.DisplayLabel)
 }
 
 type archiveProbeCacheEntry struct {
@@ -894,8 +992,10 @@ type archiveProbeCacheEntry struct {
 }
 
 type archiveLayout struct {
-	Units      []archiveUnit
-	TotalPages int
+	Units        []archiveUnit
+	TotalPages   int
+	IndexVersion int  `json:",omitempty"`
+	Numbered     bool `json:",omitempty"`
 }
 
 type archiveImage struct {
@@ -945,7 +1045,10 @@ func probeArchiveLayoutUncached(filePath string) archiveLayout {
 		return archiveLayout{}
 	}
 	defer reader.Close()
-	images := archive.GetImageEntries(reader)
+	return layoutFromImages(archive.GetImageEntries(reader))
+}
+
+func layoutFromImages(images []string) archiveLayout {
 	if len(images) == 0 {
 		return archiveLayout{}
 	}
@@ -963,7 +1066,7 @@ func probeArchiveLayoutUncached(filePath string) archiveLayout {
 		}
 		base := path.Base(clean)
 		parsed = append(parsed, archiveImage{
-			pageIndex: pageIndex, dirs: dirs, base: base, isCover: isArchiveCoverName(base),
+			pageIndex: pageIndex, dirs: dirs, base: base, isCover: archive.IsComicCover(base),
 		})
 	}
 	if len(parsed) == 0 {
@@ -971,74 +1074,61 @@ func probeArchiveLayoutUncached(filePath string) archiveLayout {
 	}
 
 	wrapper := detectArchiveWorkWrapper(parsed)
-
-	type bucket struct {
-		title        string
-		displayLabel string
-		path         string
-		start        int
-		count        int
-		coverPage    int
-	}
-	buckets := make(map[string]*bucket)
-	order := make([]string, 0)
+	var units []archiveUnit
+	var loose []int
+	seen := make(map[string]bool)
+	lastPath := ""
 	for _, image := range parsed {
 		dirs := image.dirs
+		skip := 0
 		if wrapper != "" && len(dirs) > 0 && dirs[0] == wrapper {
-			dirs = dirs[1:]
+			skip = 1
 		}
-		chapterIndex := deepestArchiveChapterIndex(dirs)
-		if chapterIndex < 0 {
+		chapter := deepestArchiveChapterIndex(dirs[skip:])
+		key := ""
+		if chapter >= 0 {
+			key = strings.Join(dirs[:skip+chapter+1], "/")
+		} else if image.isCover {
 			continue
 		}
-		chapterTitle := strings.TrimSpace(dirs[chapterIndex])
-		fullParts := image.dirs[:]
-		chapterPathLength := chapterIndex + 1
-		if wrapper != "" {
-			chapterPathLength++
-		}
-		if chapterPathLength > len(fullParts) {
-			continue
-		}
-		chapterPath := strings.Join(fullParts[:chapterPathLength], "/")
-		sectionParts := dirs[:chapterIndex]
-		displayParts := append(append([]string(nil), sectionParts...), chapterTitle)
-		displayLabel := strings.Join(displayParts, " / ")
-		chapterBucket := buckets[chapterPath]
-		if chapterBucket == nil {
-			chapterBucket = &bucket{
-				title: chapterTitle, displayLabel: displayLabel, path: chapterPath,
-				start: image.pageIndex, coverPage: -1,
+		// A unit is one contiguous range. Do not stitch pages across a nested bonus.
+		n := len(units)
+		if n == 0 || key != lastPath || units[n-1].StartPage+units[n-1].PageCount != image.pageIndex {
+			u := archiveUnit{StartPage: image.pageIndex, CoverPage: image.pageIndex, Path: key}
+			if key == "" {
+				loose = append(loose, n)
+				u.Path = fmt.Sprintf("/body/%d", image.pageIndex)
+			} else {
+				u.Title = strings.TrimSpace(dirs[skip+chapter])
+				u.DisplayLabel = strings.Join(dirs[skip:skip+chapter+1], " / ")
+				if seen[key] {
+					u.Path = fmt.Sprintf("/continued/%d/%s", image.pageIndex, key)
+					u.DisplayLabel += "（续）"
+				}
+				seen[key] = true
 			}
-			buckets[chapterPath] = chapterBucket
-			order = append(order, chapterPath)
+			units = append(units, u)
+			lastPath = key
 		}
-		chapterBucket.count++
-		if image.pageIndex < chapterBucket.start {
-			chapterBucket.start = image.pageIndex
-		}
-		if image.isCover {
-			chapterBucket.coverPage = image.pageIndex
+		u := &units[len(units)-1]
+		u.PageCount++
+	}
+	if len(seen) == 0 || len(loose) > 0 {
+		inferred := inferFlatArchive(parsed, len(images), wrapper)
+		if len(seen) == 0 || inferred.Numbered {
+			return inferred
 		}
 	}
-	if len(order) == 0 {
-		return archiveLayout{TotalPages: len(images)}
+	for i, index := range loose {
+		label := "正文"
+		if len(loose) > 1 {
+			label = fmt.Sprintf("正文 %d", i+1)
+		}
+		units[index].Title, units[index].DisplayLabel = label, label
 	}
-	sort.SliceStable(order, func(i, j int) bool {
-		return naturalLess(buckets[order[i]].displayLabel, buckets[order[j]].displayLabel)
+	sort.SliceStable(units, func(i, j int) bool {
+		return naturalLess(units[i].DisplayLabel, units[j].DisplayLabel)
 	})
-	units := make([]archiveUnit, 0, len(order))
-	for _, key := range order {
-		bucket := buckets[key]
-		coverPage := bucket.coverPage
-		if coverPage < 0 {
-			coverPage = bucket.start
-		}
-		units = append(units, archiveUnit{
-			Title: bucket.title, DisplayLabel: bucket.displayLabel, Path: bucket.path,
-			StartPage: bucket.start, PageCount: bucket.count, CoverPage: coverPage,
-		})
-	}
 	return archiveLayout{Units: units, TotalPages: len(images)}
 }
 
@@ -1082,109 +1172,20 @@ func cloneArchiveLayout(layout archiveLayout) archiveLayout {
 	return layout
 }
 
-var (
-	chineseChapterPattern        = regexp.MustCompile(`(?i)第\s*[零〇一二三四五六七八九十百千万两\d]+(?:\.\d+)?\s*(?:话|話|卷|回|章|册|冊)`)
-	chineseChapterReversePattern = regexp.MustCompile(`(?i)(?:话|話|卷|回|章|册|冊)\s*[零〇一二三四五六七八九十百千万两\d]+`)
-	chineseNumberedUnitPattern   = regexp.MustCompile(`(?i)^第\s*[零〇一二三四五六七八九十百千万两\d]+(?:\.\d+)?(?:\s*(?:话|話|卷|回|章|册|冊).+|[\s._-]+.+)$`)
-	englishUnitPattern           = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:ch(?:apter)?|vol(?:ume)?|ep(?:isode)?)\.?\s*\d+`)
-	rootLevelUnitPattern         = regexp.MustCompile(`(?i)^(.+?)[\s._-]+((?:第\s*[零〇一二三四五六七八九十百千万两\d]+\s*(?:话|話|卷|回|章|册|冊).*)|(?:(?:ch(?:apter)?|vol(?:ume)?|ep(?:isode)?)\.?\s*\d+.*))$`)
-	sectionPattern               = regexp.MustCompile(`(?i)^(?:第\s*[零〇一二三四五六七八九十百千万两\d]+\s*(?:季|部|篇)|season\s*\d+|part\s*\d+|正传|前传|后传|特别篇|special|extras?)$`)
-)
-
 func splitWorkRoot(rel, title string) (root, itemLabel string, standaloneFile bool) {
-	parts := strings.Split(rel, "/")
-	if len(parts) == 0 {
-		return "", strings.TrimSpace(title), false
-	}
-	last := strings.TrimSpace(parts[len(parts)-1])
-	isFile := config.IsSupportedArchive(last) || isPDF(last)
-	if isFile {
-		stem := strings.TrimSuffix(last, filepath.Ext(last))
-		if len(parts) == 1 {
-			if matches := rootLevelUnitPattern.FindStringSubmatch(stem); len(matches) == 3 {
-				return strings.TrimSpace(matches[1]), strings.TrimSpace(matches[2]), false
-			}
-			return stem, "全文", true
-		}
-		parentParts := parts[:len(parts)-1]
-		if strings.EqualFold(strings.TrimSpace(stem), strings.TrimSpace(parentParts[len(parentParts)-1])) {
-			return strings.Join(parentParts, "/"), "全文", true
-		}
-		if rootParts := trimSectionParents(parentParts); len(rootParts) < len(parentParts) {
-			labelParts := append(append([]string(nil), parentParts[len(rootParts):]...), stem)
-			return strings.Join(rootParts, "/"), strings.Join(labelParts, " / "), false
-		}
-		if archiveNameLooksLikeUnit(stem, parentParts[len(parentParts)-1]) {
-			rootParts := trimSectionParents(parentParts)
-			labelParts := append(append([]string(nil), parentParts[len(rootParts):]...), stem)
-			return strings.Join(rootParts, "/"), strings.Join(labelParts, " / "), false
-		}
-		standaloneParts := append(append([]string(nil), parentParts...), stem)
-		return strings.Join(standaloneParts, "/"), "全文", true
-	}
-	if len(parts) >= 2 {
-		parentParts := parts[:len(parts)-1]
-		rootParts := trimSectionParents(parentParts)
-		labelParts := parts[len(rootParts):]
-		return strings.Join(rootParts, "/"), strings.Join(labelParts, " / "), false
-	}
-	return parts[0], strings.TrimSpace(title), false
-}
-
-func trimSectionParents(parts []string) []string {
-	end := len(parts)
-	for end > 1 && sectionPattern.MatchString(strings.TrimSpace(parts[end-1])) {
-		end--
-	}
-	return parts[:end]
-}
-
-func archiveNameLooksLikeUnit(stem, parentBase string) bool {
-	if isCategoryLikeWorkWrapper(parentBase) {
-		return false
-	}
-	return looksLikeUnitLabel(stem)
+	return workmodel.SplitWorkRoot(rel, title)
 }
 
 func looksLikeUnitLabel(value string) bool {
-	return isChapterUnitLabel(value) || isSectionLabel(value)
+	return workmodel.LooksLikeUnitLabel(value)
 }
 
 func isChapterUnitLabel(value string) bool {
-	name := strings.TrimSpace(value)
-	if name == "" {
-		return false
-	}
-	lower := strings.ToLower(name)
-	if chineseChapterPattern.MatchString(name) || chineseChapterReversePattern.MatchString(name) || chineseNumberedUnitPattern.MatchString(name) || englishUnitPattern.MatchString(name) {
-		return true
-	}
-	for _, marker := range []string{"序章", "终章", "終章", "番外", "特典", "后记", "後記", "extra", "prologue", "epilogue"} {
-		if strings.Contains(lower, strings.ToLower(marker)) {
-			return true
-		}
-	}
-	return false
+	return workmodel.IsChapterUnitLabel(value)
 }
 
 func isSectionLabel(value string) bool {
-	return sectionPattern.MatchString(strings.TrimSpace(value))
-}
-
-func isCategoryLikeWorkWrapper(name string) bool {
-	name = strings.TrimSpace(strings.ToLower(name))
-	if name == "" {
-		return false
-	}
-	if strings.HasPrefix(name, "format-") {
-		return true
-	}
-	switch name {
-	case "国漫", "大陆漫画", "日漫", "韩漫", "漫画", "manga", "comic", "comics", "pdf", "nowen":
-		return true
-	default:
-		return false
-	}
+	return workmodel.IsSectionLabel(value)
 }
 
 func workTitle(root, fallback string) string {
@@ -1225,40 +1226,53 @@ func isPDF(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".pdf")
 }
 
-func isArchiveCoverName(base string) bool {
-	name := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(base, filepath.Ext(base))))
-	switch name {
-	case "cover", "folder", "poster", "front", "封面":
+func isComicContainer(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".cbz", ".zip", ".cbr", ".rar", ".7z", ".cb7":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-func resolveWorkComicPath(item store.ComicListItem, rel string) (string, bool) {
-	if strings.TrimSpace(item.LibraryID) != "" {
-		if filePath, _, err := FindComicFilePath(item.ID); err == nil && filePath != "" {
-			return filePath, true
+func workPathResolver() func(store.ComicListItem) (string, bool) {
+	rootsByLibrary := make(map[string][]string)
+	return func(item store.ComicListItem) (string, bool) {
+		if isDrive115Source(item.ID, item.LibraryID, item.Filename) || store.IsDrive115Root(item.RelativePath) {
+			return "", false
 		}
-		if library, err := store.GetLibraryByID(item.LibraryID); err == nil && library != nil {
-			roots := library.RootPaths
-			if len(roots) == 0 {
-				roots = []string{library.RootPath}
+		rel := normalizeWorkPath(firstNonEmpty(item.RelativePath, item.Filename))
+		if item.LibraryID != "" && store.DB() != nil {
+			roots, loaded := rootsByLibrary[item.LibraryID]
+			if !loaded {
+				if lib, err := store.GetLibraryByID(item.LibraryID); err == nil && lib != nil {
+					roots = lib.RootPaths
+				}
+				rootsByLibrary[item.LibraryID] = roots
 			}
-			for _, root := range roots {
-				filePath := filepath.Join(root, filepath.FromSlash(rel))
-				if _, err := os.Stat(filePath); err == nil {
-					return filePath, true
+			if file, ok := findWorkArchive(roots, item.Filename); ok {
+				return file, true
+			}
+			if rel != item.Filename {
+				if file, ok := findWorkArchive(roots, rel); ok {
+					return file, true
 				}
 			}
 		}
+		return findWorkArchive([]string{os.Getenv("COMICS_DIR"), config.GetComicsDir()}, rel)
 	}
-	for _, root := range []string{os.Getenv("COMICS_DIR"), config.GetComicsDir()} {
-		if strings.TrimSpace(root) != "" {
-			filePath := filepath.Join(root, filepath.FromSlash(rel))
-			if _, err := os.Stat(filePath); err == nil {
-				return filePath, true
-			}
+}
+
+func findWorkArchive(roots []string, relative string) (string, bool) {
+	if !filepath.IsLocal(relative) {
+		return "", false
+	}
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		file := filepath.Join(root, filepath.FromSlash(relative))
+		if _, err := os.Stat(file); err == nil {
+			return file, true
 		}
 	}
 	return "", false

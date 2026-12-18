@@ -12,6 +12,7 @@ export interface ReadingActivityPayload {
   workId?: string;
   unitId?: string;
   relativePage?: number;
+  positionRatio?: number;
 }
 
 export async function recordReadingActivity(

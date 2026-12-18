@@ -1,4 +1,7 @@
 import type {
+  ComicEdition,
+  ComicLocation,
+  EditionAction,
   Work,
   WorkComicState,
   WorkReadingTarget,
@@ -6,6 +9,7 @@ import type {
   WorkUnit,
 } from "@/types/work";
 import type { Comic } from "@/types/comic";
+import { driveOpening } from "./reader/workNavigation.ts";
 import type { ApiComic } from "@/hooks/useComicTypes";
 
 export function buildWorkQuery(options: WorkQueryOptions = {}): string {
@@ -24,15 +28,14 @@ export function buildWorkQuery(options: WorkQueryOptions = {}): string {
   if (options.sortOrder) params.set("sortOrder", options.sortOrder);
   if (options.page) params.set("page", String(options.page));
   if (options.pageSize) params.set("pageSize", String(options.pageSize));
+  if (options.excludeWorkId) params.set("excludeWorkId", options.excludeWorkId);
   return params.toString();
 }
 
 export function indexWorksByComicId(works: Work[]): Map<string, Work> {
   const result = new Map<string, Work>();
   for (const work of works) {
-    if (work.representativeComicId) result.set(work.representativeComicId, work);
-    if (work.coverComicId) result.set(work.coverComicId, work);
-    for (const unit of work.units || []) result.set(unit.comicId, work);
+    for (const id of getWorkComicIds(work)) result.set(id, work);
   }
   return result;
 }
@@ -75,11 +78,78 @@ export function canManageWorkLibrary(
     || libraries.some((library) => library.id === libraryId && library.canManage);
 }
 
+// Only expand alternatives for display, lookup and physical operations, never for reading order.
+export function getUnitEditions(unit: WorkUnit): WorkUnit[] {
+  if (!unit.editions?.length) return [unit];
+  // Keep version numbers stable when a different edition becomes the reading target.
+  if (unit.editions.some(other => other.id === unit.id)) {
+    return unit.editions.map(other => other.id === unit.id ? unit : other);
+  }
+  return [unit, ...unit.editions];
+}
+
+export function unitFormat(unit: Pick<WorkUnit, "format" | "relativePath">): string {
+  const extension = unit.relativePath?.match(/\.([a-z0-9]+)$/i)?.[1];
+  return (unit.format?.trim() || extension || "未知格式").toUpperCase();
+}
+
+export interface WorkFile {
+  unit: WorkUnit;
+  unitCount: number;
+  whole: boolean;
+}
+
+export function getWorkFiles(work: Pick<Work, "id" | "units">): WorkFile[] {
+  const files = new Map<string, WorkFile>();
+  for (const volume of work.units) {
+    for (const unit of getUnitEditions(volume)) {
+      if (!unit.comicId || unit.workId !== work.id) continue;
+      const existing = files.get(unit.comicId);
+      if (existing) {
+        existing.unitCount++;
+        existing.whole = false;
+      } else {
+        files.set(unit.comicId, { unit, unitCount: 1, whole: !unit.internalPath && unit.startPage === 0 });
+      }
+    }
+  }
+  return [...files.values()];
+}
+
+export function editionSelectionError(files: WorkFile[], ids: Set<string>, action: EditionAction): string {
+  if (!ids.size) return "请先选择整本文件";
+  const selected = files.filter(({ unit }) => ids.has(unit.comicId));
+  if (selected.length !== ids.size || selected.some((file) => !file.whole)) return "只能选择本作品中的整本文件";
+  if (action !== "bind") return "";
+  if (ids.size < 2) return "绑定至少需要两个文件";
+  const formats = selected.map(({ unit }) => unitFormat(unit));
+  if (formats.includes("目录") || formats.includes("未知格式") || new Set(formats).size !== ids.size) return "绑定的文件须为不同的已知格式";
+  return "";
+}
+
+export function buildFileLocationPath(location: ComicLocation): string {
+  return `/books?${new URLSearchParams({
+    view: "files", libraryId: location.libraryId, dir: location.directory, focus: location.comicId,
+  })}`;
+}
+
+export function buildEditionReaderPath(edition: ComicEdition): string {
+  const id = encodeURIComponent(edition.id);
+  // An explicit chapter would override the novel's saved intra-chapter position.
+  if (edition.type === "novel") return `/novel/${id}`;
+  const params = new URLSearchParams({ page: String(Math.max(0, edition.lastReadPage || 0)) });
+  if (edition.workId) {
+    params.set("workId", edition.workId);
+    if (edition.unitId) params.set("unitId", edition.unitId);
+  }
+  return `/reader/${id}?${params}`;
+}
+
 export function getWorkComicIds(
   work: Pick<Work, "units" | "representativeComicId" | "coverComicId">,
 ): string[] {
   return [...new Set([
-    ...(work.units || []).map((unit) => unit.comicId),
+    ...(work.units || []).flatMap(getUnitEditions).map((unit) => unit.comicId),
     work.representativeComicId,
     work.coverComicId,
   ].filter((id): id is string => Boolean(id)))];
@@ -134,10 +204,9 @@ export function workToComic(work: Work): Comic {
     addedAt: work.addedAt,
     lastRead: work.lastReadAt || undefined,
     lastReadAt: work.lastReadAt,
-    progress:
-      work.continueUnitId && work.continuePage !== undefined
-        ? calculateWorkProgress(work, work.continueUnitId, work.continuePage)
-        : 0,
+    progress: readingTarget?.isContinue
+      ? calculateWorkProgress(work, readingTarget.unit.id, readingTarget.page)
+      : 0,
     isFavorite: work.isFavorite,
     rating: work.rating || undefined,
     lastReadPage: work.continuePage,
@@ -153,6 +222,8 @@ export function workToComic(work: Work): Comic {
     representativeComicId: work.representativeComicId || work.coverComicId,
     detailHref: buildWorkDetailPath(work.id),
     readHref: target,
+    readState: readingTarget?.unit.comicId.startsWith('c115_')
+      ? { opening: driveOpening(work, readingTarget.unit, readingTarget.page) } : undefined,
   };
 }
 
@@ -164,9 +235,12 @@ export function calculateWorkProgress(
   const units = [...(work.units || [])].sort(
     (left, right) => left.sortIndex - right.sortIndex,
   );
-  const index = units.findIndex((unit) => unit.id === unitId);
-  if (index < 0 || work.pageCount <= 0) return 0;
-  const unit = units[index];
+  const index = units.findIndex((unit) => unit.id === unitId || unit.editions?.some((item) => item.id === unitId));
+  if (index < 0) return 0;
+  const volume = units[index];
+  const unit = getUnitEditions(volume).find((item) => item.id === unitId)!;
+  const total = work.pageCount - volume.pageCount + unit.pageCount;
+  if (total <= 0) return 0;
   const completedBefore = units
     .slice(0, index)
     .reduce((sum, item) => sum + Math.max(0, item.pageCount), 0);
@@ -182,7 +256,7 @@ export function calculateWorkProgress(
     Math.max(
       0,
       Math.round(
-        ((completedBefore + relativePage + 1) / work.pageCount) * 100,
+        ((completedBefore + relativePage + 1) / total) * 100,
       ),
     ),
   );
@@ -266,7 +340,7 @@ function hasStarted(state?: WorkComicState): boolean {
     || state.readingStatus === "finished";
 }
 
-function timestamp(state?: WorkComicState): number {
+function timestamp(state?: Pick<WorkUnit, "lastReadAt">): number {
   if (!state?.lastReadAt) return 0;
   const value = Date.parse(state.lastReadAt);
   return Number.isFinite(value) ? value : 0;
@@ -279,54 +353,46 @@ function unitContainsPage(unit: WorkUnit, page: number): boolean {
   return page >= unit.startPage && page < end;
 }
 
+function clampUnitPage(unit: WorkUnit, absolute: number): number {
+  const page = Math.max(unit.startPage, absolute);
+  return unit.pageCount > 0 ? Math.min(page, unit.startPage + unit.pageCount - 1) : page;
+}
+
+// Unit progress is relative; file progress and reader URLs are absolute.
+export function unitProgress(unit: WorkUnit, work?: Work) {
+  const current = !!work && work.continueUnitId === unit.id && (!work.continueComicId || work.continueComicId === unit.comicId);
+  const relative = unit.lastReadPage || 0;
+  const started = current || relative > 0 || !!unit.lastReadAt
+    || unit.readingStatus === "reading" || unit.readingStatus === "finished";
+  const page = clampUnitPage(unit, (current ? work?.continuePage : undefined) ?? (unit.startPage + relative));
+  const percentage = started && unit.pageCount > 0
+    ? Math.round(((page - unit.startPage + 1) / unit.pageCount) * 100) : 0;
+  return { page, started, percentage };
+}
+
 export function selectWorkReadingTarget(
   work: Work,
   comicStates: Record<string, WorkComicState | undefined>,
 ): WorkReadingTarget | null {
-  const units = [...(work.units || [])].sort(
-    (left, right) => left.sortIndex - right.sortIndex,
-  );
+  const units = [...(work.units || [])]
+    .sort((left, right) => left.sortIndex - right.sortIndex)
+    .flatMap(getUnitEditions);
   if (units.length === 0) return null;
 
-  if (work.continueComicId) {
-    const continuePage = Math.max(0, work.continuePage || 0);
-    const matchingUnits = units.filter(
-      (unit) => unit.comicId === work.continueComicId,
-    );
-    const unit =
-      matchingUnits.find((candidate) => candidate.id === work.continueUnitId)
-      || matchingUnits.find((candidate) =>
-        unitContainsPage(candidate, continuePage),
-      )
-      || matchingUnits[0];
+  if (work.continueComicId || work.continueUnitId) {
+    const matching = work.continueComicId
+      ? units.filter((unit) => unit.comicId === work.continueComicId) : units;
+    const unit = matching.find((item) => item.id === work.continueUnitId)
+      || (work.continueComicId ? matching.find((item) => unitContainsPage(item, work.continuePage ?? 0)) || matching[0] : undefined);
     if (unit) {
-      return { unit, page: continuePage, isContinue: true };
+      const page = clampUnitPage(unit, work.continuePage ?? unitProgress(unit).page);
+      return { unit, page, isContinue: true };
     }
   }
 
-  const unitWithProgress = units
-    .filter((unit) =>
-      unit.lastReadPage !== undefined
-      && (
-        unit.lastReadPage > 0
-        || Boolean(unit.lastReadAt)
-        || unit.readingStatus === "reading"
-        || unit.readingStatus === "finished"
-      ),
-    )
-    .sort((left, right) =>
-      Date.parse(right.lastReadAt || "") - Date.parse(left.lastReadAt || ""),
-    )[0];
-  if (unitWithProgress) {
-    return {
-      unit: unitWithProgress,
-      page: Math.max(
-        unitWithProgress.startPage,
-        unitWithProgress.lastReadPage || unitWithProgress.startPage,
-      ),
-      isContinue: true,
-    };
-  }
+  const latest = units.filter((unit) => unitProgress(unit).started)
+    .sort((left, right) => timestamp(right) - timestamp(left))[0];
+  if (latest) return { unit: latest, page: unitProgress(latest).page, isContinue: true };
 
   const startedComicIds = [...new Set(units.map((unit) => unit.comicId))]
     .filter((comicId) => hasStarted(comicStates[comicId]))
@@ -352,13 +418,5 @@ export function selectWorkReadingTarget(
     comicUnits.find((candidate) => unitContainsPage(candidate, page))
     || comicUnits[0]
     || units[0];
-  const unitEnd = unit.pageCount > 0
-    ? unit.startPage + unit.pageCount - 1
-    : page;
-
-  return {
-    unit,
-    page: Math.max(unit.startPage, Math.min(page, unitEnd)),
-    isContinue: true,
-  };
+  return { unit, page: clampUnitPage(unit, page), isContinue: true };
 }

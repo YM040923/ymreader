@@ -1,11 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useCallback, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from "react";
+import { reflowWebtoon, webtoonOffsets, webtoonPageAt } from "@/lib/reader/webtoonLayout";
 import { useTranslation } from "@/lib/i18n";
 import type { ReaderTheme } from "@/components/reader/ReaderToolbar";
 import { useImagePreloader } from "@/hooks/useImagePreloader";
+import { displayStripImage } from '@/lib/reader/imagePreload';
+import { useStripPlayback, type StripPlayback } from '@/hooks/useStripPlayback';
 
 interface WebtoonViewProps {
+  playback?: StripPlayback;
   pages: string[];
   currentPage: number;
   onPageChange: (page: number) => void;
@@ -14,8 +18,10 @@ interface WebtoonViewProps {
   readerTheme?: ReaderTheme;
   containerWidth?: string;
   preloadCount?: number;
-  /** 漫画 ID，用于触发后端预热 */
   comicId?: string;
+  physicalPage?: number;
+  physicalTotal?: number;
+  jumpVersion?: number;
   /** 滚动超出边界时触发 */
   onBoundaryReached?: (direction: "next" | "prev") => void;
   /** 下一卷信息（用于底部提示） */
@@ -23,16 +29,10 @@ interface WebtoonViewProps {
   imageFilter?: string;
 }
 
-/** Estimated page height for skeleton placeholders */
-const ESTIMATED_PAGE_HEIGHT = 1200;
-/** Number of pages to render outside viewport (buffer) */
 const RENDER_BUFFER = 5;
-/** 超出此范围的页面不创建 DOM 节点（用累加高度占位） */
-const DOM_BUFFER = 15;
-/** 滚动事件报告页码变化的节流间隔 (ms) */
-const SCROLL_REPORT_THROTTLE = 100;
 
 export default function WebtoonView({
+  playback,
   pages,
   currentPage,
   onPageChange,
@@ -42,26 +42,29 @@ export default function WebtoonView({
   containerWidth,
   preloadCount = 5,
   comicId,
+  physicalPage,
+  physicalTotal,
+  jumpVersion = 0,
   onBoundaryReached,
   nextVolumeTitle,
   imageFilter = "",
 }: WebtoonViewProps) {
+  const cloud = !!comicId?.startsWith('c115_');
   const containerRef = useRef<HTMLDivElement>(null);
-  const pageRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const isScrollingRef = useRef(false);
-  const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // 记录上一次由滚动事件报告的页码，用于区分“外部跳转”和“滚动同步”
-  const lastScrollReportedPage = useRef(currentPage);
-  // 外部跳转的防抖 RAF id
-  const jumpRafRef = useRef<number>(0);
-  // 滚动报告节流时间戳
-  const lastScrollReportTime = useRef(0);
+  const columnRef = useRef<HTMLDivElement>(null);
   const t = useTranslation();
-  // Track which pages are "in range" to render
-  const [renderRange, setRenderRange] = useState({ start: 0, end: Math.min(RENDER_BUFFER * 2, pages.length - 1) });
-
-  // Track loaded image heights for accurate positioning
-  const [pageHeights, setPageHeights] = useState<Map<number, number>>(new Map());
+  const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [ratios, setRatios] = useState(() => new Map<string, number>());
+  const offsets = useMemo(
+    () => webtoonOffsets(pages, ratios, viewport.width, !!useRealData),
+    [pages, ratios, viewport.width, useRealData],
+  );
+  const [range, setRange] = useState({ start: Math.max(0, currentPage - RENDER_BUFFER), end: currentPage + RENDER_BUFFER + 1 });
+  const previousLayout = useRef<{ offsets: number[]; height: number } | null>(null);
+  const lastPosition = useRef(0);
+  const reported = useRef<number | null>(null);
+  const target = useRef<number | null>(currentPage);
+  const previousJump = useRef(jumpVersion);
 
   // Track which pages failed to load
   const [errorPages, setErrorPages] = useState<Set<number>>(new Set());
@@ -78,103 +81,70 @@ export default function WebtoonView({
   const isPinchingRef = useRef(false);
   const scaleRef = useRef(1);
 
-  // Preload images ahead of current page
-  useImagePreloader(pages, currentPage, preloadCount, comicId);
+  const preloads = useImagePreloader(pages, currentPage, preloadCount, comicId, physicalPage, physicalTotal, { mode: 'webtoon' });
+  useStripPlayback(containerRef, 'vertical', scale === 1 ? playback : undefined);
 
-  // Update render range based on scroll position
-  const updateRenderRange = useCallback(() => {
+  useLayoutEffect(() => {
+    const container = containerRef.current!;
+    const column = columnRef.current!;
+    const measure = () => {
+      const width = column.clientWidth;
+      const height = container.clientHeight;
+      if (!width || !height) return;
+      setViewport((old) => old.width === width && old.height === height ? old : { width, height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    observer.observe(column);
+    return () => observer.disconnect();
+  }, []);
+
+  const updateRange = useCallback((top: number, height: number) => {
+    const buffer = cloud ? 0 : RENDER_BUFFER;
+    const start = Math.max(0, webtoonPageAt(offsets, top) - buffer);
+    const end = Math.min(pages.length, webtoonPageAt(offsets, top + height - 1) + buffer + 1);
+    setRange((old) => old.start === start && old.end === end ? old : { start, end });
+  }, [cloud, offsets, pages.length]);
+
+  useLayoutEffect(() => {
+    if (currentPage !== reported.current || jumpVersion !== previousJump.current) {
+      target.current = currentPage;
+      setScale(1);
+      setTranslate({ x: 0, y: 0 });
+    }
+    reported.current = currentPage;
+    previousJump.current = jumpVersion;
+  }, [currentPage, jumpVersion]);
+
+  useLayoutEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
-
-    const scrollTop = container.scrollTop;
-    const viewportHeight = container.clientHeight;
-    const viewCenter = scrollTop + viewportHeight / 3;
-
-    // Determine which page is at center
-    let accumulatedHeight = 0;
-    let centerPage = 0;
-
-    for (let i = 0; i < pages.length; i++) {
-      const h = pageHeights.get(i) ?? ESTIMATED_PAGE_HEIGHT;
-      if (accumulatedHeight + h > viewCenter) {
-        centerPage = i;
-        break;
-      }
-      accumulatedHeight += h;
-      if (i === pages.length - 1) centerPage = i;
+    if (!container || !pages.length || !viewport.height) return;
+    const previous = previousLayout.current;
+    if (target.current !== null) {
+      container.scrollTop = offsets[Math.min(target.current, pages.length - 1)];
+    } else if (previous && (previous.offsets !== offsets || previous.height !== viewport.height)) {
+      container.scrollTop = reflowWebtoon(previous.offsets, offsets, lastPosition.current, previous.height, viewport.height);
     }
+    lastPosition.current = container.scrollTop;
+    previousLayout.current = { offsets, height: viewport.height };
+    updateRange(container.scrollTop, viewport.height);
+  }, [currentPage, jumpVersion, offsets, pages.length, updateRange, viewport.height]);
 
-    const newStart = Math.max(0, centerPage - RENDER_BUFFER);
-    const newEnd = Math.min(pages.length - 1, centerPage + RENDER_BUFFER);
-
-    setRenderRange((prev) => {
-      if (prev.start !== newStart || prev.end !== newEnd) {
-        return { start: newStart, end: newEnd };
-      }
-      return prev;
-    });
-
-    return centerPage;
-  }, [pages.length, pageHeights]);
-
-  // Reset zoom when page changes externally (e.g. bookmark jump, progress bar drag)
-  useEffect(() => {
-    if (isScrollingRef.current) return;
-    if (currentPage === lastScrollReportedPage.current) return;
-
-    // External jump detected — reset zoom state
-    setScale(1);
-    setTranslate({ x: 0, y: 0 });
-
-    // 取消上一次未执行的跳转，避免堆积
-    if (jumpRafRef.current) cancelAnimationFrame(jumpRafRef.current);
-
-    // 先确保目标页面在渲染范围内
-    const newStart = Math.max(0, currentPage - RENDER_BUFFER);
-    const newEnd = Math.min(pages.length - 1, currentPage + RENDER_BUFFER);
-    setRenderRange({ start: newStart, end: newEnd });
-
-    // 使用 rAF 等待渲染完成后再滚动，并通过取消机制避免堆积
-    jumpRafRef.current = requestAnimationFrame(() => {
-      jumpRafRef.current = 0;
-      const container = containerRef.current;
-      if (!container) return;
-
-      // 计算目标位置（始终用累加高度计算，避免 scrollIntoView 对未渲染元素的依赖）
-      let targetTop = 0;
-      for (let i = 0; i < currentPage; i++) {
-        targetTop += pageHeights.get(i) ?? ESTIMATED_PAGE_HEIGHT;
-      }
-      container.scrollTop = targetTop;
-
-      // 更新滚动报告页码，防止滚动事件再次触发 onPageChange
-      lastScrollReportedPage.current = currentPage;
-    });
-  }, [currentPage, pages.length, pageHeights]);
-  const handleScroll = useCallback(() => {
-    isScrollingRef.current = true;
-    if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
-    scrollTimeoutRef.current = setTimeout(() => {
-      isScrollingRef.current = false;
-    }, 150);
-
-    // Skip virtualization range update during an active pinch gesture
-    if (isPinchingRef.current) return;
-
-    const centerPage = updateRenderRange();
-
-    // When zoomed in, suppress page-change reporting to avoid
-    // panning-triggered scroll events resetting the zoom state.
-    if (scale > 1) return;
-
-    // 节流页码报告：避免高频触发父组件状态更新
-    const now = Date.now();
-    if (centerPage !== undefined && centerPage !== currentPage && now - lastScrollReportTime.current >= SCROLL_REPORT_THROTTLE) {
-      lastScrollReportTime.current = now;
-      lastScrollReportedPage.current = centerPage;
-      onPageChange(centerPage);
+  const handleScroll = () => {
+    const container = containerRef.current;
+    if (!container || isPinchingRef.current || scale > 1) return;
+    const top = Math.max(0, container.scrollTop);
+    if (top === lastPosition.current) return;
+    lastPosition.current = top;
+    target.current = null;
+    updateRange(top, container.clientHeight);
+    const page = webtoonPageAt(offsets, top + container.clientHeight / 3);
+    if (page !== reported.current) {
+      reported.current = page;
+      onPageChange(page);
     }
-  }, [currentPage, onPageChange, updateRenderRange, scale]);
+  };
 
   // Sync scale to ref for use in non-React event listeners
   useEffect(() => {
@@ -196,16 +166,10 @@ export default function WebtoonView({
     return () => el.removeEventListener("touchmove", onTouchMove);
   }, []);
 
-  // Record actual image height after load
-  const handleImageLoad = useCallback((index: number, e: React.SyntheticEvent<HTMLImageElement>) => {
-    const img = e.currentTarget;
-    if (img.naturalHeight > 0) {
-      setPageHeights((prev) => {
-        const next = new Map(prev);
-        next.set(index, img.clientHeight);
-        return next;
-      });
-    }
+  const handleImageLoad = useCallback((url: string, img: HTMLImageElement) => {
+    if (!img.naturalHeight || !img.naturalWidth) return;
+    const ratio = img.naturalHeight / img.naturalWidth;
+    setRatios((prev) => prev.get(url) === ratio ? prev : new Map(prev).set(url, ratio));
   }, []);
 
   // Touch gesture handlers for double-tap zoom, pinch-to-zoom, and pan
@@ -323,10 +287,8 @@ export default function WebtoonView({
     }
   };
 
-  // Initialize render range
-  useEffect(() => {
-    updateRenderRange();
-  }, [updateRenderRange]);
+  const start = Math.min(range.start, pages.length);
+  const end = Math.min(range.end, pages.length);
 
   return (
     <div
@@ -340,9 +302,10 @@ export default function WebtoonView({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      style={scale > 1 ? { touchAction: "none" } : undefined}
+      style={{ overflowAnchor: "none", touchAction: scale > 1 ? "none" : undefined }}
     >
       <div
+        ref={columnRef}
         className="mx-auto"
         style={{
           ...(containerWidth ? { width: containerWidth, maxWidth: "100%" } : { maxWidth: "48rem" }),
@@ -351,98 +314,51 @@ export default function WebtoonView({
           transition: isPanningRef.current ? "none" : "transform 0.2s ease-out",
         }}
       >
-        {/* 顶部不在 DOM 范围内的页面用一个合并占位元素 */}
-        {(() => {
-          const domStart = Math.max(0, renderRange.start - DOM_BUFFER);
-          if (domStart > 0) {
-            let h = 0;
-            for (let i = 0; i < domStart; i++) h += pageHeights.get(i) ?? ESTIMATED_PAGE_HEIGHT;
-            return <div style={{ height: h }} />;
-          }
-          return null;
-        })()}
-
-        {pages.map((pageUrl, index) => {
-          const domStart = Math.max(0, renderRange.start - DOM_BUFFER);
-          const domEnd = Math.min(pages.length - 1, renderRange.end + DOM_BUFFER);
-          // 超出 DOM 缓冲区的页面不创建节点
-          if (index < domStart || index > domEnd) return null;
-
-          const isInRange = index >= renderRange.start && index <= renderRange.end;
-          const estimatedHeight = pageHeights.get(index) ?? ESTIMATED_PAGE_HEIGHT;
-
+        <div style={{ height: offsets[start] }} />
+        {pages.slice(start, end).map((pageUrl, localIndex) => {
+          const index = start + localIndex;
+          const loaded = !useRealData || ratios.has(pageUrl);
           return (
             <div
-              key={index}
-              ref={(el) => {
-                pageRefs.current[index] = el;
-              }}
-              className="relative w-full"
-              style={!isInRange ? { height: estimatedHeight } : undefined}
+              key={`${index}:${pageUrl}`}
+              data-reading-pending={errorPages.has(index) ? 'error' : loaded ? undefined : 'loading'}
+              className="relative w-full overflow-clip"
+              style={{ height: offsets[index + 1] - offsets[index] }}
             >
-              {isInRange ? (
-                useRealData ? (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  errorPages.has(index) ? (
-                    <div
-                      className={`w-full flex items-center justify-center py-16 ${readerTheme === "day" ? "bg-gray-200" : "bg-white/5"}`}
-                    >
-                      <div className="flex flex-col items-center gap-2 text-center">
-                        <span className="text-2xl">⚠️</span>
-                        <p className={`text-xs ${readerTheme === "day" ? "text-gray-400" : "text-white/40"}`}>第 {index + 1} 页加载失败，请重试</p>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setErrorPages(prev => { const next = new Set(prev); next.delete(index); return next; }); }}
-                        className="min-h-[44px] rounded-lg bg-accent/20 px-4 py-2 text-xs font-medium text-accent hover:bg-accent/30 active:bg-accent/40 transition-colors"
-                        >重试</button>
-                      </div>
-                    </div>
-                  ) : (
-                    <img
-                      src={pageUrl}
-                      alt={`Page ${index + 1}`}
-                      className="w-full h-auto block"
-                      style={imageFilter ? { filter: imageFilter } : undefined}
-                      loading={Math.abs(index - currentPage) < 3 ? "eager" : "lazy"}
-                      onLoad={(e) => handleImageLoad(index, e)}
-                      onError={() => setErrorPages(prev => new Set(prev).add(index))}
-                    />
-                  )
-                ) : (
-                  <div className="relative aspect-2/3 w-full">
-                    {/* Next/Image for mock data */}
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={pageUrl}
-                      alt={`Page ${index + 1}`}
-                      className="w-full h-auto object-contain"
-                      style={imageFilter ? { filter: imageFilter } : undefined}
-                      loading={Math.abs(index - currentPage) < 3 ? "eager" : "lazy"}
-                    />
+              {errorPages.has(index) ? (
+                <div className={`flex h-full w-full justify-center ${readerTheme === "day" ? "bg-gray-200" : "bg-white/5"}`}>
+                  <div className="sticky top-0 flex h-full max-h-dvh flex-col items-center justify-center gap-2 text-center">
+                    <p className={`text-xs ${readerTheme === "day" ? "text-gray-600" : "text-white/70"}`}>第 {index + 1} 页加载失败，请重试</p>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setErrorPages((prev) => {
+                          const next = new Set(prev);
+                          next.delete(index);
+                          return next;
+                        });
+                      }}
+                      className="min-h-[44px] rounded-lg bg-accent/20 px-4 py-2 text-xs font-medium text-accent hover:bg-accent/30 active:bg-accent/40 transition-colors"
+                    >重试</button>
                   </div>
-                )
-              ) : (
-                /* Skeleton placeholder */
-                <div
-                  className={`w-full animate-pulse ${
-                    readerTheme === "day" ? "bg-gray-200" : "bg-white/5"
-                  }`}
-                  style={{ height: estimatedHeight }}
+                </div>
+              ) : displayStripImage(cloud, index, currentPage, ratios.has(pages[currentPage]) || loaded) && (
+                <img
+                  fetchPriority={index === currentPage ? 'high' : 'auto'}
+                  data-reader-url={pageUrl}
+                  src={preloads.source(pageUrl)}
+                  alt={`Page ${index + 1}`}
+                  className={`block h-full w-full ${loaded ? "" : "opacity-0"}`}
+                  style={imageFilter ? { filter: imageFilter } : undefined}
+                  loading={Math.abs(index - currentPage) < 3 ? "eager" : "lazy"}
+                  onLoad={(e) => handleImageLoad(pageUrl, e.currentTarget)}
+                  onError={() => { preloads.forget(pageUrl); setErrorPages(prev => new Set(prev).add(index)); }}
                 />
               )}
             </div>
           );
         })}
-
-        {/* 底部不在 DOM 范围内的页面用一个合并占位元素 */}
-        {(() => {
-          const domEnd = Math.min(pages.length - 1, renderRange.end + DOM_BUFFER);
-          if (domEnd < pages.length - 1) {
-            let h = 0;
-            for (let i = domEnd + 1; i < pages.length; i++) h += pageHeights.get(i) ?? ESTIMATED_PAGE_HEIGHT;
-            return <div style={{ height: h }} />;
-          }
-          return null;
-        })()}
+        <div style={{ height: offsets[pages.length] - offsets[end] }} />
 
         <div className="flex items-center justify-center py-16 pb-[calc(env(safe-area-inset-bottom)+4rem)]">
           <div className="text-center">
@@ -462,7 +378,7 @@ export default function WebtoonView({
       {/* Zoom level indicator */}
       {scale > 1 && (
         <div className="fixed bottom-20 right-4 z-50 pointer-events-none">
-          <div className="rounded-full bg-zinc-900/80 backdrop-blur-xl border border-white/[0.08] px-3.5 py-1.5 text-sm font-medium text-white shadow-lg shadow-black/40">
+          <div className="rounded-full bg-elevated px-3.5 py-1.5 text-sm font-medium text-foreground shadow-float">
             {Math.round(scale * 100)}%
           </div>
         </div>

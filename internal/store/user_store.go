@@ -98,6 +98,26 @@ func UpdateUserProfile(userID, nickname string) error {
 	return err
 }
 
+func ResetReaderPassword(adminID, verifiedHash, readerID, newHash string) error {
+	tx, err := writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE User SET password=?, updatedAt=? WHERE id=? AND role='user'
+		AND EXISTS (SELECT 1 FROM User WHERE id=? AND role='admin' AND password=?)`, newHash, time.Now(), readerID, adminID, verifiedHash)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.Exec(`DELETE FROM UserSession WHERE userId=?`, readerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // DeleteUser removes a user by ID (cascade deletes sessions).
 func DeleteUser(userID string) error {
 	_, err := db.Exec(`DELETE FROM "User" WHERE "id" = ?`, userID)

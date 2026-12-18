@@ -1,75 +1,32 @@
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
-const panel = readFileSync(
-  new URL("../src/components/SiteSettingsPanel.tsx", import.meta.url),
-  "utf8",
-);
+const read = path => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
+const panel = read('components/SiteSettingsPanel.tsx');
+const batch = read('lib/stores/scraper-batch-actions.ts');
+assert.doesNotMatch(panel, /\/api\/metadata\/batch\b/);
+assert.match(panel, /consumeBatchSSE\(res, "done", setTranslateProgress\)/);
+assert.match(panel, /success:\s*result\.translated\s*\?\?\s*0/);
+assert.match(panel, /translateProgress\.current/);
+assert.match(panel, /translateError && <p role="alert"/);
+assert.match(batch, /data\?\.type === "complete"/);
+assert.match(batch, /throw new Error\("进度连接已中断/);
+assert.match(batch, /state\.currentProgress = progress/);
+assert.match(read('app/scraper/page.tsx'), /batchIssue\.kind === "error" \? "alert"/);
 
-assert.match(
-  panel,
-  /async function consumeBatchSSE\(/,
-  "SiteSettingsPanel must use one strict SSE consumer for both batch tasks",
-);
-assert.match(
-  panel,
-  /if \(!response\.ok\)\s*\{[\s\S]*throw new Error/,
-  "HTTP non-2xx responses must fail before the UI can report success",
-);
-assert.match(
-  panel,
-  /terminalType:\s*"complete"\s*\|\s*"done"/,
-  "the consumer must distinguish standard scrape complete from translation done",
-);
-assert.match(
-  panel,
-  /event\.type === terminalType/,
-  "the configured terminal event must be required",
-);
-assert.match(
-  panel,
-  /throw new Error\([^)]*(?:中断|完成事件)/,
-  "an SSE stream ending before its terminal event must be reported as an error",
-);
-assert.doesNotMatch(
-  panel,
-  /catch\s*\{\s*\/\*\s*skip\s*\*\/\s*\}/,
-  "malformed SSE events must not be silently ignored",
-);
-assert.match(
-  panel,
-  /setBatchDone\(await consumeBatchSSE\(res,\s*"complete"/,
-  "standard metadata scraping must finish on the backend complete event",
-);
-assert.match(
-  panel,
-  /const result = await consumeBatchSSE\(res,\s*"done"/,
-  "metadata translation must finish on the backend done event",
-);
-assert.match(
-  panel,
-  /success:\s*result\.translated\s*\?\?\s*0/,
-  "translation results must expose translated as the UI success count",
-);
-assert.match(
-  panel,
-  /batchProgress\.current/,
-  "standard scrape progress must use the backend current field",
-);
-assert.match(
-  panel,
-  /translateProgress\.current/,
-  "translation progress must use the backend current field",
-);
-assert.match(
-  panel,
-  /batchError\s*&&[\s\S]*text-red-/,
-  "standard scrape transport/protocol errors must be rendered as errors",
-);
-assert.match(
-  panel,
-  /translateError\s*&&[\s\S]*text-red-/,
-  "translation transport/protocol errors must be rendered as errors",
-);
-
-console.log("Site settings SSE contract tests passed.");
+const start = panel.indexOf('async function consumeBatchSSE(');
+const end = panel.indexOf('function BatchTranslation(', start);
+assert.ok(start > 0 && end > start);
+const js = ts.transpileModule(panel.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+const consume = new Function(`${js}\nreturn consumeBatchSSE;`)();
+const stream = (...frames) => new Response(frames.map(x => `data: ${JSON.stringify(x)}\n\n`).join(''));
+const progress = [];
+const result = await consume(stream({type:'start'}, {type:'progress',current:1}, {type:'done',translated:1}), 'done', e => progress.push(e.current));
+assert.deepEqual(progress, [1]);
+assert.equal(result.translated, 1);
+await assert.rejects(consume(stream({type:'start'}), 'done'), /中断/);
+await assert.rejects(consume(stream({type:'complete'}), 'done'), /格式错误/);
+await assert.rejects(consume(new Response('data: {\n\n'), 'done'), /无法解析/);
+await assert.rejects(consume(new Response('', {status:503}), 'done'), /503/);
+console.log('Translation and scraper batch contracts passed.');

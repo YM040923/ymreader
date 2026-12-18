@@ -1,9 +1,13 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 // biliSearchFixture 取自 2026-11 真实响应：标题带 <em class="keyword"> 高亮，
@@ -131,9 +135,8 @@ func TestBuildBiliMetadataFromFixtures(t *testing.T) {
 	if meta.CoverURL != "https://i0.hdslb.com/bfs/manga-static/784520fb63d127779e2d508e963988188efb1439.jpg" {
 		t.Fatalf("CoverURL 未转 https 或未取竖版: %q", meta.CoverURL)
 	}
-	// release_time 为空时回落到 renewal_time
-	if meta.Year == nil || *meta.Year != 2020 {
-		t.Fatalf("Year = %v，期望 2020", meta.Year)
+	if meta.Year != nil || meta.detailUnavailable {
+		t.Fatalf("有效详情不应把更新日期当首发年: %+v", meta)
 	}
 	if meta.Language != "zh-CN" {
 		t.Fatalf("Language = %q", meta.Language)
@@ -157,6 +160,125 @@ func TestBuildBiliMetadataFromFixtures(t *testing.T) {
 	}
 }
 
+func TestBiliDetailPreservesSearchFields(t *testing.T) {
+	item := parseBiliSearchFixture(t)[1]
+	item.AliaTitle = []string{"搜索别名"}
+	detail := biliComicDetail{
+		ID: item.ID, Title: item.Title, ComicAlias: []string{"详情别名", "搜索别名"},
+		Evaluate: "<em></em>", Introduction: "  ", AuthorName: []string{" "}, Styles: []string{"校园", "战斗"},
+		Horizontal: "https://i0.hdslb.com/h.jpg", RenewalTime: "2025-04-02", ReleaseTime: "2021-09-01",
+	}
+	got := buildBiliMetadata(item, &detail)
+	if got.Author != "芥见下下" || got.Description != item.Recommend || got.Genre != "校园, 战斗, 热血" || got.CoverURL != "https://i0.hdslb.com/bfs/manga-static/aaa.jpg" || got.Year == nil || *got.Year != 2018 {
+		t.Fatalf("有效的搜索字段丢失: %+v", got)
+	}
+	if !got.detailUnavailable || len(got.Aliases) != 3 || got.Aliases[2] != "详情别名" {
+		t.Fatalf("署名未核实或别名丢失: %+v", got)
+	}
+	item.Wiki.PublishTime = ""
+	item.Evaluate = "<em>搜索</em>里的完整简介"
+	detail.Evaluate = "&nbsp;"
+	detail.Introduction = "短推荐"
+	detail.AuthorName = item.AuthorName
+	if got := buildBiliMetadata(item, &detail); got.Year == nil || *got.Year != 2021 || got.detailUnavailable || got.Description != "搜索里的完整简介" {
+		t.Fatalf("明确发行日期或搜索长简介未生效: %+v", got)
+	}
+	detail.Wiki.PublishTime = "2018-03-05"
+	if got := buildBiliMetadata(item, &detail); got.Year == nil || *got.Year != 2018 {
+		t.Fatalf("应优先采用作品出版时间: %+v", got)
+	}
+}
+
+func TestBiliRejectsUnrelatedDetails(t *testing.T) {
+	item := parseBiliSearchFixture(t)[1]
+	for _, bad := range []*biliComicDetail{
+		nil,
+		{ID: 123, Title: item.Title, Evaluate: "同名异书"},
+		{ID: item.ID, Title: "另一部漫画", Evaluate: "错书"},
+		{ID: item.ID, Title: item.Title, Evaluate: "小说简介", IsNovel: true},
+	} {
+		got := buildBiliMetadata(item, bad)
+		if !got.detailUnavailable || got.Title != item.Title || got.Author != "芥见下下" || got.Description != item.Recommend || got.Language != "" || got.otherMedium != (bad != nil && bad.IsNovel) {
+			t.Fatalf("不应混入其他作品或小说: %+v", got)
+		}
+	}
+}
+
+func TestBiliStaticPageDescription(t *testing.T) {
+	item := biliSearchItem{ID: 31343, Title: "久保同学不放过我", AuthorName: []string{"雪森宁宁", "集英社"}, Recommend: "短推荐"}
+	const title = `<title>久保同学不放过我 - 漫画全集在线观看 - 哔哩哔哩漫画</title>`
+	const link = `<link href="https://manga.bilibili.com/detail/mc31343" rel="canonical">`
+	const desc = "高一新生白石纯太是个就算站在身边也不会被察觉，存在感为0的路人男。然而同班同学“女主级别”的美少女久保同学却总能发现白石的身影，今天也好好捉弄了他一番——。距离「恋爱」只差一丁点……女主级别美少女X路人男的青春甜蜜恋爱喜剧。【此漫画的翻译由版权方提供】"
+	const intro = `<div class="season-introduction"><span class="introduction-text">` + desc + `</span></div>`
+	const generic = `<meta name="description" content="哔哩哔哩正版漫画阅读平台, 海量官方漫画连载在线观看">`
+	page := title + link + generic + intro + `<footer>Copyright 2026</footer>`
+	text := parseBiliPageDescription(item, page)
+	got := buildBiliMetadata(item, &biliComicDetail{pageDescription: text})
+	if len([]rune(text)) != 126 || got.Description != desc || !got.detailUnavailable || got.Author != "雪森宁宁, 集英社" || got.Year != nil || got.Language != "" {
+		t.Fatalf("同 ID 静态简介应仅补充文本: %+v", got)
+	}
+	og := `<meta content='/detail/mc31343?from=search' property='og:url'><meta property='og:title' content='久保同学不放过我'><meta content='甲 &amp; 乙' property='og:description'>`
+	if got := parseBiliPageDescription(item, og); got != "甲 & 乙" {
+		t.Fatalf("静态元数据解析错误: %q", got)
+	}
+	for _, bad := range []string{
+		`<title>漫画全集在线观看 - 哔哩哔哩漫画</title>` + generic,
+		title + link + generic, title + intro, link + intro,
+		link + `<title>久保同学不放过我（小说）</title>` + intro,
+		og + `<meta property="og:type" content="novel">`,
+		og + `<link rel="canonical" href="/detail/mc313430">`,
+		title + `<meta property="og:url" content="https://example.org/detail/mc31343">` + intro,
+	} {
+		if got := parseBiliPageDescription(item, bad); got != "" {
+			t.Fatalf("误采通用壳或非同一漫画的简介: %q", got)
+		}
+	}
+}
+
+func TestBiliPublicDetailOnlyAcceptsRoutedComic(t *testing.T) {
+	const page = `<script type="application/json" id="vike_pageContext">{"routeParams":{"mangaID":"33598"},"data":{"seasonId":33598,"seasonData":{"id":33598,"title":"败犬女主太多了！@comic","comic_alias":[""],"author_name":["雨森焚火","IMIGIMURU","いたち","小学馆"],"vertical_cover":"https://i0.hdslb.com/bfs/manga-static/f92d707db9453db0a8ff5f69706dd5c020ea1fe2.png","release_time":"2023.08.28","japan_comic":true},"recommend":[{"id":31343,"title":"久保同学不放过我"}]}}</script>`
+	item := biliSearchItem{ID: 33598, Title: "败犬女主太多了！@comic"}
+	got := buildBiliMetadata(item, parseBiliPublicDetail(item.ID, strings.NewReader(page)))
+	if got.CoverURL == "" || got.Year == nil || *got.Year != 2023 || got.Language != "ja" || !strings.Contains(got.Author, "いたち") {
+		t.Fatal(got)
+	}
+	for _, wrong := range []string{strings.Replace(page, `"mangaID":"33598"`, `"mangaID":"31343"`, 1), strings.Replace(page, `"seasonId":33598`, `"seasonId":31343`, 1), strings.Replace(page, `"id":33598`, `"id":31343`, 1)} {
+		if parseBiliPublicDetail(item.ID, strings.NewReader(wrong)) != nil {
+			t.Fatal("mixed works")
+		}
+	}
+	for _, name := range []string{"败犬女主太多了", "敗犬女主太多了！", "败犬女主太多了＠COMIC"} {
+		if newComicSelection(name).titleRank(got) != exactTitle {
+			t.Fatal(name, got.Title)
+		}
+	}
+	for _, name := range []string{"败犬女主太多了！外传@comic", "败犬女主太多了！2@comic", "败犬女主太多了！小说@comic", "败犬女主太多了！@comic 特典"} {
+		if newComicSelection("败犬女主太多了").titleRank(ComicMetadata{Source: "bilibili", Title: name, Aliases: []string{"败犬女主太多了"}}) != noTitle {
+			t.Fatal("accepted extra", name)
+		}
+	}
+}
+
+func TestBiliPublicMetadataLive(t *testing.T) {
+	if os.Getenv("BILI_PUBLIC_LIVE") != "1" {
+		t.Skip("public work page check")
+	}
+	for _, book := range []struct {
+		id   int
+		name string
+	}{{33598, "败犬女主太多了"}, {31343, "久保同学不放过我"}} {
+		items, notice := ManualMetadataSearch(biliBaseURL+"/detail/mc"+strconv.Itoa(book.id)+"?from=share", []string{"tencent", "anilist"}, "zh", "comic")
+		if len(items) != 1 || notice != "" || items[0].Source != "bilibili" || items[0].providerID != strconv.Itoa(book.id) {
+			t.Fatal("no verified public detail", book.id, notice)
+		}
+		got := items[0]
+		if got.CoverURL == "" || got.Description == "" || got.Author == "" || newComicSelection(book.name).titleRank(got) != exactTitle {
+			t.Fatal(book.id, got.Title, got.Author, got.Genre, len(got.Description))
+		}
+		t.Log(book.name, book.id, got.Title, got.Author, got.Genre, len([]rune(got.Description)), got.CoverURL)
+	}
+}
+
 func TestBiliJapaneseFlagSetsLanguage(t *testing.T) {
 	var detail biliComicDetail
 	if err := json.Unmarshal([]byte(biliDetailFixture), &detail); err != nil {
@@ -171,10 +293,16 @@ func TestBiliJapaneseFlagSetsLanguage(t *testing.T) {
 
 func TestBiliYearExtraction(t *testing.T) {
 	cases := map[string]int{
-		"2020-11-21 10:00:00": 2020,
-		"1999-01-01":          1999,
-		"":                    0,
-		"未知":                  0,
+		"2020-11-21 10:00:00":  2020,
+		"1999-01-01":           1999,
+		"2019-10-24T00:00:00Z": 2019,
+		" 2018年 ":              2018,
+		"":                     0,
+		"未知":                   0,
+		"更新于2025-01-01":        0,
+		"© 2019 集英社":           0,
+		"2019 版权所有":            0,
+		"123201988":            0,
 		// 0001-01-01 是 Go 的零值时间，站点用它表示"没有日期"，不能当成公元 1 年
 		"0001-01-01 00:00:00": 0,
 	}
@@ -203,6 +331,37 @@ func derefInt(v *int) any {
 		return "无"
 	}
 	return *v
+}
+
+func TestBiliLibraryTitlesLive(t *testing.T) {
+	input := os.Getenv("BILI_TEST_TITLES")
+	if input == "" {
+		t.Skip("public title lookups disabled")
+	}
+	titles := uniqueNonEmptyStrings(strings.Split(input, "|"))
+	matched := 0
+	for i, title := range titles {
+		if i > 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		target := ComicMetadata{Title: title}
+		r, err := orderedMetadata(context.Background(), []string{biliSourceName}, title, "zh-CN", target, nil, true, false, metadataProvider)
+		if err != nil || r.failed[biliSourceName] {
+			t.Fatalf("stopped at %d/%d: %s, %d prior matches; search unavailable: %v", i+1, len(titles), title, matched, err)
+		}
+		got, _, err := r.Resolve(context.Background(), target, nil)
+		if err != nil {
+			var names []string
+			for _, hit := range r.Results[:min(3, len(r.Results))] {
+				names = append(names, hit.Title)
+			}
+			t.Logf("miss %s: %v", title, names)
+			continue
+		}
+		matched++
+		t.Logf("match %s -> %s (%s) cover=%t description=%t", title, got.Title, got.providerID, got.CoverURL != "", got.Description != "")
+	}
+	t.Logf("%d/%d matched", matched, len(titles))
 }
 
 // TestSearchBilibiliComicLive 需要外网，默认跳过：BILI_LIVE=1 go test -run BilibiliLive

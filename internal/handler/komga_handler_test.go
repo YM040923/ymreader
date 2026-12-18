@@ -287,6 +287,9 @@ func TestKomgaReadProgressRoundTrip(t *testing.T) {
 
 func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 	router := setupTestRouter(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
 	libraryDir := t.TempDir()
 	library := &model.Library{
 		ID: "komga-packed-lib", Name: "打包漫画", Type: "comic",
@@ -328,6 +331,9 @@ func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 		t.Fatalf("set pageCount failed: %v", err)
 	}
 
+	if err := service.PersistDetectedWorksForLibraries([]string{library.ID}); err != nil {
+		t.Fatal(err)
+	}
 	user, token := createOPDSTestUserAndKey(t, "komga-packed-user", "komga-packed")
 	if _, err := store.DB().Exec(`
 		INSERT INTO "UserLibraryAccess" ("userId", "libraryId", "canView", "canDownload", "canManage")
@@ -400,6 +406,48 @@ func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 	if outOfRange.Code != http.StatusNotFound {
 		t.Fatalf("chapter overflow page returned %d, want 404", outOfRange.Code)
 	}
+
+	patch := func(body string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPatch, "/api/v1/books/"+secondID+"/read-progress", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.SetBasicAuth(user.Username, token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("PATCH %s: got %d, want %d: %s", body, w.Code, want, w.Body.String())
+		}
+	}
+	checkPosition := func() {
+		t.Helper()
+		cursor, err := store.GetUserWorkProgress(user.ID, seriesID)
+		if err != nil || cursor == nil || cursor.UnitID != secondID || cursor.ComicID != comicID || cursor.RelativePage != 1 || cursor.AbsolutePage != 3 {
+			t.Fatalf("unexpected work position: %+v, %v", cursor, err)
+		}
+		get := komgaRequest(t, router, http.MethodGet, "/api/v1/books/"+secondID+"/read-progress", user.Username, token)
+		var progress struct {
+			Page      int  `json:"page"`
+			Completed bool `json:"completed"`
+		}
+		if err := json.Unmarshal(get.Body.Bytes(), &progress); err != nil || get.Code != http.StatusOK || progress.Page != 2 || progress.Completed {
+			t.Fatalf("wrong chapter progress: %d %s", get.Code, get.Body.String())
+		}
+		var page, sessions int
+		if err := store.DB().QueryRow(`SELECT lastReadPage FROM UserComicState WHERE comicId=? AND userId=?`, comicID, user.ID).Scan(&page); err != nil || page != 3 {
+			t.Fatalf("unexpected file position: %d, %v", page, err)
+		}
+		if err := store.DB().QueryRow(`SELECT count(*) FROM ReadingSession WHERE comicId=? AND userId=?`, comicID, user.ID).Scan(&sessions); err != nil || sessions != 0 {
+			t.Fatalf("a position update created a reading session: %d, %v", sessions, err)
+		}
+	}
+	patch(`{"page":2}`, http.StatusNoContent)
+	checkPosition()
+	patch(`{"page":4}`, http.StatusBadRequest)
+	if _, err := store.DB().Exec(`CREATE TRIGGER reject_komga_file BEFORE UPDATE ON UserComicState BEGIN SELECT RAISE(ABORT,'simulated file failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	patch(`{"page":3}`, http.StatusInternalServerError)
+	checkPosition()
 }
 
 func TestKomgaTaxonomyEndpoints(t *testing.T) {

@@ -26,9 +26,9 @@ func registerAuthRoutes(api *gin.RouterGroup) {
 	{
 		usersGroup.GET("", auth.ListUsers)
 		usersGroup.POST("", auth.CreateUserByAdmin)
-		usersGroup.PUT("", auth.UpdateUser)
 		usersGroup.DELETE("", auth.DeleteUserHandler)
 	}
+	authGroup.PUT("/users", middleware.SessionRequired(), auth.UpdateUser)
 
 	apiKeyGroup := api.Group("/auth/api-keys")
 	apiKeyGroup.Use(middleware.SessionRequired())

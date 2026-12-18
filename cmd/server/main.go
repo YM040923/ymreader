@@ -63,10 +63,13 @@ func main() {
 		log.Printf("[Main] Warning: legacy series metadata migration failed: %v", err)
 	}
 
-	// Rebuild FTS5 full-text search index in background (non-blocking)
+	if err := service.EnsureFolderGrouping(); err != nil {
+		log.Fatalf("[Main] Cannot refresh comic grouping: %v", err)
+	}
+
 	go func() {
-		if err := store.RebuildFTSIndex(); err != nil {
-			log.Printf("[Main] Warning: FTS index rebuild failed: %v", err)
+		if _, err := store.EnsureComicSearchIndex(); err != nil {
+			log.Printf("[Main] Search index check failed: %v", err)
 		}
 	}()
 
@@ -131,6 +134,7 @@ func main() {
 
 	// Register all API routes
 	handler.AppVersion = Version
+	handler.AppBuildTime = BuildTime
 	handler.SetupRoutes(r)
 
 	// ============================================================

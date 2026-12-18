@@ -9,11 +9,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/archive"
-	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -275,6 +275,10 @@ func (h *KomgaHandler) SeriesReadProgressUpdate(c *gin.Context) {
 	unitByComic := make(map[string]service.WorkUnit, len(work.Units))
 	for _, unit := range work.Units {
 		unitByComic[komgaBookID(work, unit)] = unit
+		for _, alt := range unit.Editions {
+			unitByComic[komgaBookID(work, alt)] = alt
+			unitByComic[alt.ID] = alt
+		}
 	}
 	for _, entry := range body.Books {
 		unit, exists := unitByComic[entry.BookID]
@@ -337,7 +341,7 @@ func (h *KomgaHandler) BookPages(c *gin.Context) {
 	if !ok {
 		return
 	}
-	pages, err := service.GetComicPagesEx(unit.ComicID)
+	pages, err := service.GetComicPagesContext(c.Request.Context(), unit.ComicID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read book pages"})
 		return
@@ -393,7 +397,7 @@ func (h *KomgaHandler) BookPageImage(c *gin.Context) {
 		h.renderImage(c, image.Data, "image/jpeg", 86400)
 		return
 	}
-	result, err := service.GetPageFile(unit.ComicID, index)
+	result, err := service.GetPageFileContext(c.Request.Context(), unit.ComicID, index)
 	if err != nil || result == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Page not found"})
 		return
@@ -475,13 +479,10 @@ func (h *KomgaHandler) BookReadProgress(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "page is outside the book"})
 			return
 		}
-		if err := store.UpdateReadingProgress(unit.ComicID, unit.StartPage+page-1, 0, userID); err != nil {
+		if err := saveKomgaPosition(work, unit, page-1, userID); err != nil {
+			log.Printf("[komga] position update failed for %s: %v", work.ID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update progress"})
 			return
-		}
-		if err := h.persistWorkCursor(work, unit, page-1, userID); err != nil {
-			// Comic progress already saved; the Work cursor is best-effort.
-			log.Printf("[komga] work cursor update failed for %s: %v", work.ID, err)
 		}
 		c.Status(http.StatusNoContent)
 	case http.MethodDelete:
@@ -561,7 +562,7 @@ func (h *KomgaHandler) taxonomy(c *gin.Context, kind string) {
 // ------------------------------------------------------------
 
 func (h *KomgaHandler) loadCatalog(c *gin.Context) ([]service.Work, bool) {
-	works, err := h.works.loadWorks(c, false)
+	works, err := h.works.loadWorks(c)
 	if err != nil {
 		log.Printf("[komga] catalog load failed: %v", err)
 		if store.IsSQLiteBusyError(err) {
@@ -577,7 +578,7 @@ func (h *KomgaHandler) loadCatalog(c *gin.Context) ([]service.Work, bool) {
 		if len(work.Units) == 0 {
 			continue
 		}
-		filtered = append(filtered, work)
+		filtered = append(filtered, service.ProjectEditions(work, "", ""))
 	}
 	sort.SliceStable(filtered, func(i, j int) bool {
 		left := strings.ToLower(filtered[i].Title)
@@ -615,13 +616,13 @@ func (h *KomgaHandler) findWorkAndUnit(c *gin.Context, bookID string) (service.W
 	}
 	for _, work := range works {
 		for _, unit := range work.Units {
-			if unit.ID == bookID {
+			if unit.ID == bookID || (len(work.Units) == 1 && unit.ComicID == bookID) {
 				return work, unit, true
 			}
-		}
-		for _, unit := range work.Units {
-			if unit.ComicID == bookID && len(work.Units) == 1 {
-				return work, unit, true
+			for _, alt := range unit.Editions {
+				if alt.ID == bookID || (len(work.Units) == 1 && alt.ComicID == bookID) {
+					return work, alt, true
+				}
 			}
 		}
 	}
@@ -786,8 +787,8 @@ func komgaBookFromUnit(work service.Work, unit service.WorkUnit, userID string) 
 		Created:          optionalKomgaTime(created),
 		LastModified:     optionalKomgaTime(modified),
 		FileLastModified: fileModified,
-		SizeBytes:        work.FileSize,
-		Size:             komgaHumanSize(work.FileSize),
+		SizeBytes:        unit.FileSize,
+		Size:             komgaHumanSize(unit.FileSize),
 		Media: komgaMedia{
 			Status:               "READY",
 			MediaType:            "application/zip",
@@ -817,11 +818,12 @@ func (h *KomgaHandler) seriesReadProgressMap(work service.Work, userID string) m
 func (h *KomgaHandler) unitReadProgress(work service.Work, unit service.WorkUnit, userID string) gin.H {
 	page := unit.LastReadPage
 	completed := unit.ReadingStatus == "finished"
-	if cursor, err := store.GetUserWorkProgress(userID, work.ID); err == nil && cursor != nil && cursor.ComicID == unit.ComicID {
-		page = cursor.RelativePage
+	if work.ContinueComicID == unit.ComicID && work.ContinueUnitID == unit.ID {
+		page = work.ContinuePage - unit.StartPage
 	}
-	if unit.PageCount > 0 && page >= unit.PageCount {
-		completed = true
+	if unit.PageCount > 0 {
+		page = min(max(0, page), unit.PageCount-1)
+		completed = completed || (unit.LastReadAt != nil && page == unit.PageCount-1)
 	}
 	updated := komgaNow()
 	if unit.LastReadAt != nil {
@@ -836,17 +838,35 @@ func (h *KomgaHandler) unitReadProgress(work service.Work, unit service.WorkUnit
 	}
 }
 
+// Komga 页码已换成话内下标；文件位置和作品续读必须一起提交，不创建阅读会话。
+func saveKomgaPosition(work service.Work, unit service.WorkUnit, relativePage int, userID string) error {
+	input := store.ReadingActivityInput{
+		ComicID: unit.ComicID, UserID: userID, Page: unit.StartPage + relativePage,
+		ClientSessionID: fmt.Sprintf("komga-position-%d", komgaCursorSequence()), Sequence: 1,
+		TrackProgress: true,
+	}
+	if unit.PageCount > 0 && store.LogicalWorkPersistenceAvailable() {
+		input.WorkID, input.UnitID = work.ID, unit.ID
+		input.UnitStartPage, input.UnitPageCount = unit.StartPage, unit.PageCount
+		input.RelativePage = relativePage
+	}
+	return store.SaveReaderPosition(input)
+}
+
 func (h *KomgaHandler) markUnitRead(c *gin.Context, work service.Work, unit service.WorkUnit) error {
 	userID := getUserID(c)
 	lastPage := unit.PageCount
 	if lastPage <= 0 {
 		lastPage = 1
 	}
-	if err := store.UpdateReadingProgress(unit.ComicID, lastPage-1, 0, userID); err != nil {
+	if err := store.UpdateReadingProgress(unit.ComicID, unit.StartPage+lastPage-1, 0, userID); err != nil {
 		return err
 	}
-	if err := store.BatchSetReadingStatus(userID, []string{unit.ComicID}, "finished"); err != nil {
-		return err
+	// A chapter ending partway through a ZIP must not mark the whole file finished.
+	if unit.InternalPath == "" {
+		if err := store.BatchSetReadingStatus(userID, []string{unit.ComicID}, "finished"); err != nil {
+			return err
+		}
 	}
 	if err := h.persistWorkCursor(work, unit, lastPage-1, userID); err != nil {
 		log.Printf("[komga] work cursor update failed for %s: %v", work.ID, err)
@@ -860,7 +880,7 @@ func (h *KomgaHandler) persistWorkCursor(work service.Work, unit service.WorkUni
 	if userID == "" || work.ID == "" || unit.ComicID == "" {
 		return nil
 	}
-	sessionID := fmt.Sprintf("komga-%s", userID)
+	sessionID := fmt.Sprintf("komga-%s-%s", work.ID, unit.ComicID)
 	_, err := store.RecordReadingActivityWithWork(store.ReadingActivityInput{
 		ComicID:         unit.ComicID,
 		UserID:          userID,
@@ -882,11 +902,14 @@ func (h *KomgaHandler) persistWorkCursor(work service.Work, unit service.WorkUni
 }
 
 func (h *KomgaHandler) clearUnitProgress(work service.Work, unit service.WorkUnit, userID string) error {
+	if unit.InternalPath != "" && work.ContinueComicID == unit.ComicID && work.ContinueUnitID != unit.ID {
+		return nil
+	}
 	if err := store.BatchSetReadingStatus(userID, []string{unit.ComicID}, ""); err != nil {
 		return err
 	}
 	cursor, err := store.GetUserWorkProgress(userID, work.ID)
-	if err != nil || cursor == nil || cursor.ComicID != unit.ComicID {
+	if err != nil || cursor == nil || cursor.ComicID != unit.ComicID || cursor.UnitID != unit.ID {
 		// Missing Work-cursor tables must not fail a read-progress reset.
 		return nil
 	}
@@ -901,11 +924,17 @@ func (h *KomgaHandler) clearUnitProgress(work service.Work, unit service.WorkUni
 // ------------------------------------------------------------
 
 func (h *KomgaHandler) serveWorkCover(c *gin.Context, work service.Work) {
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.WorkCoverCacheName(work.ID))
-	if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
+	if data, err := archive.ReadThumbnail(archive.WorkCoverCacheName(work.ID)); err == nil && len(data) > 0 {
 		mimeType := archive.ThumbnailMimeType(data)
 		h.renderImage(c, data, mimeType, 300)
 		return
+	}
+	for _, url := range []string{work.StoredCoverURL, work.CoverURL} {
+		if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
+			go service.DownloadWorkCover(work.ID, url)
+			c.Redirect(http.StatusTemporaryRedirect, url)
+			return
+		}
 	}
 	if work.CoverComicID != "" {
 		if thumbnail, mimeType, _, err := service.GetComicThumbnail(work.CoverComicID); err == nil && len(thumbnail) > 0 {
@@ -913,15 +942,15 @@ func (h *KomgaHandler) serveWorkCover(c *gin.Context, work service.Work) {
 			return
 		}
 	}
-	if strings.HasPrefix(work.CoverURL, "http://") || strings.HasPrefix(work.CoverURL, "https://") {
-		go service.DownloadWorkCover(work.ID, work.CoverURL)
-		c.Redirect(http.StatusTemporaryRedirect, work.CoverURL)
-		return
-	}
 	c.JSON(http.StatusNotFound, gin.H{"error": "Cover not found"})
 }
 
 func (h *KomgaHandler) serveUnitCover(c *gin.Context, unit service.WorkUnit) {
+	if store.IsDrive115Comic(unit.ComicID) {
+		c.Params = gin.Params{{Key: "id", Value: unit.ComicID}}
+		NewImageHandler().GetThumbnail(c)
+		return
+	}
 	if unit.CoverURL != "" && strings.HasPrefix(unit.CoverURL, "http") {
 		c.Redirect(http.StatusTemporaryRedirect, unit.CoverURL)
 		return
@@ -940,6 +969,12 @@ func (h *KomgaHandler) serveUnitCover(c *gin.Context, unit service.WorkUnit) {
 }
 
 func (h *KomgaHandler) serveUnitFile(c *gin.Context, unit service.WorkUnit) {
+	if store.IsDrive115Comic(unit.ComicID) {
+		if checkComicDownloadAccess(c, unit.ComicID) == nil {
+			serveDriveOriginal(c, unit.ComicID, false)
+		}
+		return
+	}
 	resolved, err := service.GlobalFileResolver.ResolveContentPath(unit.ComicID)
 	if err != nil || resolved.AbsolutePath == "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
@@ -1286,9 +1321,14 @@ func maxInt(a, b int) int {
 	return b
 }
 
-var komgaCursorSeq int64
+var komgaCursorSeq atomic.Int64
 
 func komgaCursorSequence() int {
-	komgaCursorSeq++
-	return int(komgaCursorSeq % 1_000_000_000)
+	for {
+		last := komgaCursorSeq.Load()
+		next := max(time.Now().UnixMilli(), last+1)
+		if komgaCursorSeq.CompareAndSwap(last, next) {
+			return int(next)
+		}
+	}
 }

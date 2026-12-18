@@ -19,7 +19,6 @@ let state: ScraperState = {
   currentProgress: null,
   batchDone: null,
   completedItems: [],
-  showResults: true,
   // 书库管理
   activeTab: "scrape",
   libraryItems: [],

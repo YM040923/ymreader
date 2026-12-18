@@ -3,14 +3,11 @@
 import (
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/archive"
-	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -43,16 +40,12 @@ func (h *ThumbnailHandler) ManageThumbnails(c *gin.Context) {
 		return
 	}
 
-	thumbDir := config.GetThumbnailsDir()
-	os.MkdirAll(thumbDir, 0755)
-
 	switch body.Action {
 	case "generate-missing":
 		// 筛选出缺失缩略图的漫画
 		var missing []store.ComicIDFilename
 		for _, comic := range comics {
-			cachePath := filepath.Join(thumbDir, archive.ThumbnailCacheName(comic.ID))
-			if _, err := os.Stat(cachePath); err != nil {
+			if _, err := archive.StatThumbnail(archive.ThumbnailCacheName(comic.ID)); err != nil {
 				missing = append(missing, comic)
 			}
 		}
@@ -89,12 +82,11 @@ func (h *ThumbnailHandler) ManageThumbnails(c *gin.Context) {
 		})
 
 	case "regenerate-all":
-		// Delete all existing thumbnails
-		if entries, err := os.ReadDir(thumbDir); err == nil {
-			for _, e := range entries {
-				os.Remove(filepath.Join(thumbDir, e.Name()))
-			}
+		ids := make(map[string]struct{}, len(comics))
+		for _, comic := range comics {
+			ids[comic.ID] = struct{}{}
 		}
+		archive.ClearComicThumbnails(ids)
 
 		// Worker pool 并发生成
 		var generated, failed int64
@@ -130,8 +122,7 @@ func (h *ThumbnailHandler) ManageThumbnails(c *gin.Context) {
 		existing := 0
 		missing := 0
 		for _, comic := range comics {
-			cachePath := filepath.Join(thumbDir, archive.ThumbnailCacheName(comic.ID))
-			if _, err := os.Stat(cachePath); err == nil {
+			if _, err := archive.StatThumbnail(archive.ThumbnailCacheName(comic.ID)); err == nil {
 				existing++
 			} else {
 				missing++

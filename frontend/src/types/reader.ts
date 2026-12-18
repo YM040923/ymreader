@@ -50,21 +50,23 @@ export interface ReaderOptions {
   pageFlipEffect: "none" | "realistic";
   // 阅读器背景：跟随全站主题，或固定日间/夜间
   readerBackground: "system" | "day" | "night";
+  detailCoverMode: "floating" | "flat";
+  detailRecall: boolean;
 }
 
 export const defaultReaderOptions: ReaderOptions = {
   fitMode: "container",
   containerWidth: "",
-  mode: "single",
+  mode: "strip",
   doubleCoverAlone: false,
   doublePageNoGap: true,
-  direction: "ltr",
-  preloadCount: 2,
+  direction: "rtl",
+  preloadCount: 6,
   headerVisible: true,
   defaultOverlay: false,
   progressTracking: true,
   infiniteScroll: false,
-  continuousReading: false,
+  continuousReading: true,
   autoPageInterval: 10,
   showTranslate: true,
   showAIChat: true,
@@ -74,6 +76,8 @@ export const defaultReaderOptions: ReaderOptions = {
   imageFilterPreset: null,
   pageFlipEffect: "none",
   readerBackground: "system",
+  detailCoverMode: "floating",
+  detailRecall: true,
 };
 
 export interface ReaderSettings {
@@ -84,8 +88,8 @@ export interface ReaderSettings {
 }
 
 export const defaultReaderSettings: ReaderSettings = {
-  mode: "single",
-  direction: "ltr",
+  mode: "strip",
+  direction: "rtl",
   fitMode: "contain",
   showPageNumber: true,
 };

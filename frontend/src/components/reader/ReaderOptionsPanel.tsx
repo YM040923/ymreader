@@ -1,527 +1,156 @@
 "use client";
 
-import { useTranslation } from "@/lib/i18n";
-import { X, ChevronDown, Monitor, Cog, SlidersHorizontal } from "lucide-react";
-import type { ReaderOptions, FitMode } from "@/types/reader";
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
+import { Cog, Monitor, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { useLocale, useTranslation } from "@/lib/i18n";
+import type { ReaderOptions } from "@/types/reader";
+import { ReaderPanel } from "./ReaderPanel";
+import styles from "./ReaderPanels.module.css";
 
 interface ReaderOptionsPanelProps {
   options: ReaderOptions;
   onChange: (opts: Partial<ReaderOptions>) => void;
   onClose: () => void;
+  onReset?: () => void;
+  resetLabel?: string;
 }
 
-export default function ReaderOptionsPanel({
-  options,
-  onChange,
-  onClose,
-}: ReaderOptionsPanelProps) {
-  const t = useTranslation();
-  const ro = t.readerOptions;
+function Toggle({ checked, label, desc, onToggle }: {
+  checked: boolean;
+  label: string;
+  desc?: string;
+  onToggle: (value: boolean) => void;
+}) {
+  return <button type="button" role="switch" aria-checked={checked} className={styles.toggle} onClick={() => onToggle(!checked)}>
+    <span>{label}{desc && <span className={styles.hint}>{desc}</span>}</span>
+    <span aria-hidden="true" />
+  </button>;
+}
 
-  // 本地输入状态
-  const [containerWidthInput, setContainerWidthInput] = useState(
-    options.containerWidth
-  );
-  const [preloadInput, setPreloadInput] = useState(
-    String(options.preloadCount)
-  );
-  const [autoPageInput, setAutoPageInput] = useState(
-    String(options.autoPageInterval)
-  );
+function FilterSlider({ label, value, min, max, onChange }: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  onChange: (value: number) => void;
+}) {
+  return <label className={styles.slider}>
+    <span>{label}</span><b>{value}%</b>
+    <input type="range" min={min} max={max} step={1} value={value} aria-label={label} aria-valuetext={`${value}%`}
+      onChange={event => onChange(Number(event.target.value))} />
+  </label>;
+}
 
-  // 合集展开状态: 显示默认展开，其余收起
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
-    new Set(["display"])
-  );
-
-  // 拖拽关闭手势
-  const sheetRef = useRef<HTMLDivElement>(null);
-  const dragStartY = useRef(0);
-  const dragCurrentY = useRef(0);
-  const [dragOffset, setDragOffset] = useState(0);
-  const [isClosing, setIsClosing] = useState(false);
-
-  // 入场动画
-  const [isOpen, setIsOpen] = useState(false);
-  useEffect(() => {
-    requestAnimationFrame(() => setIsOpen(true));
-  }, []);
-
-  const handleClose = () => {
-    setIsClosing(true);
-    setIsOpen(false);
-    setTimeout(onClose, 300);
-  };
-
-  const toggleGroup = (group: string) => {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(group)) next.delete(group);
-      else next.add(group);
-      return next;
-    });
-  };
-
-  // 拖拽关闭手势处理
-  const handleTouchStart = (e: React.TouchEvent) => {
-    const target = e.target as HTMLElement;
-    // 只在拖拽把手区域启用
-    if (!target.closest("[data-drag-handle]")) return;
-    dragStartY.current = e.touches[0].clientY;
-    dragCurrentY.current = e.touches[0].clientY;
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (dragStartY.current === 0) return;
-    dragCurrentY.current = e.touches[0].clientY;
-    const offset = Math.max(0, dragCurrentY.current - dragStartY.current);
-    setDragOffset(offset);
-  };
-
-  const handleTouchEnd = () => {
-    if (dragOffset > 100) {
-      handleClose();
-    }
-    setDragOffset(0);
-    dragStartY.current = 0;
-  };
-
-  // ── 通用子组件 ──────────────────────────────────────────
-
-  /** 选项按钮组 */
-  const ToggleGroup = ({
-    value,
-    items,
-    onChange: onGroupChange,
-  }: {
-    value: string;
-    items: { value: string; label: string }[];
-    onChange: (v: string) => void;
-  }) => (
-    <div className="flex flex-wrap gap-1.5">
-      {items.map((item) => (
-        <button
-          key={item.value}
-          onClick={() => onGroupChange(item.value)}
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 motion-button ${
-            value === item.value
-              ? "bg-blue-600 text-white shadow-md shadow-blue-500/30 ring-1 ring-blue-400/30"
-              : "bg-white/[0.06] text-white/55 hover:bg-white/[0.10] hover:text-white/75 active:bg-white/[0.12] border border-white/[0.06]"
-          }`}
-        >
-          {item.label}
-        </button>
-      ))}
+// Keep inputs mounted across keystrokes so typing, IME and slider drags retain focus.
+function InputWithApply({ label, value, onValueChange, onApply, placeholder, desc }: {
+  label: string;
+  value: string;
+  onValueChange: (value: string) => void;
+  onApply: () => void;
+  placeholder?: string;
+  desc?: string;
+}) {
+  const ro = useTranslation().readerOptions;
+  return <form onSubmit={event => { event.preventDefault(); onApply(); }}>
+    <h3>{label}</h3>
+    {desc && <p className={styles.hint}>{desc}</p>}
+    <div className={styles.field}>
+      <input type="text" aria-label={label} value={value} onChange={event => onValueChange(event.target.value)}
+        placeholder={placeholder} inputMode={placeholder ? "text" : "numeric"} />
+      <button type="submit" className={styles.action}>{ro.apply}</button>
     </div>
-  );
+  </form>;
+}
 
-  /** 开关组件 */
-  const Toggle = ({
-    checked,
-    onToggle,
-    label,
-    desc,
-  }: {
-    checked: boolean;
-    onToggle: (v: boolean) => void;
-    label: string;
-    desc?: string;
-  }) => (
-    <div className="flex items-center justify-between gap-3 py-1">
-      <div className="min-w-0">
-        <span className="text-xs font-medium text-white/80">{label}</span>
-        {desc && (
-          <p className="text-[11px] leading-tight text-white/35 mt-0.5">
-            {desc}
-          </p>
-        )}
-      </div>
-      <button
-        onClick={() => onToggle(!checked)}
-        className={`relative shrink-0 h-6 w-10 rounded-full transition-all duration-200 ${
-          checked ? "bg-blue-600" : "bg-white/15"
-        }`}
-      >
-        <span
-          className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-            checked ? "translate-x-4" : "translate-x-0"
-          }`}
-        />
-      </button>
-    </div>
-  );
-
-  /** 输入框 + 应用 */
-  const InputWithApply = ({
-    value,
-    onValueChange,
-    onApply,
-    placeholder,
-  }: {
-    value: string;
-    onValueChange: (v: string) => void;
-    onApply: () => void;
-    placeholder?: string;
-  }) => (
-    <div className="flex gap-2">
-      <input
-        type="text"
-        value={value}
-        onChange={(e) => onValueChange(e.target.value)}
-        onKeyDown={(e) => e.key === "Enter" && onApply()}
-        placeholder={placeholder}
-        className="flex-1 rounded-lg bg-white/[0.06] px-3 py-1.5 text-xs text-white placeholder:text-white/25 outline-none focus-ring border border-white/[0.06] focus:border-blue-500/40 transition-shadow"
-      />
-      <button
-        onClick={onApply}
-        className="px-3 py-1.5 rounded-lg bg-blue-600/20 text-xs text-blue-400 font-medium hover:bg-blue-600/30 active:bg-blue-600/40 transition-all duration-150 motion-button border border-blue-500/20"
-      >
-        {ro.apply}
-      </button>
-    </div>
-  );
-
-  /** 图片滤镜滑块组件 */
-  const FilterSlider = ({
-    label,
-    value,
-    min,
-    max,
-    step,
-    unit,
-    onChange,
-  }: {
-    label: string;
-    value: number;
-    min: number;
-    max: number;
-    step: number;
-    unit: string;
-    onChange: (v: number) => void;
-  }) => (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <Label>{label}</Label>
-        <span className="text-xs font-mono text-white/70 tabular-nums">{value}{unit}</span>
-      </div>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
-        className="reader-slider w-full"
-      />
-    </div>
-  );
-
-  // 滤镜预设
+export default function ReaderOptionsPanel({ options, onChange, onClose, onReset, resetLabel }: ReaderOptionsPanelProps) {
+  const ro = useTranslation().readerOptions;
+  const en = useLocale().locale === 'en';
+  const [containerWidthInput, setContainerWidthInput] = useState(options.containerWidth);
+  const [preloadInput, setPreloadInput] = useState(String(options.preloadCount));
+  const [autoPageInput, setAutoPageInput] = useState(String(options.autoPageInterval));
+  const groups = [
+    ["display", ro.groupDisplay, Monitor],
+    ["imageFilters", ro.groupImageFilters, SlidersHorizontal],
+    ["advanced", ro.groupAdvanced, Cog],
+  ] as const;
+  const [group, setGroup] = useState<typeof groups[number][0]>("display");
+  const fitModes = [["container", ro.fitContainer], ["width", ro.fitWidth], ["height", ro.fitHeight]] as const;
   const filterPresets = [
     { key: "default", label: ro.presetDefault, brightness: 100, contrast: 100, grayscale: 0 },
     { key: "nightOwl", label: ro.presetNightOwl, brightness: 85, contrast: 95, grayscale: 0 },
     { key: "mangaEnhance", label: ro.presetMangaEnhance, brightness: 105, contrast: 120, grayscale: 0 },
     { key: "bwEnhance", label: ro.presetBWEnhance, brightness: 100, contrast: 125, grayscale: 100 },
   ];
-  const activePreset = options.imageFilterPreset ?? "custom";
+  const applyFilter = (preset: typeof filterPresets[number]) => onChange({
+    imageBrightness: preset.brightness,
+    imageContrast: preset.contrast,
+    imageGrayscale: preset.grayscale,
+    imageFilterPreset: preset.key,
+  });
 
-  /** 合集区域 */
-  const Group = ({
-    id,
-    icon,
-    title,
-    children,
-  }: {
-    id: string;
-    icon: React.ReactNode;
-    title: string;
-    children: React.ReactNode;
-  }) => {
-    const expanded = expandedGroups.has(id);
-    return (
-      <div className="rounded-xl bg-white/[0.04] border border-white/[0.08] overflow-hidden transition-shadow duration-200 hover:shadow-lg hover:shadow-black/20">
-        <button
-          onClick={() => toggleGroup(id)}
-          className="flex w-full items-center gap-2.5 px-4 py-3 text-left hover:bg-white/[0.05] active:bg-white/[0.07] transition-all duration-150 motion-button"
-        >
-          <span className="text-white/50">{icon}</span>
-          <span className="flex-1 text-sm font-semibold text-white/90">
-            {title}
-          </span>
-          <ChevronDown
-            className={`h-4 w-4 text-white/40 transition-transform duration-200 ${
-              expanded ? "rotate-180" : ""
-            }`}
-          />
+  return <ReaderPanel name="options" title={ro.title} onClose={onClose}
+    toolbar={<div className={`${styles.segments} ${styles.groups}`} role="group" aria-label={ro.title}>
+      {groups.map(([id, label, Icon]) => (
+        <button type="button" key={id} aria-pressed={group === id} onClick={() => setGroup(id)}>
+          <Icon />{label}
         </button>
-        <div
-          className={`grid transition-all duration-200 ease-out ${
-            expanded
-              ? "grid-rows-[1fr] opacity-100"
-              : "grid-rows-[0fr] opacity-0"
-          }`}
-        >
-          <div className="overflow-hidden">
-            <div className="px-4 pb-4 space-y-4">{children}</div>
+      ))}
+    </div>}>
+    <section className={styles.options} key={group} data-options-group={group}>
+      {group === "display" && <>
+        <div>
+          <h3>{ro.fitMode}</h3>
+          <div className={styles.choice} role="group" aria-label={ro.fitMode}>
+            {fitModes.map(([value, label]) => <button key={value} type="button" aria-pressed={options.fitMode === value}
+              onClick={() => onChange({ fitMode: value })}>{label}</button>)}
           </div>
         </div>
-      </div>
-    );
-  };
-
-  /** 设置行标题 */
-  const Label = ({ children }: { children: React.ReactNode }) => (
-    <h4 className="text-[11px] font-semibold text-white/45 uppercase tracking-wider mb-1.5">
-      {children}
-    </h4>
-  );
-
-  return (
-    <>
-      {/* 背景遮罩 */}
-      <div
-        className={`fixed inset-0 z-[60] transition-opacity duration-300 ${
-          isOpen && !isClosing ? "bg-black/55" : "bg-black/0"
-        }`}
-        onClick={handleClose}
-      />
-
-      {/* 底部弹出面板 */}
-      <div
-        ref={sheetRef}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        className={`fixed bottom-0 left-0 right-0 z-[61] transition-transform duration-300 ease-out ${
-          isOpen && !isClosing ? "translate-y-0" : "translate-y-full"
-        }`}
-        style={{
-          transform:
-            dragOffset > 0
-              ? `translateY(${dragOffset}px)`
-              : isOpen && !isClosing
-              ? "translateY(0)"
-              : "translateY(100%)",
-          maxHeight: "calc(75vh - env(safe-area-inset-bottom, 0px))",
-        }}
-      >
-        <div className="rounded-t-2xl bg-[#17171a] border-t border-white/[0.08] flex flex-col" style={{ maxHeight: "calc(75vh - env(safe-area-inset-bottom, 0px))" }}>
-          {/* 拖拽把手 + 标题栏 */}
-          <div
-            data-drag-handle
-            className="shrink-0 px-4 pt-3 pb-2 cursor-grab active:cursor-grabbing"
-          >
-            {/* 拖拽指示条 */}
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15" />
-
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-base font-bold text-white">{ro.title}</h2>
-                <p className="text-[11px] text-white/30 mt-0.5">
-                  {ro.scopedHint}
-                </p>
-              </div>
-              <button
-                onClick={handleClose}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-white/50 hover:text-white hover:bg-white/10 transition-all duration-150 motion-button focus-ring"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+        {options.mode === "double" && <Toggle checked={options.doublePageNoGap} label={ro.doublePageNoGap}
+          desc={ro.doublePageNoGapDesc} onToggle={value => onChange({ doublePageNoGap: value })} />}
+        <Toggle checked={options.headerVisible} label={ro.header} onToggle={value => onChange({ headerVisible: value })} />
+      </>}
+      {group === "imageFilters" && <>
+        <div>
+          <div className={styles.line}>
+            <h3>{ro.imageFilterPreset}{!options.imageFilterPreset && ` · ${ro.presetCustom}`}</h3>
+            <button type="button" className={styles.textButton} onClick={() => applyFilter(filterPresets[0])}>
+              <RotateCcw />{ro.imageFilterReset}
+            </button>
           </div>
-
-          {/* 可滚动内容区 */}
-          <div
-            className="flex-1 overflow-y-auto overscroll-contain px-3.5 pb-4 space-y-3"
-            style={{
-              paddingBottom: "calc(1.5rem + env(safe-area-inset-bottom, 0px))",
-            }}
-          >
-            {/* ── 📖 显示设置 ── */}
-            <Group
-              id="display"
-              icon={<Monitor className="h-4 w-4" />}
-              title={ro.groupDisplay}
-            >
-              {/* 适应显示 */}
-              <div>
-                <Label>{ro.fitMode}</Label>
-                <ToggleGroup
-                  value={options.fitMode}
-                  items={[
-                    { value: "container", label: ro.fitContainer },
-                    { value: "width", label: ro.fitWidth },
-                    { value: "height", label: ro.fitHeight },
-                  ]}
-                  onChange={(v) => onChange({ fitMode: v as FitMode })}
-                />
-              </div>
-
-              {/* 双页：贴合（去除中间缝） */}
-              {options.mode === "double" && (
-                <Toggle
-                  checked={options.doublePageNoGap}
-                  onToggle={(v) => onChange({ doublePageNoGap: v })}
-                  label={ro.doublePageNoGap}
-                  desc={ro.doublePageNoGapDesc}
-                />
-              )}
-
-              {/* 页码指示器 */}
-              <Toggle
-                checked={options.headerVisible}
-                onToggle={(v) => onChange({ headerVisible: v })}
-                label={ro.header}
-              />
-            </Group>
-
-            {/* ── 🎨 图片滤镜 ── */}
-            <Group
-              id="imageFilters"
-              icon={<SlidersHorizontal className="h-4 w-4" />}
-              title={ro.groupImageFilters}
-            >
-              {/* 预设按钮 */}
-              <div className="flex flex-wrap gap-1.5">
-                {filterPresets.map((p) => (
-                  <button
-                    key={p.key}
-                    onClick={() =>
-                      onChange({
-                        imageBrightness: p.brightness,
-                        imageContrast: p.contrast,
-                        imageGrayscale: p.grayscale,
-                        imageFilterPreset: p.key,
-                      })
-                    }
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 motion-button ${
-                      activePreset === p.key
-                        ? "bg-blue-600 text-white shadow-md shadow-blue-500/30 ring-1 ring-blue-400/30"
-                        : "bg-white/[0.06] text-white/55 hover:bg-white/[0.10] hover:text-white/75 active:bg-white/[0.12] border border-white/[0.06]"
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-              <FilterSlider
-                label={ro.imageBrightness}
-                value={options.imageBrightness}
-                min={50}
-                max={150}
-                step={1}
-                unit="%"
-                onChange={(v) => onChange({ imageBrightness: v, imageFilterPreset: null })}
-              />
-              <FilterSlider
-                label={ro.imageContrast}
-                value={options.imageContrast}
-                min={50}
-                max={150}
-                step={1}
-                unit="%"
-                onChange={(v) => onChange({ imageContrast: v, imageFilterPreset: null })}
-              />
-              <FilterSlider
-                label={ro.imageGrayscale}
-                value={options.imageGrayscale}
-                min={0}
-                max={100}
-                step={1}
-                unit="%"
-                onChange={(v) => onChange({ imageGrayscale: v, imageFilterPreset: null })}
-              />
-              <button
-                onClick={() =>
-                  onChange({
-                    imageBrightness: 100,
-                    imageContrast: 100,
-                    imageGrayscale: 0,
-                    imageFilterPreset: "default",
-                  })
-                }
-                className="w-full rounded-lg bg-white/[0.06] py-1.5 text-xs font-medium text-white/60 hover:bg-white/[0.10] active:bg-white/[0.12] transition-all duration-150 motion-button border border-white/[0.06]"
-              >
-                {ro.imageFilterReset}
-              </button>
-            </Group>
-
-            {/* ── ⚙️ 高级设置 ── */}
-            <Group
-              id="advanced"
-              icon={<Cog className="h-4 w-4" />}
-              title={ro.groupAdvanced}
-            >
-              {/* 容器宽度 */}
-              <div>
-                <Label>{ro.containerWidth}</Label>
-                <InputWithApply
-                  value={containerWidthInput}
-                  onValueChange={setContainerWidthInput}
-                  onApply={() =>
-                    onChange({ containerWidth: containerWidthInput })
-                  }
-                  placeholder={ro.containerWidthPlaceholder}
-                />
-              </div>
-
-              {/* 预加载图片数量 */}
-              <div>
-                <Label>{ro.preloadCount}</Label>
-                <InputWithApply
-                  value={preloadInput}
-                  onValueChange={setPreloadInput}
-                  onApply={() => {
-                    const n = parseInt(preloadInput, 10);
-                    if (!isNaN(n) && n >= 0 && n <= 20) {
-                      onChange({ preloadCount: n });
-                    }
-                  }}
-                />
-              </div>
-
-              {/* 自动翻页间隔 */}
-              <div>
-                <Label>{ro.autoPageInterval}</Label>
-                <p className="text-[11px] text-white/30 mb-1.5">
-                  {ro.autoPageIntervalDesc}
-                </p>
-                <InputWithApply
-                  value={autoPageInput}
-                  onValueChange={setAutoPageInput}
-                  onApply={() => {
-                    const n = parseInt(autoPageInput, 10);
-                    if (!isNaN(n) && n >= 0 && n <= 300) {
-                      onChange({ autoPageInterval: n });
-                    }
-                  }}
-                />
-              </div>
-            </Group>
-
+          <div className={`${styles.choice} ${styles.presets}`} role="group" aria-label={ro.imageFilterPreset}>
+            {filterPresets.map(preset => <button type="button" key={preset.key}
+              aria-pressed={options.imageFilterPreset === preset.key} onClick={() => applyFilter(preset)}>{preset.label}</button>)}
           </div>
         </div>
-      </div>
-    </>
-  );
-}
-
-/** 设置区域组件 */
-function Section({
-  title,
-  desc,
-  children,
-}: {
-  title: string;
-  desc?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div>
-      <h3 className="text-sm font-bold text-white/90 mb-1">{title}</h3>
-      {desc && <p className="text-xs text-white/40 mb-2">{desc}</p>}
-      {children}
+        <FilterSlider label={ro.imageBrightness} value={options.imageBrightness} min={50} max={150}
+          onChange={value => onChange({ imageBrightness: value, imageFilterPreset: null })} />
+        <FilterSlider label={ro.imageContrast} value={options.imageContrast} min={50} max={150}
+          onChange={value => onChange({ imageContrast: value, imageFilterPreset: null })} />
+        <FilterSlider label={ro.imageGrayscale} value={options.imageGrayscale} min={0} max={100}
+          onChange={value => onChange({ imageGrayscale: value, imageFilterPreset: null })} />
+      </>}
+      {group === "advanced" && <>
+        <InputWithApply label={ro.containerWidth} value={containerWidthInput} onValueChange={setContainerWidthInput}
+          onApply={() => onChange({ containerWidth: containerWidthInput })} placeholder={ro.containerWidthPlaceholder} />
+        <InputWithApply label={ro.preloadCount} desc={en ? '0 disables prefetching. 115 adapts to reading speed, up to 6 images ahead.' : '0 关闭主动预读。115 会按阅读速度调整，最多提前 6 张。'} value={preloadInput} onValueChange={setPreloadInput}
+          onApply={() => {
+            const n = parseInt(preloadInput, 10);
+            if (!isNaN(n) && n >= 0 && n <= 20) {
+              onChange({ preloadCount: n });
+            }
+          }} />
+        <InputWithApply label={ro.autoPageInterval} desc={en ? 'Seconds per page turn or per screen at 1× when scrolling. Set to 0 to disable.' : '单页、双页为每次翻页秒数，长条、横向为 1× 速度滚过一屏的秒数。设为 0 关闭。'} value={autoPageInput} onValueChange={setAutoPageInput}
+          onApply={() => {
+            const n = parseInt(autoPageInput, 10);
+            if (!isNaN(n) && n >= 0 && n <= 300) {
+              onChange({ autoPageInterval: n });
+            }
+          }} />
+      </>}
+    </section>
+    <div className={styles.scope}>
+      <span className={styles.hint}>{ro.scopedHint}</span>
+      {onReset && <button type="button" onClick={onReset} className={styles.textButton}><RotateCcw />{resetLabel}</button>}
     </div>
-  );
+  </ReaderPanel>;
 }

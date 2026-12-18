@@ -42,11 +42,14 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 		Data struct {
 			Page struct {
 				Media []struct {
+					ID    int `json:"id"`
 					Title struct {
 						Romaji  string  `json:"romaji"`
 						English *string `json:"english"`
 						Native  *string `json:"native"`
 					} `json:"title"`
+					Synonyms    []string `json:"synonyms"`
+					Format      string   `json:"format"`
 					Description *string  `json:"description"`
 					Genres      []string `json:"genres"`
 					StartDate   struct {
@@ -76,7 +79,10 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 		return nil
 	}
 
-	var results []ComicMetadata
+	if data.Data.Page.Media == nil {
+		return nil
+	}
+	results := make([]ComicMetadata, 0, len(data.Data.Page.Media))
 	isZh := strings.HasPrefix(lang, "zh")
 
 	for _, m := range data.Data.Page.Media {
@@ -133,8 +139,16 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 			}
 		}
 
+		aliases := []string{m.Title.Romaji}
+		for _, alt := range []*string{m.Title.Native, m.Title.English} {
+			if alt != nil {
+				aliases = append(aliases, *alt)
+			}
+		}
 		results = append(results, ComicMetadata{
 			Title:       title,
+			Aliases:     uniqueNonEmptyStrings(append(aliases, m.Synonyms...)),
+			otherMedium: sourceName == "anilist" && m.Format == "NOVEL",
 			Author:      strings.Join(authors, ", "),
 			Year:        m.StartDate.Year,
 			Description: desc,
@@ -142,6 +156,7 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 			Language:    mediaLang,
 			CoverURL:    m.CoverImage.Large,
 			Source:      sourceName,
+			providerID:  fmt.Sprint(m.ID),
 		})
 
 		if m.MeanScore != nil && *m.MeanScore > 0 {
@@ -160,6 +175,8 @@ func buildAniListQuery(mediaType string) string {
 			media(search: $search, type: %s, sort: SEARCH_MATCH) {`, mediaType) + `
 				id
 				title { romaji english native }
+				synonyms
+				format
 				description(asHtml: false)
 				genres
 				startDate { year }

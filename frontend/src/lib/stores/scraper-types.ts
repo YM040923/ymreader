@@ -23,6 +23,9 @@ export interface ProgressItem {
   coverUrl?: string;
   message?: string;
   matchTitle?: string;
+  fieldSources?: Record<string, string>;
+  coverOnly?: boolean;
+  searchDetail?: string;
   resultsCount?: number;
   parsed?: {
     title?: string;
@@ -44,6 +47,8 @@ export interface BatchDone {
   total: number;
   success: number;
   failed: number;
+  skipped?: number;
+  partial?: number;
 }
 
 export interface MetadataStats {
@@ -72,9 +77,11 @@ export interface LibraryItemCategory {
 
 export interface LibraryItem {
   id: string;
+  libraryId?: string;
   entityType: "work" | "comic";
   representativeComicId?: string;
   coverUrl?: string;
+  needsOnlineCover?: boolean;
   itemCount?: number;
   title: string;
   filename: string;
@@ -179,6 +186,7 @@ export interface ScraperState {
   // 统计
   stats: MetadataStats | null;
   statsLoading: boolean;
+  statsError?: string;
   // 运行状态
   batchRunning: boolean;
   batchMode: BatchMode;
@@ -187,13 +195,16 @@ export interface ScraperState {
   skipCover: boolean;
   // 进度
   currentProgress: ProgressItem | null;
+  batchId?: number;
+  batchTotal?: number;
+  batchIssue?: { kind: "stopped" | "error"; message: string; previousItems?: CompletedItem[] };
   batchDone: BatchDone | null;
   completedItems: CompletedItem[];
-  showResults: boolean;
   // 书库管理
   activeTab: ActiveTab;
   libraryItems: LibraryItem[];
   libraryLoading: boolean;
+  libraryError?: string;
   librarySearch: string;
   libraryMetaFilter: MetaFilter;
   libraryContentType: string;
@@ -204,6 +215,7 @@ export interface ScraperState {
   libraryTotalPages: number;
   libraryTotal: number;
   selectedIds: Set<string>;
+  selectedTypes?: Map<string, LibraryItem["entityType"]>;
   // 详情面板
   focusedItemId: string | null;
   // 批量编辑模式

@@ -110,7 +110,7 @@ func matchingExcludedComics(matcher *ScanExclusionMatcher) ([]scanExcludedComic,
 	}
 	rows, err := store.DB().Query(`
 		SELECT c."id", COALESCE(c."libraryId", ''), COALESCE(l."name", ''),
-		       COALESCE(NULLIF(c."relativePath", ''), c."filename"), COALESCE(c."title", '')
+		       COALESCE(NULLIF(c."relativePath", ''), c."filename"), COALESCE(c."title", ''), COALESCE(l."rootPath", '')
 		FROM "Comic" c LEFT JOIN "Library" l ON l."id" = c."libraryId" ORDER BY c."id"
 	`)
 	if err != nil {
@@ -121,8 +121,12 @@ func matchingExcludedComics(matcher *ScanExclusionMatcher) ([]scanExcludedComic,
 	var matches []scanExcludedComic
 	for rows.Next() {
 		var item scanExcludedComic
-		if err := rows.Scan(&item.id, &item.sample.LibraryID, &item.sample.LibraryName, &item.sample.RelativePath, &item.sample.Title); err != nil {
+		var root string
+		if err := rows.Scan(&item.id, &item.sample.LibraryID, &item.sample.LibraryName, &item.sample.RelativePath, &item.sample.Title, &root); err != nil {
 			return nil, err
+		}
+		if isDrive115Source(item.id, item.sample.LibraryID, item.sample.RelativePath) || store.IsDrive115Root(root) {
+			continue
 		}
 		if item.sample.LibraryID != "" && matcher.Matches(item.sample.RelativePath) {
 			matches = append(matches, item)

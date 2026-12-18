@@ -2,78 +2,15 @@ package archive
 
 import (
 	"bytes"
-	"fmt"
 	"image"
-	"log"
-	"os"
-	"path/filepath"
-	"strings"
-
-	"github.com/nowen-reader/nowen-reader/internal/config"
 )
 
 var pngFileSignature = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
 
-func init() {
-	thumbnailDir := config.GetThumbnailsDir()
-	if _, err := os.Stat(thumbnailDir); err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("[thumbnail] inspect cache directory failed: %v", err)
-		}
-		return
-	}
-
-	removed, err := clearLegacyPDFTextCoverCache(thumbnailDir)
-	if err != nil {
-		log.Printf("[thumbnail] recover stale PDF cover cache with warnings: %v", err)
-	}
-	if removed > 0 {
-		log.Printf("[thumbnail] removed %d stale PDF placeholder cover(s); first pages will be regenerated on demand", removed)
-	}
-}
-
-// clearLegacyPDFTextCoverCache removes the old generated "PDF" placeholder
-// images that were cached with a .webp suffix after PDF page rendering failed.
-// The normal thumbnail path will render page 0 again on the next request.
-func clearLegacyPDFTextCoverCache(thumbnailDir string) (int, error) {
-	entries, err := os.ReadDir(thumbnailDir)
-	if err != nil {
-		return 0, fmt.Errorf("read thumbnail cache: %w", err)
-	}
-
-	removed := 0
-	var firstErr error
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".webp") {
-			continue
-		}
-
-		cachePath := filepath.Join(thumbnailDir, entry.Name())
-		data, readErr := os.ReadFile(cachePath)
-		if readErr != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("read %s: %w", entry.Name(), readErr)
-			}
-			continue
-		}
-		if !isGeneratedPDFTextCover(data) {
-			continue
-		}
-		if removeErr := os.Remove(cachePath); removeErr != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("remove %s: %w", entry.Name(), removeErr)
-			}
-			continue
-		}
-		removed++
-	}
-	return removed, firstErr
-}
-
-// isGeneratedPDFTextCover recognizes the deterministic fallback image created
+// IsPDFPlaceholder recognizes the deterministic fallback image created
 // by generateTextCover("*.pdf", ...). It deliberately checks the PNG signature,
 // layout and alpha pattern so normal uploaded/metadata covers are never removed.
-func isGeneratedPDFTextCover(data []byte) bool {
+func IsPDFPlaceholder(data []byte) bool {
 	if len(data) < len(pngFileSignature) || !bytes.Equal(data[:len(pngFileSignature)], pngFileSignature) {
 		return false
 	}

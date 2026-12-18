@@ -16,8 +16,11 @@ import (
 type AIProtocol string
 
 const (
+	AIProtocolAuto            AIProtocol = "auto"
 	AIProtocolChatCompletions AIProtocol = "chat_completions"
 	AIProtocolResponses       AIProtocol = "responses"
+	AIProtocolAnthropic       AIProtocol = "anthropic"
+	AIProtocolGemini          AIProtocol = "gemini"
 )
 
 const (
@@ -35,8 +38,9 @@ const (
 )
 
 type ResolvedAIEndpoint struct {
-	URL      string
-	Protocol AIProtocol
+	URL       string
+	ModelsURL string
+	Protocol  AIProtocol
 }
 
 type AIModelInfo struct {
@@ -58,10 +62,7 @@ func (e *AIProviderError) Error() string {
 	if e == nil {
 		return ""
 	}
-	message := strings.TrimSpace(e.Message)
-	if message == "" {
-		message = "AI provider request failed"
-	}
+	message := firstNonEmptyAI(e.Message, "AI provider request failed")
 	if e.StatusCode > 0 {
 		message = fmt.Sprintf("%s (HTTP %d)", message, e.StatusCode)
 	}
@@ -71,156 +72,202 @@ func (e *AIProviderError) Error() string {
 	return message
 }
 
-func resolveOpenAIEndpoint(raw string) (ResolvedAIEndpoint, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ResolvedAIEndpoint{}, &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   "AI 接口地址不能为空",
-			Retryable: false,
+func invalidAIConfig(message string) error {
+	return &AIProviderError{Kind: AIErrorInvalidConfig, Message: message}
+}
+
+// Credentials belong in headers, never a returned address or a request URL.
+func publicAIURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.User, u.Fragment = nil, ""
+	query := u.Query()
+	for k := range query {
+		switch strings.ToLower(k) {
+		case "key", "api_key", "api-key", "apikey", "x-goog-api-key", "access_token", "token", "authorization":
+			query.Del(k)
+			u.RawQuery = query.Encode()
 		}
 	}
+	return u.String()
+}
 
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return ResolvedAIEndpoint{}, &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   "AI 接口地址无效，请填写完整的 http:// 或 https:// 地址",
-			Retryable: false,
-		}
+// ResolveAIEndpoint derives both URLs from the same versioned base. An explicit
+// protocol overrides a pasted endpoint suffix; auto prefers suffix over vendor.
+func ResolveAIEndpoint(cfg AIConfig, stream bool) (ResolvedAIEndpoint, error) {
+	raw := firstNonEmptyAI(cfg.CloudAPIURL, ProviderPresets[cfg.CloudProvider].APIURL)
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ResolvedAIEndpoint{}, invalidAIConfig("请填写完整的 http:// 或 https:// 服务地址，密钥请单独填写")
 	}
-
-	path := strings.TrimRight(parsed.Path, "/")
-	lowerPath := strings.ToLower(path)
+	u, _ = url.Parse(publicAIURL(raw))
+	path := strings.TrimRight(u.Path, "/")
+	lower := strings.ToLower(path)
+	var detected AIProtocol
+	auto := cfg.CloudProtocol == "" || cfg.CloudProtocol == AIProtocolAuto
+	geminiPath := strings.HasSuffix(lower, ":generatecontent") || strings.HasSuffix(lower, ":streamgeneratecontent") ||
+		cfg.CloudProtocol == AIProtocolGemini || (auto && cfg.CloudProvider == "google")
 	switch {
-	case strings.HasSuffix(lowerPath, "/responses"):
-		parsed.Path = path
-		return ResolvedAIEndpoint{
-			URL:      parsed.String(),
-			Protocol: AIProtocolResponses,
-		}, nil
-	case strings.HasSuffix(lowerPath, "/chat/completions"):
-		parsed.Path = path
-		return ResolvedAIEndpoint{
-			URL:      parsed.String(),
-			Protocol: AIProtocolChatCompletions,
-		}, nil
-	default:
-		if path == "" {
-			path = "/chat/completions"
-		} else {
-			path += "/chat/completions"
-		}
-		parsed.Path = path
-		return ResolvedAIEndpoint{
-			URL:      parsed.String(),
-			Protocol: AIProtocolChatCompletions,
-		}, nil
+	case strings.HasSuffix(lower, "/chat/completions"):
+		path, detected = path[:len(path)-len("/chat/completions")], AIProtocolChatCompletions
+	case strings.HasSuffix(lower, "/responses"):
+		path, detected = path[:len(path)-len("/responses")], AIProtocolResponses
+	case strings.HasSuffix(lower, "/messages"):
+		path, detected = path[:len(path)-len("/messages")], AIProtocolAnthropic
+	case geminiPath && strings.Contains(path, "/models/"):
+		path, detected = path[:strings.LastIndex(path, "/models/")], AIProtocolGemini
+	case strings.HasSuffix(lower, "/models"):
+		path = path[:len(path)-len("/models")]
 	}
+	protocol := cfg.CloudProtocol
+	if auto {
+		switch {
+		case detected != "":
+			protocol = detected
+		case cfg.CloudProvider == "anthropic" || strings.EqualFold(u.Hostname(), "api.anthropic.com"):
+			protocol = AIProtocolAnthropic
+		case cfg.CloudProvider == "google" || strings.EqualFold(u.Hostname(), "generativelanguage.googleapis.com"):
+			protocol = AIProtocolGemini
+		default:
+			protocol = AIProtocolChatCompletions
+		}
+	}
+	var suffix string
+	switch protocol {
+	case AIProtocolChatCompletions, AIProtocolResponses:
+		if path == "" && strings.EqualFold(u.Hostname(), "api.openai.com") {
+			path = "/v1"
+		}
+		suffix = "/chat/completions"
+		if protocol == AIProtocolResponses {
+			suffix = "/responses"
+		}
+	case AIProtocolAnthropic:
+		if !strings.HasSuffix(path, "/v1") && detected != AIProtocolAnthropic && !strings.HasSuffix(lower, "/models") {
+			path += "/v1"
+		}
+		suffix = "/messages"
+	case AIProtocolGemini:
+		if path == "" && detected != AIProtocolGemini && !strings.HasSuffix(lower, "/models") {
+			path = "/v1beta"
+		}
+		model := strings.TrimPrefix(strings.TrimSpace(cfg.CloudModel), "models/")
+		if strings.ContainsAny(model, "/\\?#:") || model == ".." || model == "." {
+			return ResolvedAIEndpoint{}, invalidAIConfig("Gemini 模型请填写模型 ID，而非完整地址")
+		}
+		suffix = "/models/" + model + ":generateContent"
+		q := u.Query()
+		q.Del("alt")
+		u.RawQuery = q.Encode()
+		if stream {
+			suffix = "/models/" + model + ":streamGenerateContent"
+		}
+	default:
+		return ResolvedAIEndpoint{}, invalidAIConfig("未知 AI 接口协议")
+	}
+	u.Path, u.RawPath = path+"/models", ""
+	modelsURL := u.String()
+	u.Path = path + suffix
+	if protocol == AIProtocolGemini && stream {
+		q := u.Query()
+		q.Set("alt", "sse")
+		u.RawQuery = q.Encode()
+	}
+	return ResolvedAIEndpoint{URL: u.String(), ModelsURL: modelsURL, Protocol: protocol}, nil
+}
+
+func resolveOpenAIEndpoint(raw string) (ResolvedAIEndpoint, error) {
+	return ResolveAIEndpoint(AIConfig{CloudAPIURL: raw}, false)
 }
 
 func ResolveAIProtocol(raw string) (AIProtocol, error) {
-	endpoint, err := resolveOpenAIEndpoint(raw)
-	if err != nil {
-		return "", err
-	}
-	return endpoint.Protocol, nil
+	e, err := resolveOpenAIEndpoint(raw)
+	return e.Protocol, err
 }
 
 func resolveOpenAIModelsEndpoint(raw string) (string, error) {
-	endpoint, err := resolveOpenAIEndpoint(raw)
-	if err != nil {
-		return "", err
-	}
-	parsed, err := url.Parse(endpoint.URL)
-	if err != nil {
-		return "", &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   "无法解析模型接口地址",
-			Retryable: false,
-		}
-	}
-	path := strings.TrimRight(parsed.Path, "/")
-	lowerPath := strings.ToLower(path)
-	switch {
-	case strings.HasSuffix(lowerPath, "/chat/completions"):
-		path = path[:len(path)-len("/chat/completions")]
-	case strings.HasSuffix(lowerPath, "/responses"):
-		path = path[:len(path)-len("/responses")]
-	}
-	parsed.Path = strings.TrimRight(path, "/") + "/models"
-	return parsed.String(), nil
+	e, err := resolveOpenAIEndpoint(raw)
+	return e.ModelsURL, err
 }
 
-func ListOpenAICompatibleModels(cfg AIConfig) ([]AIModelInfo, error) {
-	modelsURL, err := resolveOpenAIModelsEndpoint(cfg.CloudAPIURL)
-	if err != nil {
-		return nil, err
+func anthropicMessagesURL(raw string) string {
+	e, _ := ResolveAIEndpoint(AIConfig{CloudProvider: "anthropic", CloudAPIURL: raw}, false)
+	return e.URL
+}
+
+func geminiModelURL(raw, model, method string) string {
+	e, _ := ResolveAIEndpoint(AIConfig{CloudProvider: "google", CloudAPIURL: raw, CloudModel: model}, method == "streamGenerateContent")
+	return strings.Split(e.URL, "?")[0]
+}
+
+func aiClient(cfg AIConfig, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     cfg.transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequest(http.MethodGet, modelsURL, nil)
+}
+
+func aiRequest(ctx context.Context, cfg AIConfig, protocol AIProtocol, endpoint string, body io.Reader, stream bool) (*http.Response, error) {
+	method, timeout := http.MethodGet, 30*time.Second
+	if body != nil {
+		method, timeout = http.MethodPost, 120*time.Second
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, &AIProviderError{
-			Kind:      AIErrorInvalidConfig,
-			Message:   err.Error(),
-			Retryable: false,
-		}
+		return nil, invalidAIConfig("无法构造 AI 请求，请检查服务地址")
 	}
 	req.Header.Set("Accept", "application/json")
-	if cfg.CloudAPIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.CloudAPIKey)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
+	if stream {
+		timeout = 300 * time.Second
+		req.Header.Set("Accept", "text/event-stream")
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "读取模型列表失败: " + err.Error(),
-			Retryable:  false,
+	switch protocol {
+	case AIProtocolGemini:
+		req.Header.Set("x-goog-api-key", cfg.CloudAPIKey)
+	case AIProtocolAnthropic:
+		req.Header.Set("x-api-key", cfg.CloudAPIKey)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	default:
+		if cfg.CloudAPIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.CloudAPIKey)
 		}
+	}
+	resp, err := aiClient(cfg, timeout).Do(req)
+	if err != nil {
+		message := "无法连接 AI 服务，请检查地址、网络和证书"
+		if aiErrorKind(err) == AIErrorTimeout {
+			message = "AI 服务请求超时"
+		}
+		return nil, &AIProviderError{Kind: aiErrorKind(err), Message: message, Retryable: shouldRetryAIError(err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseAIProviderError(resp, body)
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, safeAIError(parseAIProviderError(resp, data), cfg.CloudAPIKey)
 	}
+	return resp, nil
+}
 
-	var payload struct {
-		Data   []json.RawMessage `json:"data"`
-		Models []json.RawMessage `json:"models"`
+func safeAIText(text, key string) string {
+	if key != "" {
+		text = strings.ReplaceAll(text, key, "****")
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, &AIProviderError{
-			Kind:       AIErrorInvalidResponse,
-			StatusCode: resp.StatusCode,
-			Message:    "无法解析模型列表: " + err.Error(),
-			RequestID:  providerRequestID(resp, providerErrorEnvelope{}),
-			Retryable:  false,
-		}
+	return text
+}
+
+func safeAIError(e *AIProviderError, key string) *AIProviderError {
+	e.Message = safeAIText(e.Message, key)
+	e.RequestID = safeAIText(e.RequestID, key)
+	if len(e.Message) > 1024 {
+		e.Message = e.Message[:1024]
 	}
-	rawModels := payload.Data
-	if len(rawModels) == 0 {
-		rawModels = payload.Models
-	}
-	models := make([]AIModelInfo, 0, len(rawModels))
-	for _, rawModel := range rawModels {
-		var model AIModelInfo
-		if err := json.Unmarshal(rawModel, &model); err == nil && strings.TrimSpace(model.ID) != "" {
-			model.ID = strings.TrimSpace(model.ID)
-			model.Name = strings.TrimSpace(model.Name)
-			model.Status = strings.TrimSpace(model.Status)
-			models = append(models, model)
-			continue
-		}
-		var id string
-		if err := json.Unmarshal(rawModel, &id); err == nil && strings.TrimSpace(id) != "" {
-			models = append(models, AIModelInfo{ID: strings.TrimSpace(id)})
-		}
-	}
-	return models, nil
+	return e
 }
 
 type providerErrorEnvelope struct {
@@ -241,20 +288,11 @@ func parseAIProviderError(resp *http.Response, body []byte) *AIProviderError {
 	if resp != nil {
 		statusCode = resp.StatusCode
 	}
-
 	var envelope providerErrorEnvelope
 	_ = json.Unmarshal(body, &envelope)
-
-	message := firstNonEmptyAI(
-		envelope.Error.MessageZH,
-		envelope.MessageZH,
-		envelope.Error.Message,
-		envelope.Message,
-		strings.TrimSpace(string(body)),
-		http.StatusText(statusCode),
-	)
+	message := firstNonEmptyAI(envelope.Error.MessageZH, envelope.MessageZH, envelope.Error.Message,
+		envelope.Message, strings.TrimSpace(string(body)), http.StatusText(statusCode))
 	requestID := providerRequestID(resp, envelope)
-
 	kind := AIErrorProvider
 	retryable := false
 	switch statusCode {
@@ -265,28 +303,20 @@ func parseAIProviderError(resp *http.Response, body []byte) *AIProviderError {
 	case http.StatusNotFound:
 		kind = AIErrorEndpointNotFound
 	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooEarly:
-		kind = AIErrorProvider
 		retryable = true
 	case http.StatusTooManyRequests:
 		kind = AIErrorRateLimited
 		retryable = true
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		kind = AIErrorProvider
 		retryable = true
 	}
-
 	if looksLikeModelUnavailable(message, envelope.Error.Code) {
 		kind = AIErrorModelUnavailable
 		retryable = false
 	}
-
 	return &AIProviderError{
-		Kind:       kind,
-		StatusCode: statusCode,
-		Message:    message,
-		RequestID:  requestID,
-		Retryable:  retryable,
-		RetryAfter: parseRetryAfter(resp),
+		Kind: kind, StatusCode: statusCode, Message: message, RequestID: requestID,
+		Retryable: retryable, RetryAfter: parseRetryAfter(resp),
 	}
 }
 
@@ -325,7 +355,7 @@ func looksLikeModelUnavailable(message, code string) bool {
 	lower := strings.ToLower(message + " " + code)
 	return strings.Contains(lower, "model or service id") ||
 		strings.Contains(lower, "model does not exist") ||
-		strings.Contains(lower, "model not found") ||
+		strings.Contains(lower, "model not found") || strings.Contains(lower, "model_not_found") ||
 		strings.Contains(message, "模型或服务 ID") ||
 		strings.Contains(message, "模型不存在") ||
 		strings.Contains(message, "服务 ID 不存在")
@@ -335,7 +365,6 @@ func shouldRetryAIError(err error) bool {
 	if err == nil {
 		return false
 	}
-
 	var providerErr *AIProviderError
 	if errors.As(err, &providerErr) {
 		return providerErr.Retryable
@@ -343,10 +372,7 @@ func shouldRetryAIError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
@@ -375,32 +401,18 @@ func aiErrorKind(err error) string {
 }
 
 func normalizeAIRetryCount(retries int) int {
-	switch {
-	case retries <= 0:
-		return 0
-	case retries > 2:
-		return 2
-	default:
-		return retries
-	}
+	return min(2, max(0, retries))
 }
 
 func aiRetryDelay(err error, retryNumber int) time.Duration {
 	var providerErr *AIProviderError
 	if errors.As(err, &providerErr) && providerErr.RetryAfter > 0 {
-		if providerErr.RetryAfter > 10*time.Second {
-			return 10 * time.Second
-		}
-		return providerErr.RetryAfter
+		return min(providerErr.RetryAfter, 10*time.Second)
 	}
 	if retryNumber <= 0 {
 		retryNumber = 1
 	}
-	delay := 250 * time.Millisecond * time.Duration(1<<(retryNumber-1))
-	if delay > 2*time.Second {
-		return 2 * time.Second
-	}
-	return delay
+	return min(250*time.Millisecond*time.Duration(1<<(retryNumber-1)), 2*time.Second)
 }
 
 func firstNonEmptyAI(values ...string) string {

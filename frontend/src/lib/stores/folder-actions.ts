@@ -56,7 +56,6 @@ export async function startFolderScrape(folderPath: string, scope: "missing" | "
   state.folderScrapeProgress = null;
   state.folderScrapeDone = null;
   state.completedItems = [];
-  state.showResults = true;
   notify();
 
   const abort = new AbortController();

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nowen-reader/nowen-reader/internal/model"
+	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
@@ -144,6 +145,9 @@ func TestWorkMergeAndSplitAPI(t *testing.T) {
 			t.Fatalf("decode works: %v", err)
 		}
 		return result
+	}
+	if err := service.PersistDetectedWorksForLibraries([]string{"merge-lib"}); err != nil {
+		t.Fatal(err)
 	}
 	initial := loadWorks()
 	if len(initial.Works) != 2 {

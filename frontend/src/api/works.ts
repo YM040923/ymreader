@@ -1,12 +1,14 @@
 import { apiClient } from "@/lib/apiClient";
 import type { ApiComic } from "@/hooks/useComicTypes";
-import { buildWorkQuery, getWorkComicIds } from "@/lib/work-model";
-import type { Work, WorkListResponse, WorkQueryOptions } from "@/types/work";
+import { buildWorkQuery, editionSelectionError, getWorkComicIds, getWorkFiles } from "@/lib/work-model";
+import type { ComicEdition, ComicLocation, EditionAction, Work, WorkListResponse, WorkQueryOptions } from "@/types/work";
 
-export async function fetchWorks(options: WorkQueryOptions | string = {}): Promise<WorkListResponse> {
-  const query = buildWorkQuery(typeof options === "string" ? { search: options } : options);
+export async function fetchWorks(options: WorkQueryOptions | string = {}, signal?: AbortSignal): Promise<WorkListResponse> {
+  const params: WorkQueryOptions = typeof options === "string" ? { search: options } : options;
+  const query = new URLSearchParams(buildWorkQuery(params));
+  if (params.cursor) query.set("cursor", params.cursor);
   const response = await apiClient.get<WorkListResponse>(
-    `/api/works${query ? `?${query}` : ""}`,
+    `/api/works${query.size ? `?${query}` : ""}`, { signal },
   );
   return {
     ...response,
@@ -17,20 +19,56 @@ export async function fetchWorks(options: WorkQueryOptions | string = {}): Promi
   };
 }
 
-export async function fetchWork(id: string): Promise<Work> {
+export async function scanBookshelf(): Promise<string> {
+  const { result } = await apiClient.post<{ result: { added: number; updated?: number; removed: number } }>(
+    "/api/sync", undefined, { timeout: 120000 },
+  );
+  return `扫描完成：新增 ${result.added}，更新 ${result.updated ?? 0}，移除 ${result.removed}`;
+}
+
+export async function refreshWorkFiles(id: string) {
+  return apiClient.post<{ refreshed: number; updated: number; failed: number }>(
+    `/api/works/${encodeURIComponent(id)}/refresh-files`, undefined, { timeout: 120000 },
+  );
+}
+
+export async function fetchWork(id: string, preferred: { unitId?: string; comicId?: string; recall?: boolean } = {}, signal?: AbortSignal): Promise<Work> {
+  const params = new URLSearchParams();
+  if (preferred.recall) params.set("recall", "1");
+  if (preferred.unitId) params.set("unitId", preferred.unitId);
+  else if (preferred.comicId) params.set("comicId", preferred.comicId);
+  const query = params.toString();
   const work = await apiClient.get<Work>(
-    `/api/works/${encodeURIComponent(id)}`,
+    `/api/works/${encodeURIComponent(id)}${query ? `?${query}` : ""}`, { signal },
   );
   return { ...work, units: work.units || [] };
 }
 
+export function fetchWorkComic(comicId: string) {
+  return apiClient.get<ApiComic>(`/api/comics/${encodeURIComponent(comicId)}`);
+}
+
 export async function fetchWorkComics(work: Work): Promise<ApiComic[]> {
-  const uniqueIDs = [...new Set(work.units.map((unit) => unit.comicId))];
-  return Promise.all(
-    uniqueIDs.map((comicId) =>
-      apiClient.get<ApiComic>(`/api/comics/${encodeURIComponent(comicId)}`),
-    ),
+  return Promise.all(getWorkComicIds(work).map(fetchWorkComic));
+}
+
+export function fetchComicLocation(comicId: string) {
+  return apiClient.get<ComicLocation>(`/api/comics/${encodeURIComponent(comicId)}/location`);
+}
+
+export async function fetchComicEditions(comicId: string): Promise<ComicEdition[]> {
+  const result = await apiClient.get<{ editions: ComicEdition[] }>(`/api/comics/${encodeURIComponent(comicId)}/editions`);
+  return result.editions || [];
+}
+
+export async function updateWorkEditions(work: Work, action: EditionAction, selection: Set<string>) {
+  const error = editionSelectionError(getWorkFiles(work), selection, action);
+  if (error) throw new Error(error);
+  const comicIds = [...selection];
+  const result = await apiClient.post<{ success: boolean }>(
+    `/api/comics/${encodeURIComponent(comicIds[0])}/editions/${action}`, { comicIds },
   );
+  if (!result.success) throw new Error("版本设置未保存");
 }
 
 export async function batchWorkOperation(
@@ -38,6 +76,15 @@ export async function batchWorkOperation(
   works: Work[],
   payload: Record<string, unknown> = {},
 ): Promise<Record<string, unknown>> {
+  if (operation === "delete") {
+    const workIds = [...new Set(works.map((work) => work.id))];
+    if (!workIds.length) throw new Error("未找到要删除的作品，请刷新书架后重试");
+    return apiClient.post<Record<string, unknown>>("/api/works/batch", {
+      ...payload,
+      action: operation,
+      workIds,
+    });
+  }
   const comicIds = [...new Set(works.flatMap(getWorkComicIds))];
   if (comicIds.length === 0) return {};
   return apiClient.post<Record<string, unknown>>("/api/comics/batch", {
@@ -53,13 +100,10 @@ export async function reorderWorks(
   const seen = new Set<string>();
   const orders: Array<{ id: string; sortOrder: number }> = [];
   works.forEach((work, workIndex) => {
-    const ids = [
-      ...[...work.units]
-        .sort((left, right) => left.sortIndex - right.sortIndex)
-        .map((unit) => unit.comicId),
-      work.representativeComicId,
-      work.coverComicId,
-    ].filter((id): id is string => Boolean(id));
+    const ids = getWorkComicIds({
+      ...work,
+      units: [...work.units].sort((left, right) => left.sortIndex - right.sortIndex),
+    });
     ids.forEach((id, unitIndex) => {
       if (seen.has(id)) return;
       seen.add(id);
@@ -74,15 +118,28 @@ export async function reorderWorks(
 }
 
 export async function fetchAllWorks(
-  options: Omit<WorkQueryOptions, "page" | "pageSize"> = {},
+  options: Omit<WorkQueryOptions, "page" | "pageSize" | "cursor"> = {},
 ): Promise<Work[]> {
   const pageSize = 500;
   let page = 1;
+  let cursor: string | undefined;
+  let restarted = false;
   const result: Work[] = [];
   while (true) {
-    const response = await fetchWorks({ ...options, page, pageSize });
+    const response = await fetchWorks({ ...options, page, pageSize, cursor });
+    // A numbered fallback is fine for a single page, but not for appending
+    // to a previous snapshot (which could even have different permissions).
+    if (cursor && response.cursorAccepted === false) {
+      if (restarted) throw new Error("书架已变更，请刷新后重试");
+      restarted = true;
+      result.length = 0;
+      cursor = undefined;
+      page = 1;
+      continue;
+    }
     result.push(...response.works);
     if (page >= response.totalPages || response.works.length === 0) break;
+    cursor = response.nextCursor;
     page += 1;
   }
   return result;

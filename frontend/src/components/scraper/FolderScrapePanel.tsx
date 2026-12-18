@@ -12,7 +12,9 @@ import {
   FolderOpen,
 } from "lucide-react";
 import type { MetadataFolderNode } from "@/lib/scraper-store";
-import { startFolderScrape, cancelFolderScrape } from "@/lib/scraper-store";
+import { apiPath } from "@/lib/base-path";
+import { cancelBatch, loadFolderTree } from "@/lib/scraper-store";
+import { runScrapeBatch } from "@/lib/stores/scraper-batch-actions";
 
 export function FolderScrapePanel({
   folderPath,
@@ -21,6 +23,7 @@ export function FolderScrapePanel({
   scrapeProgress,
   scrapeDone,
   batchMode,
+  skipCover,
   scraperT,
 }: {
   folderPath: string;
@@ -29,8 +32,19 @@ export function FolderScrapePanel({
   scrapeProgress: { current: number; total: number; status: string; filename: string } | null;
   scrapeDone: { total: number; success: number; failed: number } | null;
   batchMode: string;
+  skipCover: boolean;
   scraperT: Record<string, string>;
 }) {
+  const startFolderScrape = async (scope: "missing" | "all") => {
+    await runScrapeBatch(signal => fetch(apiPath("/api/metadata/batch-folder"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folderPath, mode: batchMode, scope, skipCover, lang: navigator.language.startsWith("zh") ? "zh" : "en" }),
+      signal,
+    }), { folderPath });
+    void loadFolderTree();
+  };
+
   // 查找选中的文件夹节点
   const findNode = (nodes: MetadataFolderNode[], path: string): MetadataFolderNode | null => {
     for (const n of nodes) {
@@ -121,7 +135,7 @@ export function FolderScrapePanel({
       {!scrapeRunning ? (
         <div className="space-y-2">
           <button
-            onClick={() => startFolderScrape(folderPath, "missing")}
+            onClick={() => startFolderScrape("missing")}
             disabled={selectedNode.missingMeta === 0}
             className="w-full flex items-center justify-center gap-2 rounded-lg bg-accent hover:bg-accent-hover text-white py-2 text-xs font-medium transition-all disabled:opacity-50"
           >
@@ -129,7 +143,7 @@ export function FolderScrapePanel({
             刮削缺失项 ({selectedNode.missingMeta})
           </button>
           <button
-            onClick={() => startFolderScrape(folderPath, "all")}
+            onClick={() => startFolderScrape("all")}
             className="w-full flex items-center justify-center gap-2 rounded-lg border border-border/40 bg-card hover:bg-card-hover text-foreground py-2 text-xs font-medium transition-all"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -159,7 +173,7 @@ export function FolderScrapePanel({
             </div>
           )}
           <button
-            onClick={cancelFolderScrape}
+            onClick={cancelBatch}
             className="w-full flex items-center justify-center gap-2 rounded-lg bg-red-500/10 text-red-400 py-2 text-xs font-medium transition-all hover:bg-red-500/20"
           >
             <Square className="h-3.5 w-3.5" />

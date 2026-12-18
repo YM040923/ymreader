@@ -169,6 +169,7 @@ func (h *WorkHandler) Split(c *gin.Context) {
 		return
 	}
 	work := targets[0].Work
+	unitIDs = service.ExpandEditionSelection(work, unitIDs)
 	unitsByID := make(map[string]int, len(work.Units))
 	for index, unit := range work.Units {
 		unitsByID[unit.ID] = index

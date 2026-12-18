@@ -1,196 +1,63 @@
-# NowenReader
+# YMReader
 
-<p align="center">
-  <img src="https://img.shields.io/github/license/cropflre/nowen-reader?style=flat-square" alt="License" />
-  <img src="https://img.shields.io/github/stars/cropflre/nowen-reader?style=flat-square" alt="Stars" />
-  <img src="https://img.shields.io/docker/pulls/cropflre/nowen-reader?style=flat-square" alt="Docker Pulls" />
-  <img src="https://img.shields.io/docker/image-size/cropflre/nowen-reader/latest?style=flat-square" alt="Image Size" />
-  <img src="https://img.shields.io/badge/Go-1.23-00ADD8?style=flat-square&logo=go" alt="Go" />
-  <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react" alt="React" />
-</p>
+**Organize local and 115 cloud comics by series and pick up where you left off in the reader you prefer.**
 
-<p align="center">
-  <strong>High-performance self-hosted manga & novel management and reading platform</strong><br>
-  Single Go binary · Lightweight · AI-powered · NAS-friendly
-</p>
+[简体中文](./README.md) · English · [Project history](https://github.com/YM040923/ymreader/blob/main/docs/PROJECT_HISTORY.md) · [Upstream](https://github.com/cropflre/nowen-reader) · [GPL v3](./LICENSE)
 
-<p align="center">
-  <a href="./README.md">简体中文</a> ·
-  <a href="./README.en.md">English</a>
-</p>
+YMReader is an unofficial fork of [Nowen Reader (弄文阅读)](https://github.com/cropflre/nowen-reader), maintained independently by [YM040923](https://github.com/YM040923/ymreader). Thank you to **cropflre** and everyone who contributed to Nowen Reader. Its library manager, comic and novel readers, reading history and OPDS catalog made this project possible.
 
-<p align="center">
-  <a href="#-quick-start">Quick Start</a> •
-  <a href="./docs/INSTALL.en.md">Installation</a> •
-  <a href="./docs/CONFIGURATION.en.md">Configuration</a> •
-  <a href="./docs/API.md">API</a> •
-  <a href="./docs/DEVELOPMENT.md">Development</a> •
-  <a href="./docs/FAQ.md">FAQ</a>
-</p>
+## Why a fork?
 
----
+Nowen Reader serves people who read both comics and novels. I mostly read comics. My collection mixes manga volumes, individual chapters and archives containing dozens of chapters. I wanted one entry per series, with the volumes and chapters in reading order, so I could spend less time looking through folders. I also wanted to switch from the web reader to a tablet or a third-party app without losing my place.
 
-## 💡 Introduction
+That is why development here focuses on comics, from finding the right cover to turning the page and resuming on another device. **Novel reading is still supported.**
 
-NowenReader is a self-hosted manga / novel management and reading platform optimized for NAS and personal server environments.
+## What changes for comic readers?
 
-| 🏆 Highlights | Description |
-|:---|:---|
-| 💾 **Ultra Lightweight** | Runs smoothly with 512 MB memory limit; Docker image only ~30 MB |
-| 📦 **Zero Dependency** | Compiled into a single static Go binary with embedded frontend (`go:embed`) |
-| 🐳 **One-click Docker** | Three Compose configurations: generic, production, NAS |
-| 🤖 **AI-powered (optional)** | 17+ LLM providers supported, including major Chinese models |
-| 📚 **Full Format Support** | Manga: ZIP / CBZ / CBR / RAR / 7Z / CB7 / PDF · Novels: TXT / EPUB / MOBI / AZW3 / HTML |
-| 🌐 **Bilingual UI** | Chinese / English interface with metadata translation |
-| 📱 **Multi-platform** | Web PWA + Flutter native client (Android / iOS / Desktop) |
-| 🏗️ **Multi-arch** | amd64 / arm64; covers mainstream NAS (Synology, QNAP, UGreen, TerraMaster, etc.) |
+- **Metadata and covers.** Bilibili Manga and Tencent Comic join AniList, Bangumi, MangaDex, MangaUpdates and Kitsu for a total of seven online comic metadata sources. Choose sources and their priority per library, compare covers, authors and translated titles, and select which fields to replace. You can also fetch just a missing cover.
+- **115 cloud libraries.** Connect your 115 account and choose an existing folder. Browse local and cloud comics in the same interface, with on-demand access and caching. Depending on the format and the provider’s response, some archives still need to be read in full.
+- **Shelf and motion.** Switch between a dimensional shelf, a flat cover grid and a list. The flat grid keeps covers and titles aligned. Series pages organize volumes and chapters, and the reader offers page transitions and an experimental realistic page turn for image comics on larger screens.
+- **Reading modes.** The web reader supports single pages, double-page spreads, vertical scrolling and horizontal strips. Choose a reading direction and continue across chapters. This fork pays particular attention to chapter boundaries, page transitions and resuming inside a collected volume.
+- **Reader compatibility.** Series browsing and continuous reading extend the original OPDS catalog. A Komga-compatible interface lets more third-party apps use the library, alongside a compatibility endpoint for the original Nowen Reader client.
 
-## ✨ Features
+> **Versions:** This overview describes the development version of YMReader. The public `main` branch may not contain every feature listed here. See [sync/upstream-deploy](https://github.com/YM040923/ymreader/tree/sync/upstream-deploy) for public development on series, continuous OPDS reading and Komga support. Check the branch or build you plan to install.
 
-- **📚 Content Management** — Multi-format, auto-scan, tags & categories, group merging, favorites & ratings, user-level reading status (want/reading/finished), reading status filter, metadata editing, file upload, batch operations, duplicate detection, invalid cleanup
-- **🔍 Metadata Scraping** — AniList / Bangumi / MangaDex / MangaUpdates / Kitsu; ComicInfo.xml & novel metadata extraction
-- **🤖 AI Assistance (optional)** — Semantic search, smart summary, tag/category suggestions, cover analysis, filename parsing, reading insights, AI chat, chapter summary, page translation, etc.
-- **📖 Reading Experience** — Single/double-page, webtoon mode, image filters & presets, webtoon double-tap zoom, comic bookmarks, novel chapters, PDF rendering, continue reading, reading stats & goals, data export
-- **📡 Protocol Integration** — OPDS support (KOReader / Moon+ Reader, etc.)
-- **📱 Multi-platform** — Web PWA + Flutter native client (Material 3, gesture zoom, immersive reading, progress sync)
-- **🛠️ Deploy-friendly** — Single Go binary, SQLite (WAL + FTS5), multi-arch Docker, i18n, theming, responsive
-- **🔐 Multi-user Library Access** — Per-library access control with public / private / group inheritance, friendly 403 for unauthorized content
+## Connecting a reader
 
-## 🚀 Quick Start
+All four interfaces use the same library and account permissions. `SITE` is your YMReader home address, including any reverse-proxy subpath and excluding the trailing slash. On builds with the new settings page, copy the addresses from **Settings → About → Connect a reader**.
 
-Three steps to a minimal deployment:
+| Client | Address to enter | Server API prefix | Reading progress |
+| --- | --- | --- | --- |
+| YMReader web or native client | `SITE` | `/api` | Read and write, including series resume |
+| Original Nowen Reader client | `SITE/upstream` | `/upstream/api` | Read and write with chapter offsets |
+| Komga-compatible comic reader | Usually `SITE` | `/api/v1` | Read and write if the client supports it |
+| OPDS reader | `SITE/api/opds` | `/api/opds` | Existing progress may be exposed; no write-back |
 
-```bash
-# 1. Download the production compose file
-curl -O https://raw.githubusercontent.com/cropflre/nowen-reader/main/docker-compose.prod.yml
+Do not add `/api/v1` twice if your Komga client appends it automatically. If your client needs a separate key, manage it under **Settings → Account → API keys**. Do not share addresses containing credentials.
 
-# 2. Start the container
-docker compose -f docker-compose.prod.yml up -d
+For example, if the first chapter has two pages, page 2 of chapter 2 in a Komga client is page 4 of the archive. The server tracks both positions so you can resume on the same page in the web reader. Cross-device resume requires the same account and a client that actually submits progress. Compatibility does not imply complete feature parity with any other server.
 
-# 3. Open in browser
-# http://localhost:6680
+## Building and using YMReader
+
+Choose a branch in the [YMReader repository](https://github.com/YM040923/ymreader). Some inherited guides and Compose examples still point to `cropflre/nowen-reader`. Pulling that image installs **upstream Nowen Reader**, not YMReader.
+
+With Go, Node.js, npm and Make installed, run this from the root of your chosen branch:
+
+```sh
+make build-full
 ```
 
-On first visit you'll be prompted to register an admin account. Place manga in `./comics/` and novels in `./novels/` to enable auto-scanning.
+This builds the web client and embeds it in the server. Before upgrading, back up the database, configuration and deployment files, and keep a separate copy of your books. Reading exports provide a copy of your personal records. Library snapshots restore grouping rules, series assignments and related metadata. Neither replaces a full site backup.
 
-> 🔧 Need a different deployment method? See the [Installation Guide](./docs/INSTALL.en.md) (NAS / source build / binary / Docker Hub).
+- [Configuration and file formats](./docs/CONFIGURATION.en.md) · [FAQ](./docs/FAQ.md)
+- [Development](./docs/DEVELOPMENT.md) · [Build targets](./Makefile) · [API reference](./docs/API.md) · [Mobile builds](./flutter_app/README.md)
 
-To deploy at `https://example.com/reader/`, set `BASE_PATH=/reader` and configure the reverse proxy to preserve the `/reader` prefix. See the [subpath deployment guide](./docs/INSTALL.en.md#deploy-under-a-subpath) for complete Docker and Nginx examples.
+Some documentation retains upstream names and examples. Check the code on your selected branch for differences.
 
-## 📚 Documentation
+## Feedback and license
 
-| Document | Content |
-|:---|:---|
-| [Installation Guide](./docs/INSTALL.en.md) | 5 deployment methods: Docker Hub, NAS, source build, binary, Docker Compose |
-| [Configuration](./docs/CONFIGURATION.en.md) | Environment variables, site settings, AI config, scanner parameters, supported formats |
-| [API Reference](./docs/API.md) | Full RESTful API documentation |
-| [Development Guide](./docs/DEVELOPMENT.md) | Prerequisites, project structure, Makefile, tech stack, CI/CD |
-| [FAQ](./docs/FAQ.md) | Common questions about deployment, permissions, thumbnails, PDF, AI, OPDS |
-| [Flutter Client](./flutter_app/README.md) | Mobile development & build instructions |
+YMReader is not an official Nowen Reader release. Please direct fork-specific feedback to the [YMReader project](https://github.com/YM040923/ymreader) maintainer, not to upstream. Include your build, reader and connection method. Remove server addresses, account information, keys and private library details before sharing.
 
-## 📸 Screenshots
+Copyright remains with the respective rights holders. Modified by YM040923 on 2026-12-18, with changes to comic libraries, metadata, cloud storage, reading and protocol compatibility.
 
-The desktop and reader screenshots show the v1.2.3 interface with demonstration books and reading data. The interface is shown in Simplified Chinese.
-
-### Home · Continue Reading
-
-<p align="center">
-  <img src="./docs/screenshots/01-home-reading-overview.jpg" alt="Home - Continue reading, recent additions, and library overview" width="100%" />
-</p>
-
-### Library & Book Details
-
-<table>
-  <tr>
-    <td align="center" width="50%"><b>Library · Tags & Reading Progress</b></td>
-    <td align="center" width="50%"><b>Book Details · Ratings & Metadata</b></td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="./docs/screenshots/02-library-grid.jpg" alt="Library - Comics and novels, tag filters, favorites, and reading progress" width="100%" /></td>
-    <td valign="top"><img src="./docs/screenshots/03-book-detail.jpg" alt="Book details - Cover, rating, reading status, description, and similar books" width="100%" /></td>
-  </tr>
-</table>
-
-### Comic & Novel Readers
-
-<table>
-  <tr>
-    <td align="center" width="50%"><b>Comics · Immersive Single-Page Reading</b></td>
-    <td align="center" width="50%"><b>Novels · Paper Theme</b></td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="./docs/screenshots/04-comic-reader.jpg" alt="Comic reader - Single-page reading and page indicator" width="100%" /></td>
-    <td valign="top"><img src="./docs/screenshots/05-novel-reader.jpg" alt="Novel reader - Chapter layout and warm paper theme" width="100%" /></td>
-  </tr>
-</table>
-
-### Library Management & Reader Settings
-
-<table>
-  <tr>
-    <td align="center" width="50%"><b>Libraries · Directories, Scanning & Permissions</b></td>
-    <td align="center" width="50%"><b>Reader Settings · Display Modes & Filters</b></td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="./docs/screenshots/06-library-management.jpg" alt="Library management - Separate comic and novel libraries, automatic scanning, and private access" width="100%" /></td>
-    <td valign="top"><img src="./docs/screenshots/07-comic-settings.jpg" alt="Reader settings - Page fit, rendering, reading direction, and image filter controls" width="100%" /></td>
-  </tr>
-</table>
-
-### Mobile / PWA
-
-<p align="center">
-  <img src="./docs/移动端1.png" alt="Mobile PWA UI" width="40%" />
-</p>
-
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                  NowenReader Architecture                │
-├──────────────────────┬──────────────────────────────────┤
-│   Frontend (SPA)     │   Backend (Go)                   │
-│  React 19 + Vite 6   │   Gin + SQLite (WAL + FTS5)      │
-│  Tailwind CSS v4     │   ┌─────────────────────────┐    │
-│  React Router v7     │   │ Handler / Middleware    │    │
-│  PDF.js              │   │ Service / Store         │    │
-│                      │   │ Archive (ZIP/RAR/7Z/..) │    │
-│  go:embed ──────────►│   └─────────────────────────┘    │
-├──────────────────────┼──────────────────────────────────┤
-│   Flutter App        │      ← HTTP API →                │
-│  (Android / iOS)     │                                  │
-└──────────────────────┴──────────────────────────────────┘
-```
-
-## 🛠️ Tech Stack
-
-- **Backend**: Go 1.23 · Gin · SQLite (`modernc.org/sqlite`) · FTS5 · fsnotify · go:embed
-- **Frontend**: React 19 · Vite 6 · TypeScript 5 · Tailwind CSS v4 · React Router v7 · PDF.js
-- **Mobile**: Flutter 3.x · Riverpod 2.x · GoRouter · Dio · Material 3
-- **Deploy**: Multi-stage Docker (~30 MB) · amd64 + arm64 · GitHub Actions CI/CD
-
-## 🤝 Contributing
-
-All forms of contribution are welcome:
-
-- 🐛 [Report a Bug](https://github.com/cropflre/nowen-reader/issues)
-- 💡 [Start a Discussion](https://github.com/cropflre/nowen-reader/discussions)
-- 🔧 Submit a Pull Request
-- 🌐 Add new translations
-- 📖 Improve documentation
-
-See the [Development Guide](./docs/DEVELOPMENT.md) for the workflow.
-
-## ⭐ Star History
-
-If this project helps you, please consider starring it ⭐
-
-[![Star History Chart](https://api.star-history.com/svg?repos=cropflre/nowen-reader&type=Date)](https://star-history.com/#cropflre/nowen-reader&Date)
-
-## 📮 Contact
-
-- 🐛 Bug / Feature: [GitHub Issues](https://github.com/cropflre/nowen-reader/issues) / [Discussions](https://github.com/cropflre/nowen-reader/discussions)
-
-## 📄 License
-
-This project is licensed under the [GNU General Public License v3.0](./LICENSE) (GPL-3.0). Derivative works distributed externally must also be open-sourced under GPL-3.0 with the original copyright notice and full license text preserved.
+This project continues under the [GNU General Public License v3.0](./LICENSE) (GPL-3.0), without warranty. When redistributing, preserve copyright and license notices and the full license text, identify changes and their dates, and license derivative works under GPL v3. For binaries, container images and other non-source distributions, provide the complete corresponding source for that version as required by the license.

@@ -34,6 +34,7 @@ type ManualWorkScrapeTask struct {
 	Success           int    `json:"success"`
 	Failed            int    `json:"failed"`
 	Skipped           int    `json:"skipped"`
+	Partial           int    `json:"partial"`
 	CurrentEntityType string `json:"currentEntityType,omitempty"`
 	CurrentEntityID   string `json:"currentEntityId,omitempty"`
 	CurrentTitle      string `json:"currentTitle,omitempty"`
@@ -69,24 +70,10 @@ func newManualWorkScrapeTaskManager(opts manualWorkScrapeTaskOptions) *manualWor
 	if opts.Workers < 1 {
 		opts.Workers = 1
 	}
-	if opts.Search == nil {
-		opts.Search = func(ctx context.Context, work Work) ([]ComicMetadata, error) {
-			query := strings.TrimSpace(strings.Join([]string{work.Title, work.Author}, " "))
-			results := SearchMetadata(query, nil, "zh", "comic")
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return results, nil
-		}
-	}
 	if opts.Apply == nil {
 		opts.Apply = func(ctx context.Context, job workScrapeJob, meta ComicMetadata) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return retryWorkScrapeSQLite(ctx, func() error {
-				return applyAutomaticWorkMetadata(job, meta)
-			})
+			err := ApplyWorkMetadataContext(ctx, job.Work, job.SkipCover, meta)
+			return WorkScrapeOutcome(job.Work.ID, job.SkipCover, err)
 		}
 	}
 	return &manualWorkScrapeTaskManager{
@@ -135,15 +122,22 @@ func (m *manualWorkScrapeTaskManager) run(ctx context.Context, taskID, libraryID
 			m.finishTask(taskID, "canceled", "")
 			return
 		}
-		metadataPoor := strings.TrimSpace(work.MetadataSource) == "" &&
-			strings.TrimSpace(work.Author) == "" &&
-			strings.TrimSpace(work.Description) == "" &&
-			strings.TrimSpace(work.Genre) == "" &&
-			work.Year == nil
-		coverMissing := strings.TrimSpace(work.StoredCoverURL) == "" &&
-			strings.TrimSpace(work.CoverComicID) == "" &&
-			!work.CoverLocked
-		if !force && !metadataPoor && !coverMissing {
+		row := scrapeWorkSnapshot(work)
+		if work.MetadataHostType == "work" {
+			var err error
+			row, err = store.GetLogicalWork(work.ID)
+			if err != nil || row == nil {
+				m.updateTask(taskID, func(task *ManualWorkScrapeTask) {
+					task.Current++
+					task.Failed++
+					task.Error = "读取作品资料失败"
+				})
+				continue
+			}
+			work.Author, work.Year, work.Description = row.Author, row.Year, row.Description
+			work.Title = firstNonEmpty(row.Title, work.Title)
+		}
+		if work.LibraryID != libraryID || work.MetadataHostType == "work" && row.LibraryID != libraryID || MetadataWorkProtected(row) || !force && !MetadataWorkMissing(row, false) {
 			m.updateTask(taskID, func(task *ManualWorkScrapeTask) {
 				task.Current++
 				task.Skipped++
@@ -161,19 +155,24 @@ func (m *manualWorkScrapeTaskManager) run(ctx context.Context, taskID, libraryID
 			m.finishTask(taskID, "canceled", "")
 			return
 		}
-		results, searchErr := m.search(ctx, work)
-		if searchErr == nil && len(results) == 0 {
-			searchErr = fmt.Errorf("no metadata result for %q", work.Title)
-		}
+		var report MetadataSearchReport
 		var scrapeErr error
-		if searchErr != nil {
-			scrapeErr = searchErr
-		} else if ctx.Err() != nil {
-			scrapeErr = ctx.Err()
+		if m.search != nil {
+			report.Results, scrapeErr = m.search(ctx, work)
 		} else {
-			scrapeErr = m.apply(ctx, workScrapeJob{
-				Work: work, SkipCover: work.CoverLocked || strings.TrimSpace(work.StoredCoverURL) != "",
-			}, results[0])
+			report, scrapeErr = SearchMetadataForTarget(ctx, workScrapeQuery(work), work.LibraryID, "zh", "comic", work.MetadataMatchTarget(), row, !CanApplyWorkCover(row, false), &work)
+		}
+		// Starting a library task (even with force) isn't a user selection.
+		if scrapeErr == nil && ctx.Err() == nil {
+			match, summary, matchErr := report.Resolve(ctx, work.MetadataMatchTarget(), nil)
+			if matchErr != nil {
+				scrapeErr = MetadataWithDetail(matchErr, MetadataWorkGaps(row, false))
+			} else if ctx.Err() == nil {
+				scrapeErr = m.apply(ctx, workScrapeJob{
+					Work: work, SkipCover: !CanApplyWorkCover(row, false),
+				}, match)
+			}
+			scrapeErr = MetadataWithDetail(scrapeErr, summary)
 		}
 		<-m.workers
 		if ctx.Err() != nil {
@@ -182,10 +181,17 @@ func (m *manualWorkScrapeTaskManager) run(ctx context.Context, taskID, libraryID
 		}
 		m.updateTask(taskID, func(task *ManualWorkScrapeTask) {
 			task.Current++
-			if scrapeErr != nil {
+			switch MetadataStatus(scrapeErr) {
+			case "skipped":
+				task.Skipped++
+				task.Error = work.Title + "：" + scrapeErr.Error()
+			case "warning":
+				task.Partial++
+				task.Error = scrapeErr.Error()
+			case "failed":
 				task.Failed++
 				task.Error = scrapeErr.Error()
-			} else {
+			default:
 				task.Success++
 			}
 		})
@@ -230,7 +236,9 @@ func (m *manualWorkScrapeTaskManager) updateTask(taskID string, update func(*Man
 func (m *manualWorkScrapeTaskManager) finishTask(taskID, status, message string) {
 	m.updateTask(taskID, func(task *ManualWorkScrapeTask) {
 		task.Status = status
-		task.Error = message
+		if message != "" {
+			task.Error = message
+		}
 		task.CurrentEntityType = ""
 		task.CurrentEntityID = ""
 		task.CurrentTitle = ""
@@ -378,11 +386,7 @@ func (q *workScrapeQueue) worker() {
 		}
 		q.state(job, "running", nil)
 		err := q.safeScrape(job)
-		if err != nil {
-			q.state(job, "failed", err)
-		} else {
-			q.state(job, "success", nil)
-		}
+		q.state(job, MetadataStatus(err), err)
 		q.record(job, err)
 		q.finish(job.Work.ID)
 	}
@@ -477,8 +481,11 @@ func discoverAutomaticWorkScrapeJobs(libraryIDs, changedComicIDs []string) ([]wo
 	if err != nil {
 		return nil, err
 	}
-	works := BuildWorksFromComicList(result.Comics, WorkBuildOptions{})
-	if err := PersistAndApplyLogicalWorks(works); err != nil {
+	works, err := BuildLibraryWorks(result.Comics, WorkBuildOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if err := PrepareLibraryScrapeWorks(works); err != nil {
 		return nil, err
 	}
 	return selectAutomaticWorkScrapeJobs(works, changedComicIDs), nil
@@ -496,18 +503,15 @@ func selectAutomaticWorkScrapeJobs(works []Work, changedComicIDs []string) []wor
 		if !workContainsChangedComic(work, changed) {
 			continue
 		}
-		metadataPoor := strings.TrimSpace(work.MetadataSource) == "" ||
-			(strings.TrimSpace(work.Author) == "" && strings.TrimSpace(work.Description) == "" && strings.TrimSpace(work.Genre) == "")
-		coverMissing := strings.TrimSpace(work.StoredCoverURL) == "" &&
-			strings.TrimSpace(work.CoverComicID) == "" &&
-			!work.CoverLocked
-		if !metadataPoor && !coverMissing {
+		row := scrapeWorkSnapshot(work)
+		// Legacy series can mark just a cover as manual. Never replace it.
+		if work.MetadataHostType == "series" && work.CoverLocked && ManualMetadata(row.MetadataSource) {
+			row.MetadataSource = ""
+		}
+		if !MetadataWorkMissing(row, false) {
 			continue
 		}
-		jobs = append(jobs, workScrapeJob{
-			Work:      work,
-			SkipCover: work.CoverLocked || strings.TrimSpace(work.StoredCoverURL) != "",
-		})
+		jobs = append(jobs, workScrapeJob{Work: work, SkipCover: !CanApplyWorkCover(row, false)})
 	}
 	return jobs
 }
@@ -521,12 +525,35 @@ func workContainsChangedComic(work Work, changed map[string]struct{}) bool {
 	return false
 }
 
+func workScrapeQuery(work Work) string {
+	return strings.TrimSpace(work.Title)
+}
+
 func scrapeWorkAutomatically(job workScrapeJob) error {
-	results := SearchMetadata(job.Work.Title, nil, "zh", "comic")
-	if len(results) == 0 {
-		return fmt.Errorf("no metadata result for %q", job.Work.Title)
+	if job.Work.MetadataHostType == "work" {
+		row, err := store.GetLogicalWork(job.Work.ID)
+		if err != nil {
+			return err
+		}
+		if row == nil || !MetadataWorkMissing(row, job.SkipCover) {
+			return ErrMetadataProtected
+		}
+		job.Work.Author, job.Work.Year = row.Author, row.Year
+		return ScrapeWorkMetadata(job.Work, job.SkipCover)
 	}
-	return applyAutomaticWorkMetadata(job, results[0])
+	if ManualMetadata(job.Work.MetadataSource) {
+		return ErrMetadataProtected
+	}
+	target := job.Work.MetadataMatchTarget()
+	report, err := SearchMetadataForTarget(context.Background(), job.Work.Title, job.Work.LibraryID, "zh", "comic", target, nil, job.SkipCover, &job.Work)
+	if err != nil {
+		return err
+	}
+	match, _, err := report.Resolve(context.Background(), target, nil)
+	if err != nil {
+		return err
+	}
+	return applyAutomaticWorkMetadata(job, match)
 }
 
 // ScrapeWorkMetadata performs one explicit Work-level metadata scrape. It is
@@ -547,28 +574,59 @@ func ScrapeWorkMetadataContext(ctx context.Context, work Work, query string, ski
 		work.MetadataHostType = "work"
 		work.MetadataHostID = work.ID
 	}
+	row, err := store.GetLogicalWork(work.ID)
+	if err != nil {
+		return err
+	}
+	if row == nil || MetadataWorkProtected(row) || work.LibraryID != "" && work.LibraryID != row.LibraryID {
+		return ErrMetadataProtected
+	}
+	work.Author, work.Year, work.LibraryID, work.Description = row.Author, row.Year, row.LibraryID, row.Description
+	if row.Title != "" {
+		work.Title = row.Title
+	}
+	if strings.TrimSpace(query) == "" || store.IsDrive115Library(work.LibraryID) {
+		query = workScrapeQuery(work)
+	}
 	if strings.TrimSpace(query) == "" {
-		query = strings.TrimSpace(strings.Join([]string{work.Title, work.Author}, " "))
+		return ErrNoTrustedMetadata
+	}
+	report, err := SearchMetadataForTarget(ctx, query, work.LibraryID, "zh", "comic", work.MetadataMatchTarget(), row, skipCover, &work)
+	if err != nil {
+		return MetadataWithDetail(err, MetadataWorkGaps(row, skipCover))
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	results := SearchMetadata(query, nil, "zh", "comic")
-	if err := ctx.Err(); err != nil {
-		return err
+	match, summary, err := report.Resolve(ctx, work.MetadataMatchTarget(), nil)
+	if err != nil {
+		return MetadataWithDetail(MetadataWithDetail(err, MetadataWorkGaps(row, skipCover)), summary)
 	}
-	if len(results) == 0 {
-		return fmt.Errorf("no metadata result for %q", query)
-	}
-	return ApplyWorkMetadataContext(ctx, work, skipCover, results[0])
+	err = ApplyWorkMetadataContext(ctx, work, skipCover, match)
+	return MetadataWithDetail(WorkScrapeOutcome(work.ID, skipCover, err), summary)
 }
 
 func ApplyWorkMetadataContext(ctx context.Context, work Work, skipCover bool, meta ComicMetadata) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if skipCover || work.CoverLocked {
+		meta.CoverURL, meta.preparedCover, meta.coverFailed = "", nil, false
+	}
 	return retryWorkScrapeSQLite(ctx, func() error {
-		return applyAutomaticWorkMetadata(workScrapeJob{Work: work, SkipCover: skipCover}, meta)
+		changed, err := ApplyScrapedWork(ctx, work.ID, meta, MetadataTagNames(meta), false, false)
+		if changed {
+			InvalidateAllCaches()
+			if err == nil && !skipCover && !work.CoverLocked && meta.CoverURL == "" {
+				row, readErr := store.GetLogicalWork(work.ID)
+				if readErr != nil {
+					err = readErr
+				} else if CanApplyWorkCover(row, false) {
+					err = ErrNoOnlineCover
+				}
+			}
+		}
+		return MetadataOutcome(changed, err)
 	})
 }
 
@@ -579,7 +637,7 @@ func retryWorkScrapeSQLite(ctx context.Context, operation func() error) error {
 			return err
 		}
 		err = operation()
-		if err == nil || !store.IsSQLiteBusyError(err) {
+		if err == nil || errors.Is(err, ErrMetadataPartial) || !store.IsSQLiteBusyError(err) {
 			return err
 		}
 		delay := time.Duration(25*(1<<attempt)) * time.Millisecond
@@ -608,66 +666,18 @@ func applyAutomaticWorkMetadata(job workScrapeJob, meta ComicMetadata) error {
 		if work == nil {
 			return fmt.Errorf("logical Work metadata host not found: %s", job.Work.MetadataHostID)
 		}
-		update := store.LogicalWorkMetadataUpdate{}
-		changed := false
-		if work.Title == "" && meta.Title != "" {
-			update.Title = &meta.Title
-			changed = true
+		if meta.Title != "" || !job.SkipCover {
+			return ApplyWorkMetadataContext(context.Background(), job.Work, job.SkipCover, meta)
 		}
-		if work.Author == "" && meta.Author != "" {
-			update.Author = &meta.Author
-			changed = true
-		}
-		if work.Publisher == "" && meta.Publisher != "" {
-			update.Publisher = &meta.Publisher
-			changed = true
-		}
-		if work.Description == "" && meta.Description != "" {
-			update.Description = &meta.Description
-			changed = true
-		}
-		if work.Language == "" && meta.Language != "" {
-			update.Language = &meta.Language
-			changed = true
-		}
-		if work.Genre == "" && meta.Genre != "" {
-			update.Genre = &meta.Genre
-			changed = true
-		}
-		if work.Year == nil && meta.Year != nil {
-			update.Year = meta.Year
-			changed = true
-		}
-		if work.ExternalRating == nil && meta.ExternalRating != nil {
-			update.ExternalRating = meta.ExternalRating
-			update.ExternalRatingMax = meta.ExternalRatingMax
-			update.ExternalRatingSource = &meta.ExternalRatingSource
-			updatedAt := time.Now().UTC()
-			update.ExternalRatingUpdatedAt = &updatedAt
-			changed = true
-		}
-		if changed && work.MetadataSource != "manual" && meta.Source != "" {
-			update.MetadataSource = &meta.Source
+		// Legacy titleless, coverless patches only add missing fields/tags.
+		// No search path uses such a patch without checking protection first.
+		changed, err := writeWorkMetadataFields(work, meta, MetadataTagNames(meta), false, false)
+		if err != nil {
+			return err
 		}
 		if changed {
-			if err := store.UpdateLogicalWorkMetadata(work.ID, update); err != nil {
-				return err
-			}
+			InvalidateAllCaches()
 		}
-		if meta.Genre != "" {
-			if err := mergeAutomaticLogicalWorkTags(work.ID, meta.Genre); err != nil {
-				return err
-			}
-		}
-		coverProtected := job.SkipCover || work.CoverLocked
-		if !coverProtected && work.CoverURL == "" && meta.CoverURL != "" {
-			coverURL := meta.CoverURL
-			if err := store.UpdateLogicalWorkCover(work.ID, store.LogicalWorkCoverUpdate{CoverURL: &coverURL}); err != nil {
-				return err
-			}
-			DownloadWorkCover(work.ID, coverURL)
-		}
-		InvalidateAllCaches()
 		return nil
 	}
 	if job.Work.MetadataHostType == "series" {
@@ -677,6 +687,9 @@ func applyAutomaticWorkMetadata(job workScrapeJob, meta ComicMetadata) error {
 		}
 		if detail == nil {
 			return fmt.Errorf("series metadata host not found: %s", job.Work.MetadataHostID)
+		}
+		if detail.Series.MetadataLocked || ManualMetadata(detail.Series.MetadataSource) {
+			return ErrMetadataProtected
 		}
 		update := store.SeriesMetadataUpdate{}
 		changed := false
@@ -712,13 +725,8 @@ func applyAutomaticWorkMetadata(job workScrapeJob, meta ComicMetadata) error {
 			update.ExternalRatingUpdatedAt = &updatedAt
 			changed = true
 		}
-		coverProtected := job.SkipCover ||
-			(detail.Series.MetadataLocked && detail.Series.MetadataSource == "manual")
-		coverURL := ""
-		if !coverProtected && detail.Series.StoredCoverURL == "" && meta.CoverURL != "" {
-			coverURL = meta.CoverURL
-			changed = true
-		}
+		coverNeeded := !job.SkipCover && !job.Work.CoverLocked && detail.Series.CoverComicID == "" &&
+			detail.Series.StoredCoverURL == "" && meta.CoverURL != ""
 		if changed && detail.Series.MetadataSource != "manual" && meta.Source != "" {
 			update.MetadataSource = &meta.Source
 		}
@@ -727,80 +735,52 @@ func applyAutomaticWorkMetadata(job workScrapeJob, meta ComicMetadata) error {
 				return err
 			}
 		}
-		if meta.Genre != "" {
-			if err := mergeAutomaticSeriesTags(detail.Series.ID, meta.Genre); err != nil {
-				return err
+		if names := MetadataTagNames(meta); len(names) > 0 {
+			added, err := mergeAutomaticSeriesTags(detail.Series.ID, names)
+			if err != nil {
+				return MetadataOutcome(changed, err)
 			}
+			changed = changed || added
 		}
-		if coverURL != "" {
-			DownloadSeriesCover(detail.Series.ID, coverURL)
+		if coverNeeded {
+			if err := applyAutomaticSeriesCover(detail.Series.ID, meta.CoverURL); err != nil {
+				return MetadataOutcome(changed, err)
+			}
+			changed = true
 		}
-		InvalidateAllCaches()
-		return nil
+		if changed {
+			InvalidateAllCaches()
+		}
+		return MetadataOutcome(changed, nil)
 	}
-	skipCover := job.SkipCover
-	if existing, lookupErr := store.GetComicByID(job.Work.MetadataHostID); lookupErr == nil && existing != nil {
-		skipCover = skipCover || (existing.MetadataSource == "manual" && existing.CoverImageURL != "")
-	}
-	_, err := ApplyMetadata(
-		job.Work.MetadataHostID,
-		meta,
-		"zh",
-		false,
-		ApplyOption{
-			SkipCover:              skipCover,
-			PreserveMetadataSource: job.Work.MetadataSource == "manual",
-		},
-	)
+	_, err := ApplyAutomaticComicMetadata(job.Work.MetadataHostID, meta, "zh", false, job.SkipCover || job.Work.CoverLocked)
 	if err == nil {
 		InvalidateAllCaches()
 	}
 	return err
 }
 
-func mergeAutomaticLogicalWorkTags(workID, genre string) error {
-	names := make([]string, 0)
-	for _, name := range strings.Split(genre, ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			names = append(names, name)
-		}
-	}
-	if len(names) == 0 {
-		return nil
-	}
-	return store.AddLogicalWorkAndComicTags([]string{workID}, nil, names)
-}
-
-func mergeAutomaticSeriesTags(seriesID, genre string) error {
+func mergeAutomaticSeriesTags(seriesID string, incoming []string) (bool, error) {
 	existing, err := store.GetSeriesTags(seriesID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	names := make([]string, 0, len(existing))
-	seen := make(map[string]struct{}, len(existing))
 	for _, tag := range existing {
 		names = append(names, tag.Name)
-		seen[tag.Name] = struct{}{}
 	}
-	for _, name := range strings.Split(genre, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
+	names = uniqueNonEmptyStrings(append(names, incoming...))
+	if len(names) == len(existing) {
+		return false, nil
 	}
-	return store.SetSeriesTags(seriesID, names)
+	err = store.SetSeriesTags(seriesID, names)
+	return err == nil, err
 }
 
 func recordAutomaticWorkScrapeOutcome(job workScrapeJob, scrapeErr error) {
-	status := "success"
+	status := MetadataStatus(scrapeErr)
 	message := ""
 	if scrapeErr != nil {
-		status = "failed"
 		message = scrapeErr.Error()
 	}
 	comicID := job.Work.RepresentativeComicID

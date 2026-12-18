@@ -306,6 +306,7 @@ func (h *OPDSHandler) WorkUnitDetail(c *gin.Context) {
 			var row service.OPDSComic
 			if _, physical := service.OPDSAcquisitionMIMEForFilename(comic.Filename); physical {
 				row = physicalOPDSComicRow(comic, []service.WorkUnit{unit})
+				row.Alternates = editionAcquisitions(unit)
 				displayTitle := opdsDisplayTitleForWork(row.Title, work.Title)
 				row.Title = displayTitle
 				row.AcquisitionHref = "/api/opds/download/" + url.PathEscape(comic.ID) + "/" +
@@ -384,6 +385,7 @@ func (h *OPDSHandler) renderWorkDetail(c *gin.Context, workID string) bool {
 				}
 				publishedPhysicalComics[comic.ID] = struct{}{}
 				row := physicalOPDSComicRow(comic, unitsByComic[comic.ID])
+				row.Alternates = editionAcquisitions(unit)
 				if physicalComicCount > 1 {
 					displayTitle := opdsDisplayTitleForWork(row.Title, work.Title)
 					row.Title = displayTitle
@@ -619,6 +621,16 @@ func (h *OPDSHandler) UnitDownload(c *gin.Context) {
 
 func (h *OPDSHandler) renderVirtualCBZ(c *gin.Context, title string, units []service.WorkUnit) {
 	filename := sanitizeOPDSFilename(title) + ".cbz"
+	if c.Request.Method == http.MethodHead {
+		for _, unit := range units {
+			if store.IsDrive115Comic(unit.ComicID) {
+				c.Header("Content-Type", "application/vnd.comicbook+zip")
+				c.Header("Cache-Control", "private, no-store")
+				c.Status(http.StatusOK)
+				return
+			}
+		}
+	}
 	select {
 	case opdsVirtualCBZSlots <- struct{}{}:
 		defer func() { <-opdsVirtualCBZSlots }()
@@ -748,6 +760,16 @@ type opdsWorkCatalogItem struct {
 	UpdatedAt string
 }
 
+func editionAcquisitions(unit service.WorkUnit) []service.OPDSComic {
+	var result []service.OPDSComic
+	for _, alt := range unit.Editions {
+		if alt.ComicID != unit.ComicID {
+			result = append(result, service.OPDSComic{ID: alt.ComicID, Filename: alt.RelativePath, FileSize: alt.FileSize})
+		}
+	}
+	return result
+}
+
 func (item opdsWorkCatalogItem) OPDSWork() service.OPDSWork {
 	result := service.OPDSWork{
 		Work:      item.Work,
@@ -764,6 +786,7 @@ func (item opdsWorkCatalogItem) OPDSWork() service.OPDSWork {
 			if comic, ok := getOPDSPublication(comicID); ok {
 				if _, physical := service.OPDSAcquisitionMIMEForFilename(comic.Filename); physical {
 					direct := physicalOPDSComicRow(comic, item.Work.Units)
+					direct.Alternates = editionAcquisitions(item.Work.Units[0])
 					direct.Title = item.Work.Title
 					direct.AcquisitionHref = "/api/opds/download/" + url.PathEscape(comic.ID)
 					result.Direct = &direct
@@ -796,14 +819,14 @@ func loadOPDSWorks(c *gin.Context) ([]opdsWorkCatalogItem, error) {
 	for _, id := range comicLibraryIDs {
 		allowed[id] = struct{}{}
 	}
-	works, err := NewWorkHandler().loadWorks(c, false)
+	works, err := NewWorkHandler().loadWorks(c)
 	if err != nil {
 		return nil, err
 	}
 	filtered := make([]service.Work, 0, len(works))
 	for _, work := range works {
 		if _, ok := allowed[work.LibraryID]; ok {
-			filtered = append(filtered, work)
+			filtered = append(filtered, service.ProjectEditions(work, "", ""))
 		}
 	}
 	result, err := store.GetAllComics(store.ComicListOptions{
@@ -1037,7 +1060,7 @@ func (h *OPDSHandler) Cover(c *gin.Context) {
 
 func (h *OPDSHandler) PublicCover(c *gin.Context) {
 	comic, ok := getOPDSPublication(c.Param("id"))
-	if !ok {
+	if !ok || store.IsDrive115Comic(c.Param("id")) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Comic not found"})
 		return
 	}
@@ -1076,8 +1099,7 @@ func (h *OPDSHandler) WorkCover(c *gin.Context) {
 }
 
 func (h *OPDSHandler) renderLogicalWorkCover(c *gin.Context, work *store.LogicalWork, fallbackComicID string) {
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.WorkCoverCacheName(work.ID))
-	if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
+	if data, err := archive.ReadThumbnail(archive.WorkCoverCacheName(work.ID)); err == nil && len(data) > 0 {
 		h.renderOPDSImage(c, data, http.DetectContentType(data), 300)
 		return
 	}
@@ -1146,8 +1168,7 @@ func (h *OPDSHandler) findIndexedDownloadableWork(c *gin.Context, workID string)
 }
 
 func (h *OPDSHandler) renderSeriesWorkCover(c *gin.Context, seriesID, fallbackComicID string) {
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.SeriesCoverCacheName(seriesID))
-	if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
+	if data, err := archive.ReadThumbnail(archive.SeriesCoverCacheName(seriesID)); err == nil && len(data) > 0 {
 		h.renderOPDSImage(c, data, http.DetectContentType(data), 300)
 		return
 	}
@@ -1181,6 +1202,10 @@ func (h *OPDSHandler) UnitCover(c *gin.Context) {
 	if err := checkComicDownloadAccess(c, comic.ID); err != nil {
 		return
 	}
+	if store.IsDrive115Comic(comic.ID) {
+		h.renderCover(c, comic.ID)
+		return
+	}
 	page, err := strconv.Atoi(c.Query("page"))
 	if err != nil || page < 0 || page >= comic.PageCount {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page"})
@@ -1205,7 +1230,7 @@ func (h *OPDSHandler) UnitCover(c *gin.Context) {
 
 func (h *OPDSHandler) PublicUnitCover(c *gin.Context) {
 	comic, ok := getOPDSPublication(c.Param("id"))
-	if !ok {
+	if !ok || store.IsDrive115Comic(c.Param("id")) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Comic not found"})
 		return
 	}
@@ -1251,6 +1276,10 @@ func (h *OPDSHandler) Download(c *gin.Context) {
 		return
 	}
 
+	if store.IsDrive115Comic(comic.ID) {
+		serveDriveOriginal(c, comic.ID, false)
+		return
+	}
 	resolved, err := service.GlobalFileResolver.ResolveContentPath(comic.ID)
 	if err != nil || resolved.AbsolutePath == "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
@@ -1374,7 +1403,7 @@ func loadOPDSWorkForContinuous(c *gin.Context, workID string) (*service.Work, bo
 	for _, id := range libraryIDs {
 		allowed[id] = struct{}{}
 	}
-	works, err := NewWorkHandler().loadWorks(c, false)
+	works, err := NewWorkHandler().loadWorks(c)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1385,7 +1414,7 @@ func loadOPDSWorkForContinuous(c *gin.Context, workID string) (*service.Work, bo
 		if _, ok := allowed[works[index].LibraryID]; !ok {
 			return nil, false, nil
 		}
-		work := works[index]
+		work := service.ProjectEditions(works[index], "", "")
 		return &work, true, nil
 	}
 	return nil, false, nil

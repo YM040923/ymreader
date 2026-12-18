@@ -1,1081 +1,633 @@
 ﻿"use client";
 
-import { useMemo, useState, useEffect, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Library,
-  Plus,
-  Trash2,
-  Edit,
-  Save,
-  X,
-  Check,
-  AlertTriangle,
-  RefreshCw,
-  FolderOpen,
-  BookOpen,
-  Book,
-  ToggleLeft,
-  ToggleRight,
-  ScanLine,
-  MoreHorizontal,
-  Search,
-  Database,
-  Activity,
-  ShieldAlert,
-  Copy,
+  AlertTriangle, Check, Cloud, Copy, Database, Edit, FolderOpen, Layers, MoreHorizontal,
+  Plus, RefreshCw, Save, ScanLine, Search, ShieldAlert, ToggleLeft, ToggleRight, Trash2, X,
+  ArrowUp, ArrowDown, GripVertical, BookOpen, Files, FilePlus2, LockKeyhole, Globe, LibraryBig,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
-  fetchLibraries,
-  createLibrary,
-  updateLibrary,
-  deleteLibrary,
-  previewLibraryOwnership,
-  reconcileLibraryOwnership,
-  scanLibrary,
-  type Library as LibraryType,
-  type LibraryOwnershipPreview,
+  fetchLibraries, createLibrary, updateLibrary, deleteLibrary, previewLibraryOwnership,
+  reconcileLibraryOwnership, scanLibrary, reorderLibraries,
+  type Library as LibraryType, type LibraryOwnershipPreview,
 } from "@/api/libraries";
+import { Drive115Panel, Drive115SyncControls, useDrive115 } from "@/components/Drive115Panel";
 import { FolderBrowser } from "@/components/FolderBrowser";
+import { LibraryLayoutDialog } from "@/components/LibraryLayoutDialog";
+import { invalidateWorksCache } from "@/hooks/useWorks";
 import { useScraperStore } from "@/hooks/useScraperStore";
+import { useSiteSettings } from "@/hooks/useSiteSettings";
 import { startLibraryScrape } from "@/lib/stores/scraper-batch-actions";
+import "./LibraryManagementPanel.css";
 
-type NormalizedStatus = "scan-on" | "scan-off" | "access-public" | "access-private" | "last-scanned" | "last-unscanned" | "enabled" | "disabled";
+const typeNames = { comic: "漫画", novel: "小说", mixed: "混合" };
+const isDrive115 = (library: LibraryType) => library.id.startsWith("d115_");
+const pathsOf = (library: LibraryType) => library.rootPaths?.length ? library.rootPaths : [library.rootPath];
+type Notify = (msg: string, isError?: boolean) => void;
 
-const statusConfig: Record<NormalizedStatus, { label: string; className: string }> = {
-  "scan-on": { label: "自动扫描", className: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20" },
-  "scan-off": { label: "手动扫描", className: "bg-muted/30 text-muted border border-border/50" },
-  "access-public": { label: "公开", className: "bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20" },
-  "access-private": { label: "私密", className: "bg-muted/30 text-muted border border-border/50" },
-  "last-scanned": { label: "已扫描", className: "bg-accent/10 text-accent border border-accent/20" },
-  "last-unscanned": { label: "未扫描", className: "bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20" },
-  enabled: { label: "启用", className: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20" },
-  disabled: { label: "已禁用", className: "bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20" },
-};
-
-function StatusChip({ status }: { status: NormalizedStatus }) {
-  const config = statusConfig[status];
-  return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${config.className}`}>
-      {config.label}
-    </span>
-  );
-}
-
-function VaultCardShell({ active, disabled, menuOpen, className = "", children }: { active?: boolean; disabled?: boolean; menuOpen?: boolean; className?: string; children: React.ReactNode }) {
-  return (
-    <div
-      className={`group relative rounded-[22px] border bg-card/80 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-lg ${
-        active
-          ? "border-accent/50 ring-1 ring-accent/20"
-          : "border-border/70"
-      } ${menuOpen ? "z-40 overflow-visible" : "overflow-hidden"} ${disabled ? "opacity-70" : ""} ${className}`}
-    >
-      <div className="pointer-events-none absolute inset-x-10 -top-24 h-44 rounded-full bg-accent/10 blur-3xl opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
-      {children}
-    </div>
-  );
-}
-
-function VaultMetric({ icon, label, value }: { icon: React.ReactNode; label: string; value: React.ReactNode }) {
-  return (
-    <div className="flex items-center gap-3 rounded-2xl border border-transparent bg-card/60 p-4">
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent/10 text-accent">
-        {icon}
-      </div>
-      <div>
-        <div className="text-xs text-muted">{label}</div>
-        <div className="text-xl font-semibold tracking-tight text-foreground">{value}</div>
-      </div>
-    </div>
-  );
-}
-
-function InlineButton({ variant = "ghost", className = "", ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "ghost" | "soft" | "primary" | "danger" }) {
-  const base = "inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors disabled:opacity-50";
-  const map = {
-    ghost: "text-muted hover:bg-card-hover hover:text-foreground",
-    soft: "bg-accent/10 text-accent hover:bg-accent/20",
-    primary: "bg-accent text-white hover:bg-accent-hover",
-    danger: "bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20",
-  } as const;
-  return <button className={`${base} ${map[variant]} ${className}`} {...props} />;
-}
-
-function MoreMenu({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="absolute right-3 top-3 z-20">
-      <div className="relative">
-        {children}
-      </div>
-    </div>
-  );
-}
-
-type LibraryTypeKey = "comic" | "novel" | "mixed" | "default";
-
-const typePalette: Record<LibraryTypeKey, {
-  iconWrap: string;
-  accentText: string;
-  tag: string;
-  glow: string;
-}> = {
-  comic: {
-    iconWrap: "bg-gradient-to-br from-indigo-500/10 to-violet-500/10 text-indigo-600 dark:text-indigo-400",
-    accentText: "text-indigo-600 dark:text-indigo-400",
-    tag: "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
-    glow: "group-hover:shadow-indigo-500/10",
-  },
-  novel: {
-    iconWrap: "bg-gradient-to-br from-amber-500/10 to-stone-500/10 text-amber-600 dark:text-amber-400",
-    accentText: "text-amber-600 dark:text-amber-400",
-    tag: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-    glow: "group-hover:shadow-amber-500/10",
-  },
-  mixed: {
-    iconWrap: "bg-gradient-to-br from-muted/10 to-sky-500/10 text-muted",
-    accentText: "text-foreground",
-    tag: "bg-muted/20 text-muted",
-    glow: "group-hover:shadow-muted/10",
-  },
-  default: {
-    iconWrap: "bg-gradient-to-br from-muted/10 to-blue-500/10 text-muted",
-    accentText: "text-foreground",
-    tag: "bg-muted/20 text-muted",
-    glow: "group-hover:shadow-muted/10",
-  },
-};
-
-function useTypePalette(type: string) {
-  const key: LibraryTypeKey = type in typePalette ? (type as LibraryTypeKey) : "default";
-  return typePalette[key];
-}
-export function LibraryManagementPanel() {
-  const { user: currentUser } = useAuth();
-  const { batchRunning, currentProgress } = useScraperStore();
-  const [libraries, setLibraries] = useState<LibraryType[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newType, setNewType] = useState<"comic" | "novel" | "mixed">("comic");
-  const [newRootPaths, setNewRootPaths] = useState<string[]>([]);
-  const [creating, setCreating] = useState(false);
-
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editType, setEditType] = useState<"comic" | "novel" | "mixed">("comic");
-  const [editRootPaths, setEditRootPaths] = useState<string[]>([]);
-  const [editScanEnabled, setEditScanEnabled] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [scanningId, setScanningId] = useState<string | null>(null);
-
-  const [deletingTarget, setDeletingTarget] = useState<LibraryType | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-  const [ownershipPreview, setOwnershipPreview] = useState<LibraryOwnershipPreview | null>(null);
-  const [reconcilingOwnership, setReconcilingOwnership] = useState(false);
-  const [rootOwnerSelections, setRootOwnerSelections] = useState<Record<string, string>>({});
-
+function LibraryEditor({ library, onClose, onSaved }: {
+  library?: LibraryType;
+  onClose: () => void;
+  onSaved: (created?: LibraryType, autoScan?: boolean) => void;
+}) {
+  const cloud = library && isDrive115(library);
+  const [name, setName] = useState(library?.name ?? "");
+  const [type, setType] = useState<LibraryType["type"]>(library?.type ?? "comic");
+  const [defaultAccess, setDefaultAccess] = useState<LibraryType["defaultAccess"]>(library?.defaultAccess ?? "private");
+  const [scanEnabled, setScanEnabled] = useState(library?.scanEnabled ?? true);
+  const [enabled, setEnabled] = useState(library?.enabled ?? true);
+  const [paths, setPaths] = useState<string[]>(library && !cloud ? pathsOf(library) : []);
   const [browseOpen, setBrowseOpen] = useState(false);
-  const [browseTarget, setBrowseTarget] = useState<"create" | "edit">("create");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
-  const [newDefaultAccess, setNewDefaultAccess] = useState<"public" | "private">("private");
-  const [newScanEnabled, setNewScanEnabled] = useState(true);
-  const [editDefaultAccess, setEditDefaultAccess] = useState<"public" | "private">("private");
-  const [editScanEnabledState, setEditScanEnabledState] = useState(true);
-
-  const showMessage = useCallback((msg: string, isError = false) => {
-    if (isError) {
-      setError(msg);
-      setSuccess("");
-    } else {
-      setSuccess(msg);
-      setError("");
+  async function save() {
+    const rootPaths = paths.filter(path => path.trim());
+    if (!name.trim() || (!cloud && !rootPaths.length)) {
+      setError(cloud ? "名称不能为空" : "名称和路径不能为空");
+      return;
     }
-    setTimeout(() => {
-      setError("");
-      setSuccess("");
-    }, 3000);
-  }, []);
-
-  const fetchLibraryList = useCallback(async () => {
+    if (saving) return;
+    setSaving(true);
+    setError("");
     try {
-      setLoading(true);
-      const data = await fetchLibraries();
-      setLibraries(data);
-    } catch {
-      showMessage("获取书库列表失败", true);
+      const basic = { name: name.trim(), defaultAccess, enabled };
+      if (library) {
+        await updateLibrary(library.id, cloud ? basic : { ...basic, type, rootPaths, scanEnabled });
+        onSaved();
+      } else {
+        const created = await createLibrary({ name: name.trim(), defaultAccess, type, rootPaths, scanEnabled });
+        onSaved(created, scanEnabled);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存书库失败");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
-  }, [showMessage]);
+  }
 
-  const fetchOwnershipPreview = useCallback(async () => {
-    try {
-      setOwnershipPreview(await previewLibraryOwnership());
-    } catch {
-      setOwnershipPreview(null);
-    }
-  }, []);
+  return (
+    <>
+      <form className="ym-lib-editor" onSubmit={e => { e.preventDefault(); void save(); }}>
+        <header>
+          <h3>{library ? "编辑书库" : "创建本地书库"}</h3>
+          <button type="button" aria-label="关闭编辑" disabled={saving} onClick={onClose}><X /></button>
+        </header>
+        {cloud && <p>115 网盘 · 只读漫画库，文件夹固定，仅支持手动同步。</p>}
+        <fieldset disabled={saving}>
+          <label>书库名称<input required value={name} onChange={e => setName(e.target.value)} placeholder="例如：家庭漫画" /></label>
+          {!cloud && (
+            <label>书库类型
+              <select value={type} onChange={e => setType(e.target.value as LibraryType["type"])}>
+                <option value="comic">漫画</option><option value="novel">小说</option><option value="mixed">混合</option>
+              </select>
+            </label>
+          )}
+          <label>默认可见性
+            <select value={defaultAccess} onChange={e => setDefaultAccess(e.target.value as LibraryType["defaultAccess"])}>
+              <option value="private">私密 — 仅授权用户可查看</option>
+              <option value="public">公开 — 所有登录用户可查看</option>
+            </select>
+            <small>{defaultAccess === "public" ? "无需单独勾选用户权限" : "请为用户单独授权或通过权限组授权"}</small>
+          </label>
+          <div className="ym-lib-tools">
+            {library && <label><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />启用书库</label>}
+            {!cloud && <label><input type="checkbox" checked={scanEnabled} onChange={e => setScanEnabled(e.target.checked)} />{library ? "自动扫描" : "创建后自动扫描"}</label>}
+          </div>
+          {!cloud && (
+            <div className="ym-lib-paths">
+              根目录路径
+              {paths.map((path, index) => (
+                <div key={index}>
+                  <input aria-label={`根目录 ${index + 1}`} value={path} placeholder="例如：/mnt/comics 或 D:\Comics"
+                    onChange={e => setPaths(paths.map((p, i) => i === index ? e.target.value : p))} />
+                  <button type="button" aria-label={`移除路径 ${index + 1}`} onClick={() => setPaths(paths.filter((_, i) => i !== index))}><X /></button>
+                </div>
+              ))}
+              <div className="ym-lib-tools">
+                <button type="button" onClick={() => setBrowseOpen(true)}><FolderOpen />浏览添加</button>
+                <button type="button" onClick={() => setPaths([...paths, ""])}><Plus />手动添加</button>
+              </div>
+            </div>
+          )}
+        </fieldset>
+        {error && <p role="alert">{error}</p>}
+        <div className="ym-lib-tools">
+          <button className="ym-lib-action" type="submit" disabled={saving}><Save />{saving ? "保存中…" : library ? "保存修改" : "创建书库"}</button>
+          <button type="button" disabled={saving} onClick={onClose}>取消</button>
+        </div>
+      </form>
+      {!cloud && browseOpen && (
+        <FolderBrowser open={browseOpen} onClose={() => setBrowseOpen(false)} onSelect={path => {
+          setPaths(prev => {
+            const emptyIndex = prev.findIndex(p => !p.trim());
+            return emptyIndex < 0 ? [...prev, path] : prev.map((p, i) => i === emptyIndex ? path : p);
+          });
+        }} />
+      )}
+    </>
+  );
+}
 
-  useEffect(() => {
-    fetchLibraryList();
-    fetchOwnershipPreview();
-  }, [fetchLibraryList, fetchOwnershipPreview]);
-
-  useEffect(() => {
-    if (!openMenuId) return;
-    const close = () => setOpenMenuId(null);
-    window.addEventListener("click", close);
-    return () => window.removeEventListener("click", close);
-  }, [openMenuId]);
-
-  const filteredLibraries = useMemo(() => {
-    if (!searchQuery.trim()) return libraries;
-    const q = searchQuery.toLowerCase();
-    return libraries.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) ||
-        item.type.toLowerCase().includes(q) ||
-        item.rootPath.toLowerCase().includes(q) ||
-        (item.rootPaths && item.rootPaths.some(p => p.toLowerCase().includes(q)))
-    );
-  }, [libraries, searchQuery]);
-
-  const summary = useMemo(() => {
-    return {
-      total: libraries.length,
-      content: libraries.reduce((sum, item) => sum + (item.comicCount ?? 0), 0),
-      scanEnabledCount: libraries.filter((item) => item.scanEnabled).length,
-      alerts: libraries.filter((item) => !item.enabled || !item.lastScanAt).length,
-    };
-  }, [libraries]);
-
+function OwnershipWarnings({ preview, notify, onChanged }: {
+  preview: LibraryOwnershipPreview; notify: Notify; onChanged: () => void;
+}) {
+  const [reconciling, setReconciling] = useState(false);
+  const [rootOwnerSelections, setRootOwnerSelections] = useState<Record<string, string>>({});
   const rootConflictGroups = useMemo(() => {
     const grouped = new Map<string, Map<string, string>>();
-    for (const conflict of ownershipPreview?.rootConflicts || []) {
+    for (const conflict of preview.rootConflicts || []) {
       const options = grouped.get(conflict.path) || new Map<string, string>();
       options.set(conflict.libraryId, conflict.libraryName);
       options.set(conflict.otherLibraryId, conflict.otherLibraryName);
       grouped.set(conflict.path, options);
     }
-    return Array.from(grouped, ([path, options]) => ({
-      path,
-      options: Array.from(options, ([id, name]) => ({ id, name })),
-    }));
-  }, [ownershipPreview]);
+    return Array.from(grouped, ([path, options]) => ({ path, options: Array.from(options) }));
+  }, [preview]);
 
-  const handleCreate = async () => {
-    const validPaths = newRootPaths.filter(p => p.trim());
-    if (!newName.trim() || validPaths.length === 0) {
-      showMessage("名称和路径不能为空", true);
-      return;
-    }
-
-    setCreating(true);
-    try {
-      const lib = await createLibrary({
-        name: newName.trim(),
-        type: newType,
-        rootPaths: validPaths,
-        defaultAccess: newDefaultAccess,
-        scanEnabled: newScanEnabled,
-      });
-      showMessage("书库创建成功");
-      setShowCreateForm(false);
-      setNewName("");
-      setNewRootPaths([]);
-      fetchLibraryList();
-      fetchOwnershipPreview();
-      // 创建后自动扫描
-      if (newScanEnabled && lib?.id) {
-        setScanningId(lib.id);
-        try {
-          const result = await scanLibrary(lib.id);
-          showMessage(`扫描完成，新增 ${result.added} 个内容，清理 ${result.removed} 个旧记录`);
-          fetchLibraryList();
-          fetchOwnershipPreview();
-        } catch (scanErr) {
-          showMessage(scanErr instanceof Error ? `扫描失败: ${scanErr.message}` : "自动扫描失败，请手动重试", true);
-        } finally {
-          setScanningId(null);
-        }
+  async function handleReconcileOwnership() {
+    const owners: Record<string, string> = {};
+    for (const { path, options } of rootConflictGroups) {
+      if (!options.some(([id]) => id === rootOwnerSelections[path])) {
+        notify("请先为每个重复根目录选择保留的书库", true);
+        return;
       }
+      owners[path] = rootOwnerSelections[path];
+    }
+    const conflicts = rootConflictGroups.length > 0;
+    if (!preview.canReconcile && !conflicts) return;
+    if (!window.confirm(conflicts
+      ? "将按所选书库归属合并重复目录中的记录。完成后仍需修改其他书库的重复路径，原始文件不会被删除。是否继续？"
+      : `将修复 ${preview.issueCount} 个归属问题，并合并 ${preview.duplicateRows} 条重复记录。原始文件不会被删除，是否继续？`)) return;
+    try {
+      setReconciling(true);
+      const result = await reconcileLibraryOwnership(owners);
+      notify(conflicts ? `记录合并完成，请继续修改重复书库路径；本次处理 ${result.reconciled} 项`
+        : `归属修复完成：处理 ${result.reconciled} 项，合并 ${result.mergedRows} 条重复记录`);
+      onChanged();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "创建失败", true);
+      notify(err instanceof Error ? err.message : "归属修复失败", true);
     } finally {
-      setCreating(false);
+      setReconciling(false);
     }
-  };
+  }
 
-  const startEdit = (lib: LibraryType) => {
-    setEditingId(lib.id);
-    setEditName(lib.name);
-    setEditType(lib.type);
-    // 优先使用 rootPaths，如果没有则使用 [rootPath]
-    setEditRootPaths(lib.rootPaths && lib.rootPaths.length > 0 ? lib.rootPaths : [lib.rootPath]);
-    setEditScanEnabled(lib.scanEnabled);
-    setEditDefaultAccess(lib.defaultAccess || "private");
-    setEditScanEnabledState(lib.scanEnabled);
-  };
+  return (
+    <aside className="ym-lib-warning">
+      {rootConflictGroups.length > 0 && (
+        <>
+          <p><ShieldAlert /> 检测到重复书库根目录，相关目录已暂停扫描</p>
+          {rootConflictGroups.map(({ path, options }) => (
+            <label key={path}>{path}
+              <select value={rootOwnerSelections[path] || ""} onChange={e => setRootOwnerSelections({ ...rootOwnerSelections, [path]: e.target.value })}>
+                <option value="">选择保留书库</option>
+                {options.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+          ))}
+          <button disabled={reconciling} onClick={handleReconcileOwnership}>{reconciling ? "合并中…" : "按所选书库合并记录"}</button>
+        </>
+      )}
+      {preview.issueCount > 0 && (
+        <div className="ym-lib-tools">
+          <p><AlertTriangle /> 发现 {preview.issueCount} 个文件归属问题，其中 {preview.duplicateRows} 条为同一物理文件的重复记录。</p>
+          <button onClick={handleReconcileOwnership} disabled={!preview.canReconcile || reconciling || !!rootConflictGroups.length}>
+            {reconciling ? "修复中…" : "修复归属"}
+          </button>
+        </div>
+      )}
+    </aside>
+  );
+}
 
-  const cancelEdit = () => {
-    setEditingId(null);
-  };
+function LibraryStats({ library: lib }: { library: LibraryType }) {
+  const items = [
+    { icon: BookOpen, label: lib.type === "novel" ? "内容数" : "作品数", count: lib.type === "novel" ? lib.comicCount : lib.workCount ?? lib.comicCount },
+    ...(lib.type === "novel" ? [] : [{ icon: Layers, label: "章节/卷数", count: lib.unitCount ?? lib.comicCount }]),
+    { icon: Files, label: "文件数", count: lib.fileCount ?? lib.lastScanTotal },
+    { icon: FilePlus2, label: "上次新增", count: lib.lastScanAdded },
+  ];
+  return <dl className="ym-lib-counts">{items.map(({ icon: Icon, label, count }) => (
+    <div key={label}><dt><Icon aria-hidden="true" />{label}</dt><dd>{(count ?? 0).toLocaleString("zh-CN")}</dd></div>
+  ))}</dl>;
+}
 
-  const handleSave = async (id: string) => {
-    const validPaths = editRootPaths.filter(p => p.trim());
-    if (!editName.trim() || validPaths.length === 0) {
-      showMessage("名称和路径不能为空", true);
-      return;
-    }
+function RemoveDialog({ library, onClose, onRemoved }: {
+  library: LibraryType; onClose: () => void; onRemoved: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
+  const cloud = isDrive115(library);
+  useEffect(() => { dialog.current?.showModal(); }, []);
 
-    setSaving(true);
+  async function remove() {
+    setDeleting(true);
     try {
-      await updateLibrary(id, {
-        name: editName.trim(),
-        type: editType,
-        rootPaths: validPaths,
-        scanEnabled: editScanEnabled,
-        defaultAccess: editDefaultAccess,
-        enabled: editScanEnabledState,
-      });
-      showMessage("书库更新成功");
-      setEditingId(null);
-      fetchLibraryList();
-      fetchOwnershipPreview();
+      await deleteLibrary(library.id);
+      onRemoved();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "更新失败", true);
+      setError(err instanceof Error ? err.message : "移除失败");
+      setDeleting(false);
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="ym-lib-dialog" aria-labelledby="ym-lib-remove-title"
+      onCancel={e => { e.preventDefault(); if (!deleting) onClose(); }}
+      onClick={e => { if (!deleting && e.target === e.currentTarget) onClose(); }}>
+      <div className="ym-lib-sheet">
+        <h3 id="ym-lib-remove-title">{cloud ? "移除书库索引？" : "删除书库？"}</h3>
+        <p>即将从管理中心移除「{library.name}」。</p>
+        <p>{cloud ? "仅移除此书库的本机索引，不会删除 115 网盘中的源文件。" : "仅移除书库记录，不会删除本地文件。"}</p>
+        {error && <p role="alert">{error}</p>}
+        <div className="ym-lib-tools">
+          <button disabled={deleting} onClick={onClose}>取消</button>
+          <button className="ym-lib-action" disabled={deleting} onClick={remove}><Trash2 />{cloud ? "确认移除" : "确认删除"}</button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+export function LibraryManagementPanel() {
+  const { user } = useAuth();
+  if (user?.role !== "admin") return <p className="text-muted">需要管理员权限</p>;
+  return <AdminLibraries />;
+}
+
+function AdminLibraries() {
+  const router = useRouter();
+  const { batchRunning, currentProgress, folderScrapeRunning } = useScraperStore();
+  const { scraperEnabled } = useSiteSettings();
+  const [libraries, setLibraries] = useState<LibraryType[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState<{ text: string; error: boolean }>();
+  const [searchQuery, setSearchQuery] = useState("");
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [scanningId, setScanningId] = useState<string | null>(null);
+  const [layoutTarget, setLayoutTarget] = useState<LibraryType | null>(null);
+  const [deletingTarget, setDeletingTarget] = useState<LibraryType | null>(null);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [ownershipPreview, setOwnershipPreview] = useState<LibraryOwnershipPreview | null>(null);
+  const listVersion = useRef(0);
+  const previewVersion = useRef(0);
+
+  const showMessage = useCallback((text: string, error = false) => setNotice({ text, error }), []);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(undefined), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const fetchLibraryList = useCallback(async () => {
+    const version = ++listVersion.current;
+    try {
+      setLoading(true);
+      const data = await fetchLibraries();
+      if (version === listVersion.current) setLibraries(data);
+    } catch {
+      if (version === listVersion.current) showMessage("获取书库列表失败", true);
     } finally {
-      setSaving(false);
+      if (version === listVersion.current) setLoading(false);
     }
-  };
+  }, [showMessage]);
 
-  const toggleEnabled = async (id: string, enabled: boolean) => {
+  const fetchOwnershipPreview = useCallback(async () => {
+    const version = ++previewVersion.current;
     try {
-      await updateLibrary(id, { enabled: !enabled });
-      showMessage(enabled ? "书库已禁用" : "书库已启用");
-      fetchLibraryList();
-      fetchOwnershipPreview();
+      const preview = await previewLibraryOwnership();
+      if (version === previewVersion.current) setOwnershipPreview(preview);
+    } catch {
+      if (version === previewVersion.current) setOwnershipPreview(null);
+    }
+  }, []);
+
+  const refreshLibraries = useCallback(() => {
+    void fetchLibraryList();
+    void fetchOwnershipPreview();
+  }, [fetchLibraryList, fetchOwnershipPreview]);
+  const drive = useDrive115(() => {
+    invalidateWorksCache();
+    refreshLibraries();
+  });
+  useEffect(refreshLibraries, [refreshLibraries]);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const close = () => setOpenMenuId(null);
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [openMenuId]);
+
+  const driveFolders = useMemo(() => new Map(drive.status?.libraries.map(item => [item.libraryId, item])), [drive.status]);
+  const filteredLibraries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return libraries;
+    return libraries.filter(item => {
+      const sources = isDrive115(item) ? ["115 网盘", driveFolders.get(item.id)?.folderName] : pathsOf(item);
+      return [item.name, item.type, typeNames[item.type], ...sources].some(value => value?.toLowerCase().includes(q));
+    });
+  }, [libraries, searchQuery, driveFolders]);
+
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [drag, setDrag] = useState<{ from: string; to: string } | null>(null);
+  const canSort = !loading && !savingOrder && !searchQuery.trim() && !editingId && libraries.length > 1;
+
+  async function moveLibrary(from: string, to: string) {
+    if (!canSort || from === to) return;
+    const source = libraries.findIndex(lib => lib.id === from);
+    const target = libraries.findIndex(lib => lib.id === to);
+    if (source < 0 || target < 0) return;
+    const ordered = [...libraries];
+    ordered.splice(target, 0, ...ordered.splice(source, 1));
+    setLibraries(ordered);
+    setSavingOrder(true);
+    setOpenMenuId(null);
+    try {
+      await reorderLibraries(ordered.map(lib => lib.id));
+      await fetchLibraryList();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "更新失败", true);
+      setLibraries(libraries);
+      showMessage(err instanceof Error ? err.message : "排序失败", true);
+      await fetchLibraryList();
+    } finally {
+      setSavingOrder(false);
     }
-  };
+  }
 
-  const handleScan = async (id: string) => {
-    if (scanningId !== null || batchRunning) return;
+  function dropTarget(e: React.PointerEvent<HTMLButtonElement>) {
+    const item = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-library-id]");
+    return item?.dataset.libraryId || "";
+  }
+
+  const handleScan = async (lib: LibraryType) => {
+    if (isDrive115(lib) || scanningId !== null || batchRunning) return;
     try {
-      setScanningId(id);
-      const result = await scanLibrary(id);
+      setScanningId(lib.id);
+      const result = await scanLibrary(lib.id);
       showMessage(`扫描完成，新增 ${result.added} 个内容，清理 ${result.removed} 个旧记录`);
-      fetchLibraryList();
-      fetchOwnershipPreview();
+      refreshLibraries();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "扫描失败", true);
+      showMessage(err instanceof Error ? `扫描失败: ${err.message}` : "扫描失败", true);
     } finally {
       setScanningId(null);
     }
   };
 
-  const handleScrape = (library: LibraryType) => {
-    if (scanningId !== null || batchRunning || library.type === "novel") return;
-    showMessage(`已启动「${library.name}」的统一刮削任务`);
-    void startLibraryScrape(library.id, library.name)
-      .then(() => fetchLibraryList())
-      .catch((err) => {
-        showMessage(err instanceof Error ? `刮削失败: ${err.message}` : "刮削失败", true);
-      });
+  const scrapeBlocked = (library: LibraryType) => {
+    if (!scraperEnabled) return "站点未启用内容刮削";
+    if (scanningId !== null || batchRunning || folderScrapeRunning) return "已有任务进行中";
+    if (isDrive115(library)) {
+      const task = drive.tasks[library.id];
+      const folder = driveFolders.get(library.id);
+      if (!library.enabled || library.canManage === false) return "书库已禁用或无管理权限";
+      if (task?.pending || task?.progress?.running) return "请等待同步完成";
+      if (!folder || folder.needsSync || (!library.lastScanAt && folder.needsSync !== false)) return "请先完成首次同步";
+    }
+    return "";
   };
 
-  const handleDelete = async () => {
-    if (!deletingTarget) return;
+  const handleScrape = (library: LibraryType, coverOnly = false) => {
+    if (library.type === "novel" || scrapeBlocked(library)) return;
+    if (coverOnly) {
+      if (!window.confirm(`仅补「${library.name}」的在线封面？\n按书名查找，保留手选、锁定和已有在线封面，不改文字或标签。`)) return;
+    } else if (isDrive115(library) && !window.confirm(`一键刮削「${library.name}」？\n将向在线数据源发送书名，补齐缺失资料和在线封面，保留手选和锁定内容。不读取 115 原件。`)) return;
+    showMessage(`「${library.name}」${coverOnly ? "正在补在线封面" : "正在刮削"}`);
+    void startLibraryScrape(library.id, library.name, coverOnly)
+      .then(result => {
+        if (result) {
+          if (result.success || result.partial) invalidateWorksCache();
+          const summary = [`成功 ${result.success}`, result.partial && `部分完成 ${result.partial}`, result.skipped && `跳过 ${result.skipped}`, `失败 ${result.failed}`].filter(Boolean).join('，');
+          const action = coverOnly ? "在线封面" : "刮削";
+          showMessage(result.total ? `「${library.name}」${action}完成：${summary}` : coverOnly ? "本书库没有需要补的在线封面" : "本书库没有需要刮削的可用作品", !!result.partial || result.failed > 0);
+        }
+        return fetchLibraryList();
+      })
+      .catch(err => showMessage(err instanceof Error ? `刮削失败: ${err.message}` : "刮削失败", true));
+  };
+
+  const toggleEnabled = async (lib: LibraryType) => {
     try {
-      setDeleting(true);
-      await deleteLibrary(deletingTarget.id);
-      showMessage("书库已从管理中心移除");
-      setDeletingTarget(null);
-      fetchLibraryList();
-      fetchOwnershipPreview();
+      await updateLibrary(lib.id, { enabled: !lib.enabled });
+      showMessage(lib.enabled ? "书库已禁用" : "书库已启用");
+      refreshLibraries();
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : "删除失败", true);
-    } finally {
-      setDeleting(false);
+      showMessage(err instanceof Error ? err.message : "更新失败", true);
     }
   };
 
-  const handleReconcileOwnership = async () => {
-    if (!ownershipPreview) return;
-    const conflictPaths = rootConflictGroups.map((conflict) => conflict.path);
-    const unresolvedPath = conflictPaths.find((path) => !rootOwnerSelections[path]);
-    if (unresolvedPath) {
-      showMessage("请先为每个重复根目录选择保留的书库", true);
-      return;
-    }
-    if (!ownershipPreview.canReconcile && conflictPaths.length === 0) return;
-    const confirmed = window.confirm(
-      conflictPaths.length > 0
-        ? `将按所选书库归属合并重复目录中的记录。完成后仍需修改其他书库的重复路径，原始文件不会被删除。是否继续？`
-        : `将修复 ${ownershipPreview.issueCount} 个归属问题，并合并 ${ownershipPreview.duplicateRows} 条重复记录。原始文件不会被删除，是否继续？`
-    );
-    if (!confirmed) return;
+  const copyPaths = async (lib: LibraryType) => {
     try {
-      setReconcilingOwnership(true);
-      const result = await reconcileLibraryOwnership(rootOwnerSelections);
-      showMessage(
-        conflictPaths.length > 0
-          ? `记录合并完成，请继续修改重复书库路径；本次处理 ${result.reconciled} 项`
-          : `归属修复完成：处理 ${result.reconciled} 项，合并 ${result.mergedRows} 条重复记录`
-      );
-      await Promise.all([fetchLibraryList(), fetchOwnershipPreview()]);
-    } catch (err) {
-      showMessage(err instanceof Error ? err.message : "归属修复失败", true);
-    } finally {
-      setReconcilingOwnership(false);
+      await navigator.clipboard.writeText(pathsOf(lib).join("\n"));
+      showMessage("已复制书库路径");
+    } catch {
+      showMessage("复制失败，请手动复制书库路径", true);
     }
   };
 
-  const getTypeIcon = (type: string) => {
-    switch (type) {
-      case "comic":
-        return <Book className="h-5 w-5" />;
-      case "novel":
-        return <BookOpen className="h-5 w-5" />;
-      case "mixed":
-        return <Library className="h-5 w-5" />;
-      default:
-        return <Library className="h-5 w-5" />;
-    }
-  };
-
-  const formatDate = (date: string | null) => {
-    if (!date) return "未扫描";
-    try { return new Date(date).toLocaleString("zh-CN"); } catch { return date; }
-  };
-
-  const getTypeName = (type: string) => {
-    switch (type) {
-      case "comic":
-        return "漫画";
-      case "novel":
-        return "小说";
-      case "mixed":
-        return "混合";
-      default:
-        return type;
-    }
-  };
-
-  const getStatuses = (lib: LibraryType): NormalizedStatus[] => {
-    const statuses: NormalizedStatus[] = [];
-    statuses.push(lib.scanEnabled ? "scan-on" : "scan-off");
-    statuses.push((lib.defaultAccess || "private") === "public" ? "access-public" : "access-private");
-    statuses.push(lib.lastScanAt ? "last-scanned" : "last-unscanned");
-    statuses.push(lib.enabled ? "enabled" : "disabled");
-    return statuses;
-  };
-
-  if (!currentUser || currentUser.role !== "admin") {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <p className="text-muted">需要管理员权限</p>
-      </div>
-    );
-  }
+  const content = libraries.reduce((sum, item) => sum + (item.comicCount ?? 0), 0);
+  const automatic = libraries.filter(lib => !isDrive115(lib) && lib.scanEnabled).length;
+  const alerts = libraries.filter(lib => {
+    if (!lib.enabled) return true;
+    if (!isDrive115(lib)) return !lib.lastScanAt;
+    const progress = drive.tasks[lib.id]?.progress;
+    return (driveFolders.get(lib.id)?.needsSync && !progress?.complete)
+      || progress?.paused || progress?.limited || progress?.failed || progress?.error;
+  }).length;
 
   return (
-    <div className="space-y-6">
-      <VaultCardShell>
-        <div className="relative rounded-[20px] bg-gradient-to-br from-accent/5 to-accent/10 p-5 sm:p-7">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-            <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-accent">
-                <Library className="h-4 w-4" />
-                Library Vault
-              </div>
-              <h2 className="mt-2 text-2xl font-bold text-foreground">书库管理</h2>
-              <p className="mt-1 max-w-xl text-sm text-muted">
-                管理你的私人藏书空间、扫描规则与访问权限，保持书库整洁有序。
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
-                <input
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索书库名称、类型、路径"
-                  className="w-56 rounded-xl border border-border bg-card/80 py-2 pl-9 pr-3 text-sm text-foreground shadow-sm placeholder:text-muted focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                />
-              </div>
-              <InlineButton variant="ghost" onClick={() => { fetchLibraryList(); fetchOwnershipPreview(); }}>
-                <RefreshCw className="h-4 w-4" /> 刷新
-              </InlineButton>
-              <InlineButton variant="soft" onClick={() => setShowCreateForm(true)}>
-                <Plus className="h-4 w-4" /> 创建书库
-              </InlineButton>
+    <>
+      <section className="ym-lib" aria-label="书库管理">
+        <header className="ym-lib-masthead" id="local">
+          <div>
+            <h2>书库管理</h2>
+            <div className="ym-lib-summary">
+              <span><LibraryBig />{libraries.length} 个书库</span><span><BookOpen />{content} 项内容</span>
+              <span><ScanLine />自动扫描 {automatic}</span>{alerts > 0 && <span><AlertTriangle />待关注 {alerts}</span>}
             </div>
           </div>
-
-          <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-4">
-            <VaultMetric icon={<Database className="h-4 w-4" />} label="书库数量" value={summary.total} />
-            <VaultMetric icon={<BookOpen className="h-4 w-4" />} label="总内容" value={summary.content} />
-            <VaultMetric icon={<Activity className="h-4 w-4" />} label="自动扫描" value={`${summary.scanEnabledCount} 个开启`} />
-            <VaultMetric icon={<ShieldAlert className="h-4 w-4" />} label="待关注" value={`${summary.alerts} 项`} />
+          <div className="ym-lib-tools">
+            <button type="button" disabled={loading} onClick={() => { refreshLibraries(); void drive.refresh(); }}><RefreshCw />刷新</button>
+            <button type="button" className="ym-lib-action" aria-expanded={showCreateForm} onClick={() => setShowCreateForm(!showCreateForm)}>
+              <Plus />创建本地书库
+            </button>
           </div>
+        </header>
+        {notice && <div role={notice.error ? "alert" : "status"} className="ym-lib-notice">{notice.error ? <AlertTriangle /> : <Check />}{notice.text}</div>}
+        {showCreateForm && (
+          <LibraryEditor onClose={() => setShowCreateForm(false)} onSaved={(created, autoScan) => {
+            setShowCreateForm(false);
+            setSearchQuery("");
+            refreshLibraries();
+            if (autoScan && created?.id && (scanningId !== null || batchRunning)) {
+              showMessage("书库已创建。当前有任务运行，请稍后手动扫描。");
+              return;
+            }
+            showMessage("书库创建成功");
+            if (autoScan && created?.id) void handleScan(created);
+          }} />
+        )}
+        <div id="drive"><Drive115Panel drive={drive} onCreated={() => {
+          setSearchQuery("");
+          drive.libraryChanged();
+          showMessage("私密漫画库已创建。请在书库下方点击「手动同步」。");
+        }} /></div>
+        <div className="ys-actions my-3">
+          <Link href="/settings?tab=scan-rules">扫描与整理</Link>
+          <Link href="/settings?tab=scraper">{scraperEnabled ? '全站刮削规则' : '刮削已关闭，前往启用'}</Link>
+          <Link href="/settings?tab=users&highlight=users">按用户授权</Link>
+          <Link href="/settings?tab=user-groups">按权限组授权</Link>
         </div>
-      </VaultCardShell>
-
-      {error && (
-        <div className="flex items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-600 dark:text-rose-400">
-          <AlertTriangle className="h-4 w-4" />
-          {error}
+        {ownershipPreview && (ownershipPreview.rootConflicts.length > 0 || ownershipPreview.issueCount > 0) && (
+          <OwnershipWarnings preview={ownershipPreview} notify={showMessage} onChanged={refreshLibraries} />
+        )}
+        <div className="ym-lib-index" id="collections">
+          <h3>{savingOrder ? "正在保存顺序…" : searchQuery.trim() ? `找到 ${filteredLibraries.length} 个书库` : "我的书库"}</h3>
+          <label><Search /><input type="search" value={searchQuery} aria-label="搜索书库" placeholder="搜索书库名称、类型、路径" onChange={e => setSearchQuery(e.target.value)} /></label>
         </div>
-      )}
-      {success && (
-        <div className="flex items-center gap-2 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-emerald-600 dark:text-emerald-400">
-          <Check className="h-4 w-4" />
-          {success}
-        </div>
-      )}
-
-      {ownershipPreview && ownershipPreview.rootConflicts.length > 0 && (
-        <div className="flex items-start gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-700 dark:text-rose-300">
-          <ShieldAlert className="mt-0.5 h-4 w-4 flex-shrink-0" />
-          <div className="min-w-0 flex-1 text-sm">
-            <div className="font-medium">检测到重复书库根目录，相关目录已暂停扫描</div>
-            {rootConflictGroups.map((conflict) => (
-              <div key={conflict.path} className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-                <span className="min-w-0 flex-1 truncate text-xs opacity-80">{conflict.path}</span>
-                <select
-                  value={rootOwnerSelections[conflict.path] || ""}
-                  onChange={(event) => setRootOwnerSelections((current) => ({
-                    ...current,
-                    [conflict.path]: event.target.value,
-                  }))}
-                  className="rounded-lg border border-rose-500/20 bg-card px-2 py-1.5 text-xs text-foreground"
-                >
-                  <option value="">选择保留书库</option>
-                  {conflict.options.map((option) => (
-                    <option key={option.id} value={option.id}>{option.name}</option>
-                  ))}
-                </select>
-              </div>
-            ))}
-            <div className="mt-3">
-              <InlineButton variant="danger" onClick={handleReconcileOwnership} disabled={reconcilingOwnership}>
-                {reconcilingOwnership ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-                {reconcilingOwnership ? "合并中..." : "按所选书库合并记录"}
-              </InlineButton>
-            </div>
+        {filteredLibraries.length === 0 && (
+          <div className="ym-lib-empty">
+            {loading ? "正在读取书库…" : searchQuery.trim() ? (
+              <>没有匹配的书库。<button onClick={() => setSearchQuery("")}>清除搜索</button></>
+            ) : "还没有书库。可以创建本地书库，或从 115 网盘选择文件夹。"}
           </div>
-        </div>
-      )}
-
-      {ownershipPreview && ownershipPreview.issueCount > 0 && (
-        <div className="flex flex-col gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-amber-800 dark:text-amber-300 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-            <div className="text-sm">
-              <div className="font-medium">发现 {ownershipPreview.issueCount} 个文件归属问题</div>
-              <div className="mt-0.5 text-xs opacity-80">其中 {ownershipPreview.duplicateRows} 条为同一物理文件的重复记录。</div>
-            </div>
-          </div>
-          <InlineButton
-            variant="soft"
-            onClick={handleReconcileOwnership}
-            disabled={!ownershipPreview.canReconcile || reconcilingOwnership || ownershipPreview.rootConflicts.length > 0}
-          >
-            {reconcilingOwnership ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-            {reconcilingOwnership ? "修复中..." : "修复归属"}
-          </InlineButton>
-        </div>
-      )}
-
-      {showCreateForm && (
-        <VaultCardShell active>
-          <div className="p-5 sm:p-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-lg font-semibold text-slate-900">创建新书库</h3>
-                <p className="mt-1 text-sm text-slate-500">新建一个独立藏书空间，设置目录与默认访问范围。</p>
-              </div>
-              <button onClick={() => setShowCreateForm(false)} className="rounded-lg p-1.5 text-slate-400 hover:text-slate-600">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div>
-                <label className="block text-sm font-medium text-muted">
-                  书库名称 <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="例如：家庭漫画"
-                  className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-muted">书库类型</label>
-                <select
-                  value={newType}
-                  onChange={(e) => setNewType(e.target.value as "comic" | "novel" | "mixed")}
-                  className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                >
-                  <option value="comic">漫画</option>
-                  <option value="novel">小说</option>
-                  <option value="mixed">混合</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-muted">默认可见性</label>
-                <select
-                  value={newDefaultAccess}
-                  onChange={(e) => setNewDefaultAccess(e.target.value as "public" | "private")}
-                  className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                >
-                  <option value="private">私密 — 仅授权用户可查看</option>
-                  <option value="public">公开 — 所有登录用户可查看</option>
-                </select>
-                <p className="text-xs text-muted mt-1">
-                  {newDefaultAccess === "public"
-                    ? "公开书库不需要在用户权限中单独勾选"
-                    : "私密书库需要为用户单独授权或通过权限组授权"}
-                </p>
-              </div>
-              <div className="flex items-end gap-3">
-                <label className="flex items-center gap-2 text-sm text-muted">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 rounded border-border text-accent focus:ring-accent"
-                    checked={newScanEnabled}
-                    onChange={(e) => setNewScanEnabled(e.target.checked)}
-                  />
-                  创建后自动扫描
-                </label>
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-sm font-medium text-muted">
-                  根目录路径 <span className="text-rose-500">*</span>
-                </label>
-                <div className="mt-2 space-y-2">
-                  {newRootPaths.map((path, index) => (
-                    <div key={index} className="flex gap-2">
-                      <input
-                        type="text"
-                        value={path}
-                        onChange={(e) => {
-                          const newPaths = [...newRootPaths];
-                          newPaths[index] = e.target.value;
-                          setNewRootPaths(newPaths);
-                        }}
-                        placeholder="例如：/mnt/comics 或 D:\Comics"
-                        className="flex-1 rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                      />
-                      <InlineButton variant="ghost" type="button" onClick={() => {
-                        setNewRootPaths(prev => prev.filter((_, i) => i !== index));
-                      }}>
-                        <X className="h-4 w-4" />
-                      </InlineButton>
-                    </div>
-                  ))}
-                  <div className="flex gap-2">
-                    <InlineButton variant="ghost" type="button" onClick={() => { setBrowseTarget("create"); setBrowseOpen(true); }}>
-                      <FolderOpen className="h-4 w-4" /> 浏览添加
-                    </InlineButton>
-                    <InlineButton variant="ghost" type="button" onClick={() => setNewRootPaths(prev => [...prev, ""])}>
-                      <Plus className="h-4 w-4" /> 手动添加
-                    </InlineButton>
+        )}
+        <div className="ym-lib-grid">
+        {filteredLibraries.map((lib, index) => {
+          const cloud = isDrive115(lib);
+          const folder = driveFolders.get(lib.id);
+          const task = drive.tasks[lib.id];
+          const syncing = !!(task?.pending || task?.progress?.running);
+          const scrapeRunning = batchRunning && currentProgress?.libraryId === lib.id;
+          const scanIcon = scanningId === lib.id ? <RefreshCw className="animate-spin" /> : <ScanLine />;
+          const blocked = scrapeBlocked(lib);
+          const actions = <>
+            {lib.type !== "novel" && <button disabled={!!blocked} title={blocked || undefined} onClick={() => handleScrape(lib)}>
+              {scrapeRunning ? <RefreshCw className="animate-spin" /> : <Database />}
+              {scrapeRunning ? `刮削中 ${currentProgress.current}/${currentProgress.total}` : cloud ? "一键刮削" : "立即刮削"}
+            </button>}
+            <button disabled={scrapeRunning} aria-expanded={editingId === lib.id} onClick={() => setEditingId(editingId === lib.id ? null : lib.id)}><Edit />编辑</button>
+          </>;
+          return (
+            <article key={lib.id} className="ym-lib-entry" data-library-id={lib.id} data-menu-open={openMenuId === lib.id}
+              data-dragging={drag?.from === lib.id} data-target={drag?.to === lib.id && drag.from !== lib.id}>
+              <div className="ym-lib-line">
+                {libraries.length > 1 && <button type="button" className="ym-lib-grip" disabled={!canSort}
+                  aria-label={`调整${lib.name}顺序`} title={canSort ? "拖动排序，或用方向键移动" : "退出搜索或编辑后排序"}
+                  onPointerDown={e => {
+                    if (!e.isPrimary || e.button !== 0 || !canSort) return;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    setOpenMenuId(null);
+                    setDrag({ from: lib.id, to: lib.id });
+                  }}
+                  onPointerMove={e => {
+                    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                    const scroll = e.currentTarget.closest('main');
+                    if (scroll && (e.clientY < scroll.getBoundingClientRect().top + 48 || e.clientY > window.innerHeight - 64)) {
+                      scroll.scrollBy(0, e.clientY > window.innerHeight - 64 ? 22 : -22);
+                    }
+                    const to = dropTarget(e);
+                    setDrag(current => current && current.to !== to ? { ...current, to } : current);
+                  }}
+                  onPointerUp={e => {
+                    if (drag?.from !== lib.id || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                    setDrag(null);
+                    void moveLibrary(lib.id, dropTarget(e));
+                  }}
+                  onLostPointerCapture={() => setDrag(null)}
+                  onKeyDown={e => {
+                    if (e.key === "Escape") { setDrag(null); return; }
+                    const delta = ["ArrowRight", "ArrowDown"].includes(e.key) ? 1 : ["ArrowLeft", "ArrowUp"].includes(e.key) ? -1 : 0;
+                    if (!delta) return;
+                    e.preventDefault();
+                    const target = libraries[index + delta];
+                    if (target) void moveLibrary(lib.id, target.id);
+                  }}><GripVertical /></button>}
+                <div className="ym-lib-title">
+                  <h3>{lib.name}</h3>
+                  <div className="ym-lib-tags">
+                    <span>{typeNames[lib.type] || lib.type}</span>
+                    <span>{lib.defaultAccess === "public" ? <><Globe />公开</> : <><LockKeyhole />私密</>}</span>
+                    {!lib.enabled && <span className="ym-lib-stamp">已禁用</span>}
                   </div>
                 </div>
-              </div>
-            </div>
-
-            <div className="mt-6 flex flex-wrap items-center gap-2">
-              <InlineButton variant="primary" onClick={handleCreate} disabled={creating}>
-                {creating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                {creating ? "创建中..." : "创建书库"}
-              </InlineButton>
-              <InlineButton variant="ghost" onClick={() => setShowCreateForm(false)}>取消</InlineButton>
-            </div>
-          </div>
-        </VaultCardShell>
-      )}
-      {loading ? (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          {Array.from({ length: 4 }).map((_, index) => (
-            <div key={index} className="h-48 animate-pulse rounded-[20px] border border-border/70 bg-card/70" />
-          ))}
-        </div>
-      ) : filteredLibraries.length === 0 ? (
-        <VaultCardShell>
-          <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-accent/10 text-accent">
-              <Library className="h-6 w-6" />
-            </div>
-            <h3 className="text-lg font-semibold text-foreground">还没有书库</h3>
-            <p className="mt-1 max-w-md text-sm text-muted">创建第一个书库，把漫画、小说或混合内容集中到专属藏书空间。</p>
-            <div className="mt-5">
-              <InlineButton variant="soft" onClick={() => setShowCreateForm(true)}>
-                <Plus className="h-4 w-4" /> 创建第一个书库
-              </InlineButton>
-            </div>
-          </div>
-        </VaultCardShell>
-      ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          {filteredLibraries.map((lib) => {
-            const statuses = getStatuses(lib);
-            const scrapeRunning = batchRunning && currentProgress?.libraryId === lib.id;
-            return (
-              <VaultCardShell
-                key={lib.id}
-                active={editingId === lib.id}
-                disabled={!lib.enabled}
-                menuOpen={openMenuId === lib.id}
-                className={useTypePalette(lib.type).glow}
-              >
-                <MoreMenu>
-                  <button
-                    type="button"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-card/90 text-muted shadow-sm ring-1 ring-border transition-colors hover:text-foreground"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setOpenMenuId((prev) => (prev === lib.id ? null : lib.id));
-                    }}
-                  >
-                    <MoreHorizontal className="h-4 w-4" />
-                  </button>
-                  {openMenuId === lib.id && (
-                    <div className="absolute right-0 top-11 z-30 w-48 overflow-hidden rounded-xl border border-border bg-card p-1 shadow-xl">
-                      <button
-                        disabled={scanningId !== null || batchRunning}
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground disabled:opacity-50"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuId(null);
-                          handleScan(lib.id);
-                        }}
-                      >
-                        <ScanLine className="h-4 w-4" /> 立即扫描
-                      </button>
-                      {lib.type !== "novel" && (
-                        <button
-                          disabled={scanningId !== null || batchRunning}
-                          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground disabled:opacity-50"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setOpenMenuId(null);
-                            handleScrape(lib);
-                          }}
-                        >
-                          {scrapeRunning ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />} 立即刮削
-                        </button>
-                      )}
-                      <button
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuId(null);
-                          const paths = lib.rootPaths && lib.rootPaths.length > 0 ? lib.rootPaths : [lib.rootPath];
-                          navigator.clipboard.writeText(paths.join("\n"));
-                          showMessage("已复制书库路径");
-                        }}
-                      >
-                        <Copy className="h-4 w-4" /> 复制路径
-                      </button>
-                      <button
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuId(null);
-                          toggleEnabled(lib.id, lib.enabled);
-                        }}
-                      >
-                        {lib.enabled ? <ToggleLeft className="h-4 w-4" /> : <ToggleRight className="h-4 w-4" />}
-                        {lib.enabled ? "禁用书库" : "启用书库"}
-                      </button>
-                      <button
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuId(null);
-                          startEdit(lib);
-                        }}
-                      >
-                        <Edit className="h-4 w-4" /> 编辑书库
-                      </button>
-                      <div className="my-1 h-px bg-border" />
-                      <button
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenuId(null);
-                          setDeletingTarget(lib);
-                        }}
-                      >
-                        <Trash2 className="h-4 w-4" /> 删除书库
-                      </button>
-                    </div>
-                  )}
-                </MoreMenu>
-
-                {editingId === lib.id ? (
-                  <div className="p-5 sm:p-6">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <h3 className="text-lg font-semibold text-foreground">编辑书库</h3>
-                        <p className="mt-1 text-sm text-muted">调整书库名称、目录或扫描设置。</p>
-                      </div>
-                      <button onClick={cancelEdit} className="rounded-lg p-1.5 text-muted hover:text-foreground">
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
-                      <div>
-                        <label className="block text-sm font-medium text-muted">
-                          书库名称 <span className="text-rose-500">*</span>
-                        </label>
-                        <input
-                          type="text"
-                          value={editName}
-                          onChange={(e) => setEditName(e.target.value)}
-                          className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-sm font-medium text-muted">书库类型</label>
-                        <select
-                          value={editType}
-                          onChange={(e) => setEditType(e.target.value as "comic" | "novel" | "mixed")}
-                          className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                        >
-                          <option value="comic">漫画</option>
-                          <option value="novel">小说</option>
-                          <option value="mixed">混合</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-sm font-medium text-muted">默认可见性</label>
-                        <select
-                          value={editDefaultAccess}
-                          onChange={(e) => setEditDefaultAccess(e.target.value as "public" | "private")}
-                          className="mt-2 w-full rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                        >
-                          <option value="private">私密 — 仅授权用户可查看</option>
-                          <option value="public">公开 — 所有登录用户可查看</option>
-                        </select>
-                        <p className="text-xs text-muted mt-1">
-                          {editDefaultAccess === "public"
-                            ? "公开书库不需要在用户权限中单独勾选"
-                            : "私密书库需要为用户单独授权或通过权限组授权"}
-                        </p>
-                      </div>
-                      <div className="flex items-end gap-3">
-                        <label className="flex items-center gap-2 text-sm text-muted">
-                          <input
-                            type="checkbox"
-                            className="h-4 w-4 rounded border-border text-accent focus:ring-accent"
-                            checked={editScanEnabled}
-                            onChange={(e) => setEditScanEnabled(e.target.checked)}
-                          />
-                          自动扫描
-                        </label>
-                      </div>
-                      <div className="md:col-span-2">
-                        <label className="block text-sm font-medium text-muted">
-                          根目录路径 <span className="text-rose-500">*</span>
-                        </label>
-                        <div className="mt-2 space-y-2">
-                          {editRootPaths.map((path, index) => (
-                            <div key={index} className="flex gap-2">
-                              <input
-                                type="text"
-                                value={path}
-                                onChange={(e) => {
-                                  const newPaths = [...editRootPaths];
-                                  newPaths[index] = e.target.value;
-                                  setEditRootPaths(newPaths);
-                                }}
-                                className="flex-1 rounded-xl border border-border bg-card px-3 py-2.5 text-sm text-foreground shadow-sm focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
-                              />
-                              <InlineButton variant="ghost" type="button" onClick={() => {
-                                setEditRootPaths(prev => prev.filter((_, i) => i !== index));
-                              }}>
-                                <X className="h-4 w-4" />
-                              </InlineButton>
-                            </div>
-                          ))}
-                          <div className="flex gap-2">
-                            <InlineButton variant="ghost" type="button" onClick={() => { setBrowseTarget("edit"); setBrowseOpen(true); }}>
-                              <FolderOpen className="h-4 w-4" /> 浏览添加
-                            </InlineButton>
-                            <InlineButton variant="ghost" type="button" onClick={() => setEditRootPaths(prev => [...prev, ""])}>
-                              <Plus className="h-4 w-4" /> 手动添加
-                            </InlineButton>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="mt-6 flex flex-wrap items-center gap-2">
-                      <InlineButton variant="primary" onClick={() => handleSave(lib.id)} disabled={saving}>
-                        {saving ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                        {saving ? "保存中..." : "保存修改"}
-                      </InlineButton>
-                      <InlineButton variant="ghost" onClick={cancelEdit}>取消</InlineButton>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-5 sm:p-6">
-                    <div className="flex flex-wrap items-start gap-4">
-                      <div className={`flex h-12 w-12 items-center justify-center rounded-2xl ${useTypePalette(lib.type).iconWrap}`}>
-                        {getTypeIcon(lib.type)}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className={`truncate text-lg font-semibold ${useTypePalette(lib.type).accentText}`}>{lib.name}</h3>
-                          <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${useTypePalette(lib.type).tag}`}>
-                            {getTypeName(lib.type)}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-sm text-slate-500">
-                          {(lib.rootPaths && lib.rootPaths.length > 0 ? lib.rootPaths : [lib.rootPath]).map((path, index) => (
-                            <div key={index} className="truncate">
-                              <span className="inline-flex items-center gap-1">
-                                <FolderOpen className="h-3.5 w-3.5 flex-shrink-0" />
-                                <span className="truncate">{path}</span>
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      {statuses.map((status) => (
-                        <StatusChip key={status} status={status} />
-                      ))}
-                    </div>
-
-                    {lib.type === "novel" ? (
-                      <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-3 text-sm text-muted sm:grid-cols-4">
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">内容数</div>
-                          <div className="text-base font-semibold text-foreground">{lib.comicCount ?? 0}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">上次扫描</div>
-                          <div className="font-medium text-foreground">{formatDate(lib.lastScanAt)}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">上次新增</div>
-                          <div className="text-base font-semibold text-foreground">{lib.lastScanAdded ?? 0}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">文件数</div>
-                          <div className="text-base font-semibold text-foreground">{lib.fileCount ?? lib.lastScanTotal ?? 0}</div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-3 text-sm text-muted sm:grid-cols-4">
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">作品数</div>
-                          <div className="text-base font-semibold text-foreground">{lib.workCount ?? lib.comicCount ?? 0}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">章节/卷数</div>
-                          <div className="text-base font-semibold text-foreground">{lib.unitCount ?? lib.comicCount ?? 0}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">文件数</div>
-                          <div className="text-base font-semibold text-foreground">{lib.fileCount ?? lib.lastScanTotal ?? 0}</div>
-                        </div>
-                        <div className="space-y-0.5">
-                          <div className="text-[11px] uppercase tracking-wide text-muted/70">新增文件</div>
-                          <div className="text-base font-semibold text-foreground">{lib.lastScanAdded ?? 0}</div>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="mt-5 flex flex-wrap items-center gap-2">
-                      <InlineButton variant="primary" onClick={() => handleScan(lib.id)} disabled={scanningId !== null || batchRunning}>
-                        {scanningId === lib.id ? <RefreshCw className="h-4 w-4 animate-spin" /> : <ScanLine className="h-4 w-4" />}
-                        立即扫描
-                      </InlineButton>
-                      {lib.type !== "novel" && (
-                        <InlineButton variant="soft" onClick={() => handleScrape(lib)} disabled={scanningId !== null || batchRunning}>
-                          {scrapeRunning ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
-                          立即刮削
-                        </InlineButton>
-                      )}
-                      <InlineButton variant="ghost" onClick={() => startEdit(lib)}>
-                        <Edit className="h-4 w-4" /> 编辑
-                      </InlineButton>
-                    </div>
+                <button type="button" aria-label={`${lib.name} 更多操作`} aria-expanded={openMenuId === lib.id} onClick={e => {
+                  e.stopPropagation();
+                  setOpenMenuId(prev => prev === lib.id ? null : lib.id);
+                }}><MoreHorizontal /></button>
+                {openMenuId === lib.id && (
+                  <div className="ym-lib-menu" onClick={() => setOpenMenuId(null)}>
+                    {lib.type !== "novel" && <button aria-haspopup="dialog" disabled={lib.canManage === false || syncing} onClick={() => setLayoutTarget(lib)}><Layers />{cloud ? "文件夹归组" : "作品层级与归组"}</button>}
+                    {lib.type !== 'novel' && lib.canManage !== false && <button disabled={!!blocked || !lib.enabled} title={blocked || undefined} onClick={() => handleScrape(lib, true)}><BookOpen />仅补在线封面</button>}
+                    {lib.type !== 'novel' && lib.canManage !== false && <button onClick={() => router.push(`/settings?tab=scraper&highlight=sources&libraryId=${encodeURIComponent(lib.id)}`)}><Database />本库刮削源</button>}
+                    {canSort && index > 0 && <button onClick={() => moveLibrary(lib.id, libraries[index - 1].id)}><ArrowUp />上移</button>}
+                    {canSort && index < libraries.length - 1 && <button onClick={() => moveLibrary(lib.id, libraries[index + 1].id)}><ArrowDown />下移</button>}
+                    {!cloud && lib.type === "novel" && <button aria-haspopup="dialog" onClick={() => setLayoutTarget(lib)}><Layers />作品层级与版本</button>}
+                    {!cloud && <button onClick={() => copyPaths(lib)}><Copy />复制路径</button>}
+                    <button disabled={scrapeRunning} onClick={() => toggleEnabled(lib)}>{lib.enabled ? <ToggleLeft /> : <ToggleRight />}{lib.enabled ? "禁用书库" : "启用书库"}</button>
+                    <button className="ym-lib-link" disabled={syncing || scrapeRunning} onClick={() => setDeletingTarget(lib)}><Trash2 />{cloud ? "移除书库索引" : "删除书库"}</button>
                   </div>
                 )}
-              </VaultCardShell>
-            );
-          })}
+              </div>
+              <div className="ym-lib-body">
+                <div className="ym-lib-meta">
+                  {cloud ? (
+                    <p><Cloud aria-hidden="true" /><span>115 网盘 · 只读{folder?.folderName && ` / ${folder.folderName}`}</span></p>
+                  ) : (
+                    <>
+                      {pathsOf(lib).map((path, i) => <p key={i}><FolderOpen aria-hidden="true" /><span>{path}</span></p>)}
+                      <p className="ym-lib-scan-time">{lib.scanEnabled ? "自动扫描" : "手动扫描"} · {lib.lastScanAt ? `上次扫描 ${new Date(lib.lastScanAt).toLocaleString("zh-CN")}` : "未扫描"}</p>
+                    </>
+                  )}
+                </div>
+                <LibraryStats library={lib} />
+                {cloud && !scrapeRunning ? (
+                  <Drive115SyncControls drive={drive} id={lib.id} needsSync={folder?.needsSync}>{actions}</Drive115SyncControls>
+                ) : (
+                  <div className="ym-lib-tools ym-lib-actions">
+                    {!cloud && <button className="ym-lib-action" onClick={() => handleScan(lib)} disabled={scanningId !== null || batchRunning}>{scanIcon}立即扫描</button>}
+                    {actions}
+                  </div>
+                )}
+              </div>
+              {editingId === lib.id && (
+                <LibraryEditor library={lib} onClose={() => setEditingId(null)} onSaved={() => {
+                  setEditingId(null);
+                  showMessage("书库更新成功");
+                  refreshLibraries();
+                }} />
+              )}
+            </article>
+          );
+        })}
         </div>
+        {deletingTarget && (
+          <RemoveDialog library={deletingTarget} onClose={() => setDeletingTarget(null)} onRemoved={() => {
+            setDeletingTarget(null);
+            showMessage("书库已从管理中心移除");
+            if (isDrive115(deletingTarget)) drive.libraryChanged();
+            else refreshLibraries();
+          }} />
+        )}
+      </section>
+      {layoutTarget && (
+        <LibraryLayoutDialog key={layoutTarget.id} library={layoutTarget} onClose={() => setLayoutTarget(null)} onApplied={restored => {
+          invalidateWorksCache();
+          setLayoutTarget(null);
+          showMessage(restored ? "已恢复书库快照" : layoutTarget.type === "novel" ? "已应用作品层级与版本规则" : "已应用书库归组设置");
+          refreshLibraries();
+        }} />
       )}
-      {deletingTarget && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center">
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => { if (!deleting) setDeletingTarget(null); }} />
-          <div className="relative mx-4 w-full max-w-md overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
-            <div className="flex items-center justify-between border-b border-border px-5 py-4">
-              <h3 className="text-base font-semibold text-foreground">删除书库？</h3>
-              <button
-                disabled={deleting}
-                onClick={() => setDeletingTarget(null)}
-                className="rounded-lg p-1.5 text-muted hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-3 px-5 py-4 text-sm text-muted">
-              <p>
-                即将从管理中心移除 <span className="font-semibold text-foreground">{deletingTarget.name}</span>。
-              </p>
-              <p>
-                该操作仅移除书库记录，不会删除本地文件。若需彻底清理，请在服务器文件系统中手动处理。
-              </p>
-            </div>
-            <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-4">
-              <InlineButton variant="ghost" disabled={deleting} onClick={() => setDeletingTarget(null)}>取消</InlineButton>
-              <InlineButton variant="danger" disabled={deleting} onClick={handleDelete}>
-                {deleting ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                确认删除
-              </InlineButton>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <FolderBrowser
-        open={browseOpen}
-        onClose={() => setBrowseOpen(false)}
-        onSelect={(path) => {
-          const setPaths = browseTarget === "create" ? setNewRootPaths : setEditRootPaths;
-          setPaths(prev => {
-            const emptyIndex = prev.findIndex(p => !p.trim());
-            if (emptyIndex !== -1) {
-              const updated = [...prev];
-              updated[emptyIndex] = path;
-              return updated;
-            }
-            return [...prev, path];
-          });
-        }}
-      />
-    </div>
+    </>
   );
 }

@@ -43,7 +43,7 @@ func (h *MetadataHandler) Library(c *gin.Context) {
 
 	// metaStatus 排序需要特殊处理：映射到数据库字段
 	if contentType != "novel" {
-		works, err := NewWorkHandler().loadWorks(c, false)
+		catalog, err := NewWorkHandler().loadWorkCatalog(c)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get comic Works"})
 			return
@@ -51,7 +51,10 @@ func (h *MetadataHandler) Library(c *gin.Context) {
 		filters := parseWorkFilters(c)
 		filters.metaFilter = ""
 		filters.search = ""
-		works = filterWorks(works, filters)
+		works := filterWorks(catalog.Works, filters)
+		if filters.empty() {
+			works = append([]service.Work(nil), works...)
+		}
 		if search != "" {
 			filtered := works[:0]
 			query := strings.ToLower(strings.TrimSpace(search))
@@ -63,10 +66,23 @@ func (h *MetadataHandler) Library(c *gin.Context) {
 			}
 			works = filtered
 		}
+		ids := make([]string, 0, len(works))
+		for _, work := range works {
+			ids = append(ids, work.ID)
+		}
+		rows, err := store.GetLogicalWorksByIDs(ids)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取作品资料失败"})
+			return
+		}
+		hasMetadata := func(id string) bool {
+			row, ok := rows[id]
+			return ok && !service.MetadataWorkMissing(&row, false)
+		}
 		if metaFilter == "with" || metaFilter == "missing" {
 			filtered := works[:0]
 			for _, work := range works {
-				hasMeta := metadataWorkHasMetadata(work)
+				hasMeta := hasMetadata(work.ID)
 				if (metaFilter == "with" && hasMeta) || (metaFilter == "missing" && !hasMeta) {
 					filtered = append(filtered, work)
 				}
@@ -93,12 +109,14 @@ func (h *MetadataHandler) Library(c *gin.Context) {
 			for _, category := range work.Categories {
 				categories = append(categories, gin.H{"slug": category.Slug, "name": category.Name, "icon": category.Icon})
 			}
+			row, persisted := rows[work.ID]
 			items = append(items, gin.H{
-				"id": work.ID, "title": work.Title, "filename": work.RootPath,
+				"needsOnlineCover": persisted && service.CanApplyWorkCover(&row, false),
+				"id": work.ID, "libraryId": work.LibraryID, "title": work.Title, "filename": work.RootPath,
 				"author": work.Author, "genre": work.Genre, "description": work.Description,
 				"year": work.Year, "publisher": work.Publisher, "language": work.Language,
 				"fileSize": work.FileSize, "updatedAt": work.UpdatedAt,
-				"metadataSource": work.MetadataSource, "hasMetadata": metadataWorkHasMetadata(work),
+				"metadataSource": work.MetadataSource, "hasMetadata": hasMetadata(work.ID),
 				"contentType": "comic", "entityType": "work", "itemCount": work.ItemCount,
 				"representativeComicId": work.RepresentativeComicID,
 				"coverUrl":              work.CoverURL, "tags": tags, "rating": work.Rating,
@@ -226,15 +244,114 @@ func (h *MetadataHandler) Library(c *gin.Context) {
 	})
 }
 
-func metadataWorkHasMetadata(work service.Work) bool {
-	logical, err := store.GetLogicalWork(work.ID)
-	if err != nil {
-		return false
+func (h *MetadataHandler) BatchCloudLibrary(c *gin.Context) {
+	id := c.Param("id")
+	cloud := store.IsDrive115Library(id)
+	if !cloud {
+		lib, err := store.GetLibraryByID(id)
+		if err != nil || lib == nil || !lib.Enabled || lib.Type == "novel" || strings.Contains(id, ",") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请选择一个漫画或混合书库"})
+			return
+		}
 	}
-	return !metadataTargetMissing(metadataTarget{
-		EntityType: "work", EntityID: work.ID, Title: work.Title, Author: work.Author,
-		Work: &work, LogicalWork: logical,
-	})
+	allowed, err := store.UserCanManageLibrary(getUserID(c), id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "检查书库权限失败"})
+		return
+	}
+	if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{"error": "书库已禁用或无管理权限"})
+		return
+	}
+	var body struct {
+		Mode      string `json:"mode"`
+		Lang      string `json:"lang"`
+		SkipCover bool   `json:"skipCover"`
+	}
+	if c.Request.ContentLength > 0 && c.ShouldBindJSON(&body) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的刮削参数"})
+		return
+	}
+	if body.Lang == "" {
+		body.Lang = "zh"
+	}
+	coverOnly := body.Mode == "covers"
+	if coverOnly && body.SkipCover {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "补封面时不能跳过封面"})
+		return
+	}
+	if cloud {
+		sources, err := store.Drive115Libraries()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取 115 书库状态失败"})
+			return
+		}
+		ready := false
+		for _, source := range sources {
+			if source.LibraryID == id {
+				ready = source.Enabled && !source.NeedsSync
+				break
+			}
+		}
+		if !ready {
+			c.JSON(http.StatusConflict, gin.H{"error": "请先完成 115 书库的首次同步"})
+			return
+		}
+	}
+	unlock, ok := service.BeginLibraryScrape(id)
+	if !ok {
+		c.JSON(http.StatusConflict, gin.H{"error": "该书库已有任务进行中"})
+		return
+	}
+	defer unlock()
+	if cloud && service.Drive115().Progress(id).Running {
+		c.JSON(http.StatusConflict, gin.H{"error": "请等待 115 书库同步完成"})
+		return
+	}
+	targets, err := libraryScrapeTargets(id, body.SkipCover)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取书库作品失败"})
+		return
+	}
+	if coverOnly {
+		targets = coverScrapeTargets(targets)
+	}
+	streamMetadataBatch(c, targets, body.Lang, false, body.SkipCover, body.Mode == "ai")
 }
 
-// POST /api/metadata/batch-selected — 对选中项执行批量刮削 (SSE)
+func cloudLibraryScrapeTargets(id string) ([]metadataTarget, error) {
+	return libraryScrapeTargets(id, false)
+}
+
+func libraryScrapeTargets(id string, skipCover bool) ([]metadataTarget, error) {
+	works, err := service.LibraryScrapeWorks(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := service.PrepareLibraryScrapeWorks(works); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(works))
+	for _, work := range works {
+		ids = append(ids, work.ID)
+	}
+	rows, err := store.GetLogicalWorksByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	var targets []metadataTarget
+	for i := range works {
+		work := &works[i]
+		row, ok := rows[work.ID]
+		if !ok || row.LibraryID != id || work.LibraryID != id || work.ID == "" || len(work.Units) == 0 ||
+			!service.MetadataWorkMissing(&row, skipCover) {
+			continue
+		}
+		target := metadataTarget{EntityType: "work", EntityID: work.ID, ContentType: "comic", Work: work, Title: work.Title}
+		applyScrapeRow(&target, row)
+		if strings.TrimSpace(target.Title) != "" {
+			targets = append(targets, target)
+		}
+	}
+	return targets, nil
+}

@@ -40,10 +40,15 @@ export interface LibraryDeleteResult {
   deleteSourceFiles: false;
 }
 
-export interface LibraryScrapeTarget {
+export interface MetadataSource {
   id: string;
-  title: string;
-  coverUrl?: string;
+  enabled: boolean;
+}
+
+export interface MetadataSourcePreferences {
+  configured: boolean;
+  global: MetadataSource[];
+  libraries: Record<string, MetadataSource[]>;
 }
 
 export interface UserLibraryAccess {
@@ -117,6 +122,15 @@ export async function fetchLibraries(): Promise<Library[]> {
   const res = await fetch(apiPath("/api/admin/libraries"));
   const data = await safeJson<{ libraries: Library[] }>(res);
   return data.libraries || [];
+}
+
+export async function reorderLibraries(ids: string[]): Promise<void> {
+  const res = await fetch(apiPath("/api/admin/libraries/order"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids }),
+  });
+  await safeJson(res);
 }
 
 // 创建书库
@@ -200,11 +214,19 @@ export async function scanLibrary(
   return safeJson(res);
 }
 
-export async function fetchLibraryScrapeTargets(id: string): Promise<LibraryScrapeTarget[]> {
-  const params = new URLSearchParams({ libraryId: id, metaFilter: "missing" });
-  const res = await fetch(apiPath(`/api/works?${params}`));
-  const data = await safeJson<{ works?: LibraryScrapeTarget[] }>(res);
-  return data.works || [];
+export const METADATA_SOURCES_CHANGED = "metadata-sources-changed";
+
+export async function fetchMetadataSources(signal?: AbortSignal) {
+  return safeJson<MetadataSourcePreferences>(await fetch(apiPath("/api/metadata/sources"), { cache: "no-store", signal }));
+}
+
+export async function saveMetadataSources(libraryId: string, sources: MetadataSource[] | null) {
+  const res = await fetch(apiPath("/api/metadata/sources"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sources === null ? { libraryId, inherit: true } : { libraryId, sources }),
+  });
+  return safeJson<MetadataSourcePreferences>(res);
 }
 
 // 扫描当前用户拥有管理权限的书库（管理员与 canManage 用户均可调用）。
@@ -287,9 +309,10 @@ export interface LibraryDirectoryListing {
 export async function fetchLibraryDirectories(
   libraryId: string,
   parent = "",
-  options: { page?: number; pageSize?: number } = {}
+  options: { page?: number; pageSize?: number; view?: "files" | "editions" } = {}
 ): Promise<LibraryDirectoryListing> {
   const params = new URLSearchParams();
+  if (options.view) params.set("view", options.view);
   if (parent) params.set("parent", parent);
   if (options.page && options.page > 1) params.set("page", String(options.page));
   if (options.pageSize) params.set("pageSize", String(options.pageSize));

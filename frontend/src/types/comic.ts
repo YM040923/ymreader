@@ -49,6 +49,7 @@ export interface Comic {
   representativeComicId?: string;
   detailHref?: string;
   readHref?: string;
+  readState?: { opening: ReturnType<typeof import('@/lib/reader/workNavigation').driveOpening> };
 }
 
 export interface ReadingSessionData {

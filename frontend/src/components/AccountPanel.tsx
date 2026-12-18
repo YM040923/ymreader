@@ -4,6 +4,7 @@ import { apiPath } from "@/lib/base-path";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { useLocale } from "@/lib/i18n";
+import { saveShelfLayout, useShelfLayout, type ShelfLayout } from "./home/shelf-preference";
 import {
   User,
   Lock,
@@ -31,9 +32,9 @@ export function AccountPanel() {
   const { user, refreshUser } = useAuth();
 
   return (
-    <div className="space-y-6">
+    <div className="ys-account space-y-5">
       {/* 用户信息概览 */}
-      <div className="rounded-2xl border border-border/40 bg-gradient-to-br from-accent/5 via-card to-card p-5 sm:p-6">
+      <div className="py-2">
         <div className="flex items-center gap-4">
           <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-accent/15 text-accent">
             <User className="h-7 w-7" />
@@ -49,15 +50,66 @@ export function AccountPanel() {
         </div>
       </div>
 
-      {/* 修改昵称 */}
-      <NicknameSection onSuccess={refreshUser} />
-
-      {/* 修改密码 */}
-      <PasswordSection />
-
-      {/* API 密钥 */}
-      <APIKeySection />
+      <div id="nickname"><NicknameSection onSuccess={refreshUser} /></div>
+      <div id="password"><PasswordSection /></div>
+      <div id="keys"><APIKeySection /></div>
     </div>
+  );
+}
+
+function ShelfPreview({ layout }: { layout: ShelfLayout }) {
+  return (
+    <svg viewBox="0 0 144 60" className="mx-auto w-full max-w-40" aria-hidden="true" fill="currentColor">
+      {layout === "depth" ? (
+        <>
+          {[-1, 1].map(side => (
+            <g key={side} transform={`translate(72 0) scale(${side} 1)`}>
+              <path d="M20 17l18 2v25l-18 1z" opacity=".8" />
+              <path d="M41 20l15 2v21l-15 1z" opacity=".55" />
+              <path d="M59 24l12 1v17l-12 1z" opacity=".32" />
+            </g>
+          ))}
+          <rect x="56" y="7" width="32" height="46" />
+        </>
+      ) : (
+        <>
+          {[10, 26, 43, 61, 101, 115].map((x, i) => (
+            <rect key={x} x={x} y={19 - Math.min(i, 5 - i) * 3} width="21" height={30 + Math.min(i, 5 - i) * 4}
+              transform={`rotate(${i * 4 - 10} ${x + 10} 33)`} opacity={0.32 + Math.min(i, 5 - i) * 0.18} />
+          ))}
+          <rect x="76" y="5" width="34" height="49" transform="rotate(3 93 30)" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+export function ShelfPreference({ userId }: { userId: string }) {
+  const { locale } = useLocale();
+  const en = locale === "en";
+  const layout = useShelfLayout(userId);
+  const [failed, setFailed] = useState(false);
+  const labels = en ? { stacked: "Staggered", depth: "Symmetric" } : { stacked: "错落叠放", depth: "对称景深" };
+  return (
+    <fieldset className="min-w-0 text-foreground">
+      <legend className="text-sm font-semibold">{en ? "Home reading shelf" : "首页续读书架"}</legend>
+      <div className="mt-3 grid max-w-lg grid-cols-2 gap-3">
+        {(["stacked", "depth"] as const).map(value => (
+          <label key={value} className="min-w-0 cursor-pointer">
+            <input className="peer sr-only" type="radio" name="home-shelf" value={value} checked={layout === value}
+              onChange={() => setFailed(!saveShelfLayout(userId, value))} />
+            <span className="block rounded-lg border border-border px-2 py-3 text-center text-xs text-muted hover:text-foreground peer-checked:border-accent peer-checked:text-accent peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 sm:text-sm">
+              <ShelfPreview layout={value} />
+              <span className="mt-1 inline-flex items-center gap-1">{layout === value && <Check size={14} />}{labels[value]}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <p className="mt-2 text-xs text-muted" role="status">
+        {failed ? (en ? "Could not save in this browser." : "此浏览器无法保存偏好。")
+          : (en ? "Saved for this account in this browser." : "仅在此浏览器中为当前账户保存。")}
+      </p>
+    </fieldset>
   );
 }
 
@@ -549,12 +601,12 @@ function NicknameSection({ onSuccess }: { onSuccess: () => Promise<void> }) {
       </div>
       <form onSubmit={handleSubmit} className="p-5 space-y-4">
         <div>
-          <label className="block text-xs font-medium text-muted mb-1.5">昵称</label>
+          <label htmlFor="account-nickname" className="block text-xs font-medium text-muted mb-1.5">昵称</label>
           <div className="relative">
             <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
             <input
               type="text"
-              value={nickname}
+              id="account-nickname" autoComplete="nickname" value={nickname}
               onChange={(e) => {
                 setNickname(e.target.value);
                 setMessage(null);
@@ -670,7 +722,7 @@ function PasswordSection() {
           <div className="relative">
             <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
             <input
-              type={showOld ? "text" : "password"}
+              type={showOld ? "text" : "password"} aria-label="当前密码" autoComplete="current-password"
               value={oldPassword}
               onChange={(e) => {
                 setOldPassword(e.target.value);
@@ -681,7 +733,7 @@ function PasswordSection() {
             />
             <button
               type="button"
-              onClick={() => setShowOld(!showOld)}
+              aria-label={showOld ? '隐藏当前密码' : '显示当前密码'} onClick={() => setShowOld(!showOld)}
               className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground transition-colors"
             >
               {showOld ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -695,7 +747,7 @@ function PasswordSection() {
           <div className="relative">
             <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
             <input
-              type={showNew ? "text" : "password"}
+              type={showNew ? "text" : "password"} aria-label="新密码" autoComplete="new-password"
               value={newPassword}
               onChange={(e) => {
                 setNewPassword(e.target.value);
@@ -707,7 +759,7 @@ function PasswordSection() {
             />
             <button
               type="button"
-              onClick={() => setShowNew(!showNew)}
+              aria-label={showNew ? '隐藏新密码' : '显示新密码'} onClick={() => setShowNew(!showNew)}
               className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground transition-colors"
             >
               {showNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -721,7 +773,7 @@ function PasswordSection() {
           <div className="relative">
             <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
             <input
-              type={showConfirm ? "text" : "password"}
+              type={showConfirm ? "text" : "password"} aria-label="确认新密码" autoComplete="new-password"
               value={confirmPassword}
               onChange={(e) => {
                 setConfirmPassword(e.target.value);
@@ -733,7 +785,7 @@ function PasswordSection() {
             />
             <button
               type="button"
-              onClick={() => setShowConfirm(!showConfirm)}
+              aria-label={showConfirm ? '隐藏确认密码' : '显示确认密码'} onClick={() => setShowConfirm(!showConfirm)}
               className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground transition-colors"
             >
               {showConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}

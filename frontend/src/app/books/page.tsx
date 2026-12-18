@@ -1,37 +1,39 @@
 "use client";
 
-import { apiPath } from "@/lib/base-path";
+import { apiPath, getBasePath } from "@/lib/base-path";
+import { useLocation } from "react-router-dom";
+import { LIBRARY_ACCESS_CHANGED_EVENT } from "@/hooks/useComicList";
+import ShelfFileCard from "./ShelfFileCard";
+import { catalogQuery, fileBadge, positivePage, resolvedDirectory, restorePosition, shelfKey, shelfSource, type ShelfMode, type ShelfPosition } from "./shelf-model";
+import { useShelfFiles } from "./useShelfFiles";
+import { useDrive115Visible } from "@/hooks/useDrive115Visible";
 import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Navbar from "@/components/Navbar";
-import ComicCard from "@/components/ComicCard";
+import ComicCard, { type ShelfView } from "@/components/ComicCard";
+import "@/components/library-book-card.css";
 import DirectoryCard from "@/components/DirectoryCard";
 import TagFilter from "@/components/TagFilter";
-import StatsBar from "@/components/StatsBar";
-import ToolbarSelect from "@/components/ToolbarSelect";
-import CategoryFilter from "@/components/CategoryFilter";
+import { ShelfIcon } from "@/components/home/ShelfArt";
 import BatchToolbar from "@/components/BatchToolbar";
-import {
-  uploadComics,
-  useCategories,
-} from "@/hooks/useComics";
+import { useCategories } from "@/hooks/useComics";
 import { Comic } from "@/types/comic";
 import { useTranslation, useLocale } from "@/lib/i18n";
-import { CheckSquare, CheckCheck, LayoutGrid, List, Copy, Upload, Image, BookOpen, Brain, Loader2, Eye, EyeOff, Settings2, Folder, ChevronRight, ArrowUp, ArrowDown, Tag } from "lucide-react";
+import { CheckCheck, Layers, LayoutGrid, Upload, BookOpen, Brain, Loader2, ChevronRight } from "lucide-react";
 import DuplicateDetector from "@/components/DuplicateDetector";
 import UploadDialog from "@/components/UploadDialog";
 import { LibraryTabsBar } from "@/components/home/LibraryTabsBar";
-import MobileBottomNav from "@/components/MobileBottomNav";
 
 import ComicContextMenu from "@/components/ComicContextMenu";
 import ScrollReveal from "@/components/ScrollReveal";
 import { useToast } from "@/components/Toast";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { useWorks } from "@/hooks/useWorks";
-import { getWorkComicIds, indexWorksByComicId, workToComic } from "@/lib/work-model";
-import { batchWorkOperation, fetchAllWorks, reorderWorks } from "@/api/works";
+import { buildWorkDetailPath, getUnitEditions, getWorkComicIds, indexWorksByComicId, workToComic } from "@/lib/work-model";
+import { shelfQuantity } from "@/lib/reader/workFolio";
+import { batchWorkOperation, fetchAllWorks, fetchWorks, reorderWorks, scanBookshelf } from "@/api/works";
 import type { Work } from "@/types/work";
-import { fetchLibraries, fetchAccessibleLibraries, fetchLibraryDirectories, type Library, type LibraryDirectoryNode } from "@/api/libraries";
+import { fetchAccessibleLibraries, fetchLibraryDirectories, type Library, type LibraryDirectoryNode } from "@/api/libraries";
 import { useAuth } from "@/lib/auth-context";
 
 const DEFAULT_PAGE_SIZE = 24;
@@ -64,7 +66,40 @@ function readStringArrayFromLocalStorage(key: string): string[] {
   }
 }
 
+function savedPosition(key: string): Partial<ShelfPosition> {
+  try { return JSON.parse(localStorage.getItem(key) || "{}") || {}; }
+  catch { return {}; }
+}
+
 export default function BooksPage() {
+  const { user } = useAuth();
+  const location = useLocation();
+  if (!user) return null;
+  const account = JSON.stringify([getBasePath(), user.id, user.role]);
+  return <ShelfEntry key={`${account}:${location.key}`} account={account} />;
+}
+
+function ShelfEntry({ account }: { account: string }) {
+  const [entry, setEntry] = useState<{ libraries: Library[]; size: number }>();
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => { setEntry(undefined); setFailed(false); setRevision(v => v + 1); };
+    window.addEventListener(LIBRARY_ACCESS_CHANGED_EVENT, refresh);
+    Promise.all([
+      fetchAccessibleLibraries(),
+      fetch(apiPath("/api/site-settings")).then(r => r.json()).then(data => Number(data.pageSize) || DEFAULT_PAGE_SIZE).catch(() => DEFAULT_PAGE_SIZE),
+    ]).then(([libraries, size]) => {
+      if (!cancelled) setEntry({ libraries, size });
+    }).catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; window.removeEventListener(LIBRARY_ACCESS_CHANGED_EVENT, refresh); };
+  }, [revision]);
+  if (!entry) return <div className="p-10 text-center text-sm text-muted">{failed ? <button onClick={() => { setFailed(false); setRevision(v => v + 1); }}>书库加载失败，点击重试</button> : "加载中…"}</div>;
+  return <Shelf account={account} initialLibraries={entry.libraries} initialSize={entry.size} />;
+}
+
+function Shelf({ account, initialLibraries, initialSize }: { account: string; initialLibraries: Library[]; initialSize: number }) {
   const t = useTranslation();
   const router = useRouter();
   const { locale: rawLocale } = useLocale();
@@ -73,160 +108,144 @@ export default function BooksPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
 
-  // 会话筛选条件保持（sessionStorage）
-  const [searchQuery, setSearchQuery] = useState(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("homeFilter:search") || "";
-    }
-    return "";
+  const [initialParams] = useState(() => {
+    const owner = window.history.state?.shelfAccount;
+    return new URLSearchParams(owner && owner !== account ? "" : window.location.search);
+  });
+  const hasTagLink = initialParams.has("tag") || initialParams.has("tags");
+  const linkedView = initialParams.get("view");
+  const requestedSort = initialParams.get("sortBy");
+  const linkedSort = (linkedView === "files" || linkedView === "works") &&
+    (requestedSort === "addedAt" || requestedSort === "title" || requestedSort === "lastReadAt") ? requestedSort : null;
+  const linkedOrder = initialParams.get("sortOrder");
+  const linkedFile = linkedView === "files" && (initialParams.has("focus") || initialParams.has("dir"));
+  const [historyEntry] = useState(() => window.history.state?.shelfAccount === account ? window.history.state : null);
+  const returning = Boolean(historyEntry);
+  const [dashboardSearch] = useState(() => !returning && !initialParams.toString() ? sessionStorage.getItem("homeFilter:search") : null);
+  const fresh = !returning && (linkedSort !== null || linkedFile || hasTagLink || dashboardSearch !== null || initialParams.has("search"));
+  const [accessibleLibraries, setAccessibleLibraries] = useState(initialLibraries);
+  const [mode, setMode] = useState<ShelfMode>(() => {
+    if (initialParams.has("view")) return initialParams.get("view") === "files" ? "files" : "works";
+    return !hasTagLink && localStorage.getItem(`${account}:mode`) === "files" ? "files" : "works";
+  });
+  const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>(() => {
+    const ids = initialParams.has("libraryId") ? initialParams.getAll("libraryId")
+      : hasTagLink || returning || initialParams.has("view") ? [] : readStringArrayFromLocalStorage(`${account}:libraries`);
+    return ids.filter(id => initialLibraries.some(lib => lib.id === id));
+  });
+  const [hiddenLibraryIds, setHiddenLibraryIds] = useState(() =>
+    readStringArrayFromLocalStorage(`${account}:hidden`).filter(id => !selectedLibraryIds.includes(id) && initialLibraries.some(lib => lib.id === id)));
+  const { libraryId: browseLibraryId, view: catalogView } = shelfSource(mode, selectedLibraryIds, accessibleLibraries);
+  const canBrowseDirectories = Boolean(browseLibraryId);
+  const readOnly = Boolean(catalogView);
+  const positionKey = shelfKey(getBasePath(), account, browseLibraryId ? [browseLibraryId] : selectedLibraryIds, mode);
+  const [initialPosition] = useState(() => {
+    const validLink = !initialParams.has("libraryId") || selectedLibraryIds.length === initialParams.getAll("libraryId").filter(Boolean).length;
+    const params = validLink ? new URLSearchParams(initialParams) : new URLSearchParams();
+    if (dashboardSearch !== null) params.set("search", dashboardSearch);
+    return restorePosition(params, validLink ? savedPosition(positionKey) : {}, canBrowseDirectories);
+  });
+  const [focus, setFocus] = useState(() => linkedFile && initialPosition.browse ? initialParams.get("focus") || "" : "");
+  const filter = (name: string): string | null => {
+    if (fresh) return null;
+    if (historyEntry?.shelfFilters) return historyEntry.shelfFilters[name] ?? null;
+    return sessionStorage.getItem(`${account}:filter:${name}`);
+  };
+  const [searchQuery, setSearchQuery] = useState<string>(() => {
+    if (initialParams.has("focus")) return "";
+    if (initialParams.has("search")) return initialParams.get("search") || "";
+    if (hasTagLink || (fresh && dashboardSearch === null)) return "";
+    return historyEntry?.shelfSearch ?? dashboardSearch ?? sessionStorage.getItem(`${account}:${mode}:search`) ?? "";
   });
   const debouncedSearch = useDebouncedValue(searchQuery, 300);
   const [selectedTags, setSelectedTags] = useState<string[]>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const saved = sessionStorage.getItem("homeFilter:tags");
-        if (saved) return JSON.parse(saved);
-      } catch {}
-    }
-    return [];
+    if (initialParams.has("focus")) return [];
+    if (initialParams.has("tag")) return initialParams.getAll("tag").map((tag) => tag.trim()).filter(Boolean);
+    if (initialParams.has("tags")) return initialParams.get("tags")!.split(",").map((tag) => tag.trim()).filter(Boolean);
+    if (returning && historyEntry?.shelfTags) return historyEntry.shelfTags;
+    try {
+      const saved = JSON.parse(filter("tags") || "[]");
+      return Array.isArray(saved) ? saved.filter((tag) => typeof tag === "string") : [];
+    } catch { return []; }
   });
-  const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("viewMode");
-      if (saved === "grid" || saved === "list") return saved;
-    }
-    return "grid";
+  // 旧版 grid 即立体。文件与小说版本共用原来的两种布局，不覆盖作品偏好。
+  const [views, setViews] = useState<Record<ShelfMode, ShelfView>>(() => {
+    const legacy = localStorage.getItem("viewMode");
+    const works = localStorage.getItem(`${account}:works:viewMode`) ?? legacy;
+    const files = localStorage.getItem(`${account}:files:viewMode`) ?? legacy;
+    return {
+      works: works === "flat" || works === "list" ? works : "grid",
+      files: files === "list" ? "list" : "grid",
+    };
   });
-  const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>(() =>
-    readStringArrayFromLocalStorage("home:selectedLibraryIds")
-  );
-  const [hiddenLibraryIds, setHiddenLibraryIds] = useState<string[]>(() =>
-    readStringArrayFromLocalStorage("home:hiddenLibraryIds")
-  );
-  const [uploading, setUploading] = useState(false);
+  const viewScope = readOnly ? "files" : "works";
+  const viewMode = views[viewScope];
+  const layout = viewMode === "list" ? "list" : "grid";
+  const cardsClass = layout === "list" ? "library-card-list" : "library-card-grid";
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
-  const [selectedLibraryId, setSelectedLibraryId] = useState("");
-  const [libraries, setLibraries] = useState<Library[]>([]);
-
-  // Accessible libraries for homepage tabs (all logged-in users)
-  const [accessibleLibraries, setAccessibleLibraries] = useState<Library[]>([]);
 
   const hasManageableLibrary = useMemo(() => {
     return isAdmin || (accessibleLibraries?.some(lib => lib.canManage) ?? false);
   }, [isAdmin, accessibleLibraries]);
 
-  // Load libraries for upload selector (admin only)
-  useEffect(() => {
-    if (!hasManageableLibrary) return;
-    fetchLibraries()
-      .then(setLibraries)
-      .catch(() => {});
-  }, [hasManageableLibrary]);
+  const localTargets = accessibleLibraries.filter(lib => lib.enabled && !lib.id.startsWith("d115_") &&
+    (!selectedLibraryIds.length || selectedLibraryIds.includes(lib.id)));
+  const canUpload = !readOnly && localTargets.some(lib => isAdmin || lib.canManage);
 
-  useEffect(() => {
-    fetchAccessibleLibraries()
-      .then((libs) => {
-        setAccessibleLibraries(libs);
-        const validIds = new Set(libs.map((l) => l.id));
-        // 清理 selectedLibraryIds 中失效的 ID
-        setSelectedLibraryIds((prev) => {
-          if (prev.length === 0) return prev;
-          const cleaned = prev.filter((id) => validIds.has(id));
-          if (cleaned.length !== prev.length) {
-            localStorage.setItem("home:selectedLibraryIds", JSON.stringify(cleaned));
-          }
-          return cleaned.length !== prev.length ? cleaned : prev;
-        });
-        // 清理 hiddenLibraryIds 中失效的 ID
-        setHiddenLibraryIds((prev) => {
-          if (prev.length === 0) return prev;
-          const cleaned = prev.filter((id) => validIds.has(id));
-          if (cleaned.length !== prev.length) {
-            localStorage.setItem("home:hiddenLibraryIds", JSON.stringify(cleaned));
-          }
-          return cleaned.length !== prev.length ? cleaned : prev;
-        });
-      })
-      .catch(() => {});
-  }, []);
-
-  const handleLibraryTabsChange = useCallback((ids: string[]) => {
+  function changeShelf(ids: string[], nextMode: ShelfMode = mode) {
+    const next = shelfSource(nextMode, ids, accessibleLibraries);
+    const nextKey = shelfKey(getBasePath(), account, next.libraryId ? [next.libraryId] : ids, nextMode);
+    if (nextKey === positionKey) return;
+    const position = restorePosition(new URLSearchParams(), savedPosition(nextKey), !!next.libraryId);
+    setMode(nextMode);
     setSelectedLibraryIds(ids);
-    localStorage.setItem("home:selectedLibraryIds", JSON.stringify(ids));
-    setCurrentPage(1);
-  }, []);
+    setFocus("");
+    setBrowseDirectories(position.browse);
+    setDirectory(position.directory);
+    setDirectoryPage(position.directoryPage);
+    setCurrentPage(position.page);
+    setAiSearchMode(false);
+    setShowDuplicates(false);
+    setUploadDialogOpen(false);
+    setContextMenu(null);
+    setDragId(null);
+    setDragOverId(null);
+    exitBatchMode();
+  }
 
-  const handleToggleLibraryVisible = useCallback((id: string) => {
-    setHiddenLibraryIds((prev) => {
-      const next = prev.includes(id)
-        ? prev.filter((x) => x !== id)
-        : [...prev, id];
-      localStorage.setItem("home:hiddenLibraryIds", JSON.stringify(next));
-      // 如果隐藏了当前选中的书库，自动移除选择
-      if (next.includes(id)) {
-        setSelectedLibraryIds((prevSel) => {
-          const nextSel = prevSel.filter((x) => x !== id);
-          localStorage.setItem("home:selectedLibraryIds", JSON.stringify(nextSel));
-          return nextSel;
-        });
-      }
-      return next;
-    });
-  }, []);
+  const handleToggleLibraryVisible = (id: string) => {
+    const hidden = hiddenLibraryIds.includes(id);
+    setHiddenLibraryIds(hidden ? hiddenLibraryIds.filter(x => x !== id) : [...hiddenLibraryIds, id]);
+    if (!hidden && selectedLibraryIds.includes(id)) changeShelf(selectedLibraryIds.filter(x => x !== id));
+  };
 
-  const handleShowAllLibraries = useCallback(() => {
-    setHiddenLibraryIds([]);
-    localStorage.setItem("home:hiddenLibraryIds", "[]");
-  }, []);
+  const handleShowAllLibraries = () => setHiddenLibraryIds([]);
 
   const visibleLibraries = accessibleLibraries.filter((lib) => !hiddenLibraryIds.includes(lib.id));
 
   const [scanningLibrary, setScanningLibrary] = useState(false);
-  const [favoritesOnly, setFavoritesOnly] = useState(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("homeFilter:favorites") === "true";
-    }
-    return false;
+  const [favoritesOnly, setFavoritesOnly] = useState(() => filter("favorites") === "true");
+  const [sortBy, setSortBy] = useState<string>(() => !returning && linkedSort ? linkedSort : filter("sortBy") || "title");
+  const [sortOrder, setSortOrder] = useState(() => {
+    if (!returning && linkedSort && (linkedOrder === "asc" || linkedOrder === "desc")) return linkedOrder;
+    return filter("sortOrder") || "asc";
   });
-  const [sortBy, setSortBy] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("homeFilter:sortBy") || "title";
-    }
-    return "title";
-  });
-  const [sortOrder, setSortOrder] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("homeFilter:sortOrder") || "asc";
-    }
-    return "asc";
-  });
-  const [selectedCategory, setSelectedCategory] = useState<string | null>(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("homeFilter:category") || null;
-    }
-    return null;
-  });
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(() => filter("category") || null);
 
-  // 可选目录层级浏览
-  const [browseDirectories, setBrowseDirectories] = useState<boolean>(() => {
-    if (typeof window !== "undefined") {
-      return localStorage.getItem("books:browseDirectories") === "true";
-    }
-    return false;
-  });
-  const [directory, setDirectory] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      return new URLSearchParams(window.location.search).get("dir") || "";
-    }
-    return "";
-  });
+  const [browseEnabled, setBrowseDirectories] = useState(initialPosition.browse);
+  const browseDirectories = browseEnabled && canBrowseDirectories;
+  const [directory, setDirectory] = useState(initialPosition.directory);
   const [directoryNodes, setDirectoryNodes] = useState<LibraryDirectoryNode[]>([]);
   const [directoryCrumbs, setDirectoryCrumbs] = useState<{ name: string; path: string }[]>([]);
   const [directoriesLoading, setDirectoriesLoading] = useState(false);
-  const [directoryPage, setDirectoryPage] = useState(1);
+  const [directoryPage, setDirectoryPage] = useState(initialPosition.directoryPage);
+  const [directoryRevision, setDirectoryRevision] = useState(0);
+  const [directoryError, setDirectoryError] = useState(false);
+  const [listedKey, setListedKey] = useState("");
+  const listingKey = JSON.stringify([positionKey, browseLibraryId, catalogView, directory, directoryPage, directoryRevision]);
+  const waitingDirectory = browseDirectories && !!browseLibraryId && listedKey !== listingKey;
   const [directoryTotalPages, setDirectoryTotalPages] = useState(1);
   const [directoryTotal, setDirectoryTotal] = useState(0);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const initializedRef = useRef(false);
 
   // AI 语义搜索 (Phase 4)
@@ -237,7 +256,30 @@ export default function BooksPage() {
 
   // Batch selection
   const [batchMode, setBatchMode] = useState(false);
-  const [showTagFilter, setShowTagFilter] = useState(false);
+  const [multiMode, setMultiMode] = useState(selectedLibraryIds.length > 1);
+  type Panel = "filters" | "manage" | "visibility" | "status" | "sort" | "directories" | "random";
+  const [panel, setPanel] = useState<Panel | null>(() => {
+    const saved = historyEntry?.shelfPanel;
+    return saved === "manage" || (!readOnly && saved === "filters") ? saved : null;
+  });
+  const panelTrigger = useRef<HTMLButtonElement | null>(null);
+  const closePanel = () => {
+    setPanel(null);
+    panelTrigger.current?.focus({ preventScroll: true });
+  };
+  const trigger = (name: Panel) => ({
+    "aria-expanded": panel === name,
+    "aria-controls": panel === name ? "shelf-options" : undefined,
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      // Compact visibility management replaces its parent menu, so restore focus to Manage.
+      if (!event.currentTarget.closest("#shelf-options")) panelTrigger.current = event.currentTarget;
+      setPanel(panel === name ? null : name);
+    },
+  });
+  useEffect(() => {
+    const shelfPanel = panel === "filters" || panel === "manage" ? panel : null;
+    window.history.replaceState({ ...window.history.state, shelfPanel }, "");
+  }, [panel]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Duplicate detection
@@ -247,18 +289,12 @@ export default function BooksPage() {
   const [aiTagsLoading, setAiTagsLoading] = useState(false);
   const [aiCategoryLoading, setAiCategoryLoading] = useState(false);
 
-  // 挂载保护：防止首次挂载时 effect 将页码重置为1并清除 sessionStorage
-  const pageResetGuardRef = useRef(true);
-
-  // 受保护的页码 setter：在挂载保护期内阻止将页码重置为1
-  const safeSetCurrentPage = useCallback((v: number | ((prev: number) => number)) => {
-    if (pageResetGuardRef.current && typeof v === 'number' && v === 1) return;
-    setCurrentPage(v as number);
-  }, []);
-
   const navigateDirectory = useCallback((path: string) => {
+    setFocus("");
+    setCurrentPage(1);
     setDirectory(path);
     setDirectoryPage(1);
+    setDirectoryRevision(value => value + 1);
     setDirectoryTotalPages(1);
   }, []);
 
@@ -270,54 +306,45 @@ export default function BooksPage() {
   } | null>(null);
 
   // 内容类型 Tab
-  const [readingStatusFilter, setReadingStatusFilter] = useState<string>(() => {
-    return sessionStorage.getItem("homeFilter:readingStatus") || "";
+  const [readingStatusFilter, setReadingStatusFilter] = useState(() => {
+    const status = filter("readingStatus") || "";
+    return ["unread", "reading", "finished"].includes(status) ? status : "";
   });
-  const [uncategorized, setUncategorized] = useState(() => sessionStorage.getItem("homeFilter:uncategorized") === "true");
-  const [untagged, setUntagged] = useState(() => sessionStorage.getItem("homeFilter:untagged") === "true");
+  const [uncategorized, setUncategorized] = useState(() => filter("uncategorized") === "true");
+  const [untagged, setUntagged] = useState<boolean>(() => !selectedTags.length && filter("untagged") === "true");
 
-  // 筛选条件变更时同步到 sessionStorage
   useEffect(() => {
-    sessionStorage.setItem("homeFilter:search", searchQuery);
+    // 仪表盘的一次性搜索入口。书架自身的搜索按账号保存。
+    sessionStorage.removeItem("homeFilter:search");
+    sessionStorage.setItem(`${account}:${mode}:search`, searchQuery);
     const params = new URLSearchParams(window.location.search);
     if (searchQuery) params.set("search", searchQuery);
     else params.delete("search");
     const query = params.toString();
     window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
-  }, [searchQuery]);
+  }, [account, mode, searchQuery]);
   useEffect(() => {
-    sessionStorage.setItem("homeFilter:tags", JSON.stringify(selectedTags));
-  }, [selectedTags]);
+    const params = new URLSearchParams(window.location.search);
+    params.delete("tags");
+    params.delete("tag");
+    if (!readOnly) selectedTags.forEach((tag) => params.append("tag", tag));
+    const query = params.toString();
+    window.history.replaceState(
+      { ...window.history.state, shelfAccount: account, shelfTags: selectedTags, shelfSearch: searchQuery },
+      "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`
+    );
+  }, [account, readOnly, selectedTags, searchQuery]);
   useEffect(() => {
-    sessionStorage.setItem("homeFilter:favorites", String(favoritesOnly));
-  }, [favoritesOnly]);
+    const shelfFilters = { favorites: String(favoritesOnly), category: selectedCategory || "", readingStatus: readingStatusFilter,
+      tags: JSON.stringify(selectedTags), sortBy, sortOrder, uncategorized: String(uncategorized), untagged: String(untagged) };
+    window.history.replaceState({ ...window.history.state, shelfFilters }, "");
+    for (const [key, value] of Object.entries(shelfFilters)) sessionStorage.setItem(`${account}:filter:${key}`, value);
+  }, [account, selectedTags, favoritesOnly, sortBy, sortOrder, selectedCategory, readingStatusFilter, uncategorized, untagged]);
   useEffect(() => {
-    sessionStorage.setItem("homeFilter:sortBy", sortBy);
-  }, [sortBy]);
-  useEffect(() => {
-    sessionStorage.setItem("homeFilter:sortOrder", sortOrder);
-  }, [sortOrder]);
-  useEffect(() => {
-    sessionStorage.setItem("homeFilter:category", selectedCategory || "");
-  }, [selectedCategory]);
-
-  useEffect(() => {
-    sessionStorage.setItem("homeFilter:readingStatus", readingStatusFilter);
-  }, [readingStatusFilter]);
-
-  useEffect(() => {
-    sessionStorage.setItem("homeFilter:uncategorized", String(uncategorized));
-  }, [uncategorized]);
-
-  useEffect(() => {
-    sessionStorage.setItem("homeFilter:untagged", String(untagged));
-  }, [untagged]);
-  useEffect(() => {
-    localStorage.setItem("home:selectedLibraryIds", JSON.stringify(selectedLibraryIds));
-  }, [selectedLibraryIds]);
-  useEffect(() => {
-    localStorage.setItem("home:hiddenLibraryIds", JSON.stringify(hiddenLibraryIds));
-  }, [hiddenLibraryIds]);
+    localStorage.setItem(`${account}:mode`, mode);
+    localStorage.setItem(`${account}:libraries`, JSON.stringify(selectedLibraryIds));
+    localStorage.setItem(`${account}:hidden`, JSON.stringify(hiddenLibraryIds));
+  }, [account, mode, selectedLibraryIds, hiddenLibraryIds]);
 
   // AI 语义搜索 handler
   const handleAiSearch = useCallback(async (query: string) => {
@@ -366,70 +393,45 @@ export default function BooksPage() {
   // 删除动画状态
   const [removingIds, setRemovingIds] = useState<Set<string>>(new Set());
 
-  // Explicit page/search URLs take precedence over the saved list page.
-  const [currentPage, setCurrentPage] = useState(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      if (params.has("page") || params.has("search")) {
-        const page = Number(params.get("page") || 1);
-        return Number.isInteger(page) && page > 0 ? page : 1;
-      }
-      // 优先从 sessionStorage 恢复
-      const saved = sessionStorage.getItem("homePage");
-      if (saved) {
-        const n = parseInt(saved, 10);
-        if (n > 0) return n;
-      }
-    }
-    return 1;
+  const [currentPage, setCurrentPage] = useState(() => initialPosition.page);
+  const [workPageSize, setWorkPageSize] = useState(initialSize);
+  const [filePageSize, setFilePageSize] = useState(() => {
+    const size = Number(sessionStorage.getItem(`${account}:filePageSize`));
+    return [12, 24, 36, 48, 60, 96].includes(size) ? size : initialSize;
   });
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const pageSize = readOnly ? filePageSize : workPageSize;
 
-  // viewMode 持久化
-  useEffect(() => {
-    localStorage.setItem("viewMode", viewMode);
-  }, [viewMode]);
+  function changeView(value: ShelfView) {
+    setPanel(null);
+    setViews(current => ({ ...current, [viewScope]: value }));
+    localStorage.setItem(`${account}:${viewScope}:viewMode`, value);
+  }
 
   const { categories, refetch: refetchCategories, initCategories } = useCategories();
 
-  // 挂载保护期结束后解除保护（延迟 600ms，确保所有首次 effect 都已执行完毕）
+  // URL 表达当前历史条目；不在持久缓存中保存一次性定位 ID。
   useEffect(() => {
-    const timer = setTimeout(() => {
-      pageResetGuardRef.current = false;
-    }, 600);
-    return () => clearTimeout(timer);
-  }, []);
-
-  // 分页变化时同步 URL 并持久化到 sessionStorage（确保从其他页面返回时可恢复）
-  useEffect(() => {
+    const position: ShelfPosition = { browse: browseDirectories, directory, directoryPage, page: currentPage };
+    localStorage.setItem(positionKey, JSON.stringify(position));
     const params = new URLSearchParams(window.location.search);
-    if (currentPage > 1) {
-      params.set("page", String(currentPage));
-      sessionStorage.setItem("homePage", String(currentPage));
-    } else {
-      params.delete("page");
-      // 挂载保护期内不清除 sessionStorage（防止首次挂载时误清除已保存的页码）
-      if (!pageResetGuardRef.current) {
-        sessionStorage.removeItem("homePage");
-      }
-    }
+    params.set("view", mode);
+    params.delete("libraryId");
+    selectedLibraryIds.forEach(id => params.append("libraryId", id));
+    if (browseDirectories) params.set("dir", directory);
+    else params.delete("dir");
+    if (browseDirectories && directoryPage > 1) params.set("dirPage", String(directoryPage));
+    else params.delete("dirPage");
+    if (focus) params.set("focus", focus);
+    else params.delete("focus");
+    if (currentPage > 1) params.set("page", String(currentPage));
+    else params.delete("page");
     const query = params.toString();
     const newUrl = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
     window.history.replaceState(window.history.state, "", newUrl);
-  }, [currentPage]);
-
-  // Load pageSize from site settings
-  useEffect(() => {
-    fetch(apiPath("/api/site-settings"))
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.pageSize) setPageSize(data.pageSize);
-      })
-      .catch(() => {});
-  }, []);
+  }, [currentPage, positionKey, mode, selectedLibraryIds, browseDirectories, directory, directoryPage, focus]);
 
   // 书库展示逻辑作品：目录作品折叠为一项，散本保持独立，并由服务端排序分页。
-  const { works: apiWorks, loading, fetching, total: apiTotal, totalPages, refetch } = useWorks({
+  const shelfQuery = {
     page: currentPage,
     pageSize,
     search: debouncedSearch || undefined,
@@ -443,82 +445,121 @@ export default function BooksPage() {
     untagged: untagged || undefined,
     libraryIds: selectedLibraryIds.length > 0 ? selectedLibraryIds : undefined,
     directory: browseDirectories ? directory : undefined,
+  };
+  const effectiveSort = readOnly && (sortBy === "custom" || sortBy === "rating") ? "title" : sortBy;
+  const ready = !waitingDirectory && !(browseDirectories && directoryError);
+  const workList = useWorks(shelfQuery, ready && !readOnly);
+  const fileList = useShelfFiles(ready && catalogView ? catalogQuery(catalogView, { ...shelfQuery, sortBy: effectiveSort }, focus) : "");
+  const { works: apiWorks, refetch } = workList;
+  const driveScope = (readOnly ? fileList.files : apiWorks).filter(item => item.libraryId.startsWith("d115_")).map(item => item.id);
+  if (browseDirectories && browseLibraryId?.startsWith("d115_")) {
+    for (const node of directoryNodes) if (node.coverComicId) driveScope.push(node.coverComicId);
+  }
+  useDrive115Visible(driveScope.join(","), async () => {
+    if (readOnly) await fileList.refreshVisible();
+    else await workList.refreshVisible();
+    if (browseDirectories && browseLibraryId) {
+      const data = await fetchLibraryDirectories(browseLibraryId, directory, { page: directoryPage, view: catalogView });
+      setDirectoryNodes(previous => previous === directoryNodes ? data.directories : previous);
+    }
   });
+  const { total: apiTotal, totalPages, page: actualPage, error: listError, fetching: listFetching } = readOnly ? fileList : workList;
+  const fetching = waitingDirectory || listFetching;
+  const [firstLoad, setFirstLoad] = useState(true);
+  useEffect(() => { if (!fetching) setFirstLoad(false); }, [fetching]);
+  const loading = firstLoad && fetching;
+  const emptyLibrary = !readOnly && !fetching && !listError && apiTotal === 0 && !debouncedSearch.trim() && !selectedTags.length && !favoritesOnly &&
+    !selectedCategory && !readingStatusFilter && !uncategorized && !untagged && !browseDirectories;
+  const [picking, setPicking] = useState(false);
+  const pickRequest = useRef(0);
+  const [randomWork, setRandomWork] = useState<Work | null>(null);
+  useEffect(() => {
+    setRandomWork(null);
+    setPanel(current => current === "random" ? null : current);
+    return () => { pickRequest.current++; };
+  }, [searchQuery, selectedTags, favoritesOnly, selectedCategory, readingStatusFilter, uncategorized,
+    untagged, selectedLibraryIds, browseDirectories, directory, mode]);
 
-  const onlyLibraryId =
-    accessibleLibraries.length === 1 ? accessibleLibraries[0].id : null;
-  const browseLibraryId =
-    selectedLibraryIds.length === 1 ? selectedLibraryIds[0] : onlyLibraryId;
-  const canBrowseDirectories = browseLibraryId !== null;
+  const pickRandom = async () => {
+    if (picking) return;
+    const request = ++pickRequest.current;
+    setPanel("random");
+    setPicking(true);
+    try {
+      const { works } = await fetchWorks({ ...shelfQuery, page: 1, pageSize: 1, sortBy: "random", excludeWorkId: randomWork?.id });
+      if (request !== pickRequest.current) return;
+      if (!works[0]) {
+        if (randomWork) toast.warning(locale === "zh" ? "没有其他匹配的作品" : "No other matching books");
+        else toast.warning(locale === "zh" ? "当前筛选下没有作品" : "No matching books");
+        return;
+      }
+      setRandomWork(works[0]);
+    } catch {
+      if (request === pickRequest.current) toast.error(locale === "zh" ? "随机选书失败，请重试" : "Could not pick a book. Try again.");
+    } finally {
+      setPicking(false);
+    }
+  };
+  const openRandomWork = () => {
+    if (randomWork) router.push(buildWorkDetailPath(randomWork.id));
+  };
 
   useEffect(() => {
+    setDirectoryError(false);
+    setDirectoryNodes([]);
+    setDirectoryCrumbs([]);
+    setDirectoryTotal(0);
+    setDirectoryTotalPages(1);
     if (!browseDirectories || !browseLibraryId) {
-      setDirectoryNodes([]);
-      setDirectoryCrumbs([]);
-      setDirectoryTotal(0);
-      setDirectoryTotalPages(1);
+      setListedKey("");
+      setDirectoriesLoading(false);
       return;
     }
     let cancelled = false;
     setDirectoriesLoading(true);
-    fetchLibraryDirectories(browseLibraryId, directory, { page: directoryPage })
-      .then((data) => {
+    fetchLibraryDirectories(browseLibraryId, directory, { page: directoryPage, view: catalogView })
+      .then(data => {
         if (cancelled) return;
+        const resolved = resolvedDirectory(directory, data);
+        if (resolved.changed) {
+          setDirectory(resolved.directory);
+          setCurrentPage(1);
+          setFocus("");
+        }
+        setDirectoryPage(resolved.page);
         setDirectoryCrumbs(data.breadcrumbs || []);
         setDirectoryTotal(data.total || 0);
         setDirectoryTotalPages(data.totalPages || 1);
-        setDirectoryNodes((prev) =>
-          directoryPage > 1 ? [...prev, ...(data.directories || [])] : (data.directories || [])
-        );
+        setDirectoryNodes(data.directories || []);
+        setListedKey(listingKey);
       })
       .catch(() => {
         if (cancelled) return;
-        if (directoryPage === 1) {
-          setDirectoryNodes([]);
-          setDirectoryCrumbs([]);
-          setDirectoryTotal(0);
-        }
+        setListedKey(listingKey);
+        setDirectoryError(true);
       })
-      .finally(() => {
-        if (!cancelled) setDirectoriesLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [browseDirectories, browseLibraryId, directory, directoryPage]);
-
-  useEffect(() => {
-    if (browseDirectories) safeSetCurrentPage(1);
-  }, [directory, browseDirectories, safeSetCurrentPage]);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (browseDirectories && directory) params.set("dir", directory);
-    else params.delete("dir");
-    const query = params.toString();
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`
-    );
-  }, [browseDirectories, directory]);
+      .finally(() => { if (!cancelled) setDirectoriesLoading(false); });
+    return () => { cancelled = true; };
+  }, [browseDirectories, browseLibraryId, directory, directoryPage, catalogView, listingKey]);
 
   // 只显示有内容的分类（count > 0）
   const effectiveCategories = categories.filter(c => c.count > 0);
 
   const activePage = currentPage;
-  const setActivePage = setCurrentPage;
+  const setActivePage = (page: number | ((previous: number) => number)) => {
+    setFocus("");
+    setCurrentPage(page);
+  };
 
-  // Reset to page 1 when filters change（使用受保护的 setter，在挂载保护期内不会重置页码）
-  const filterKeyRef = useRef(
-    JSON.stringify([debouncedSearch, selectedTags, favoritesOnly, selectedCategory, sortBy, sortOrder, readingStatusFilter, uncategorized, untagged, selectedLibraryIds])
-  );
+  // 切库与切换模式在同一次更新中恢复位置，不属于筛选变更。
+  const filterKey = JSON.stringify([searchQuery, selectedTags, favoritesOnly, selectedCategory, sortBy, sortOrder, readingStatusFilter, uncategorized, untagged]);
+  const filterKeyRef = useRef(filterKey);
   useEffect(() => {
-    const newKey = JSON.stringify([debouncedSearch, selectedTags, favoritesOnly, selectedCategory, sortBy, sortOrder, readingStatusFilter, uncategorized, untagged, selectedLibraryIds]);
-    if (filterKeyRef.current === newKey) return; // 值没变，不重置
-    filterKeyRef.current = newKey;
-    safeSetCurrentPage(1);
-  }, [debouncedSearch, selectedTags, favoritesOnly, selectedCategory, sortBy, sortOrder, readingStatusFilter, uncategorized, untagged, selectedLibraryIds, safeSetCurrentPage]);
+    if (filterKeyRef.current === filterKey) return;
+    filterKeyRef.current = filterKey;
+    setFocus("");
+    setCurrentPage(1);
+  }, [filterKey]);
 
   // Use real comics if API has been initialized (even if current page is empty due to filters)
   const useRealData = apiTotal > 0 || apiWorks.length > 0 || initializedRef.current;
@@ -541,25 +582,35 @@ export default function BooksPage() {
         .filter((work): work is Work => Boolean(work)),
     [workById],
   );
+  const toggleWorkFavorite = useCallback(async (id: string) => {
+    const work = workById.get(id);
+    if (!work) return;
+    try {
+      await batchWorkOperation(work.isFavorite ? "unfavorite" : "favorite", [work], { isFavorite: !work.isFavorite });
+      await refetch();
+    } catch {
+      toast.error(t.contextMenu?.favoriteFailed || "收藏操作失败");
+    }
+  }, [refetch, t, toast, workById]);
   const selectedWorksForDelete = useMemo(() => worksFor(selectedIds), [selectedIds, worksFor]);
   const deleteFileCount = useMemo(() => {
     const comicIds = new Set<string>();
     selectedWorksForDelete.forEach((work) => {
-      work.units.forEach((unit) => comicIds.add(unit.comicId));
+      work.units.flatMap(getUnitEditions).forEach((unit) => comicIds.add(unit.comicId));
     });
     return comicIds.size;
   }, [selectedWorksForDelete]);
   const deleteDirectoryCount = useMemo(() => {
     const directories = new Set<string>();
     selectedWorksForDelete.forEach((work) => {
-      work.units.forEach((unit) => directories.add(unitDirectory(unit.relativePath)));
+      work.units.flatMap(getUnitEditions).forEach((unit) => directories.add(unitDirectory(unit.relativePath)));
     });
     return directories.size;
   }, [selectedWorksForDelete]);
   const deleteSpansDirectories = useMemo(
     () => selectedWorksForDelete.some((work) => {
       const directories = new Set<string>();
-      work.units.forEach((unit) => directories.add(unitDirectory(unit.relativePath)));
+      work.units.flatMap(getUnitEditions).forEach((unit) => directories.add(unitDirectory(unit.relativePath)));
       return directories.size > 1;
     }),
     [selectedWorksForDelete],
@@ -567,6 +618,7 @@ export default function BooksPage() {
 
   // Extract all unique tags — fetch from API once on mount (not on every apiComics change)
   const [allTags, setAllTags] = useState<string[]>([]);
+  const [tagsLoaded, setTagsLoaded] = useState(false);
   const fetchTags = useCallback(() => {
     fetch(apiPath("/api/tags"))
       .then((r) => r.json())
@@ -574,6 +626,7 @@ export default function BooksPage() {
         const tags = Array.isArray(data) ? data : data.tags;
         if (Array.isArray(tags)) {
           setAllTags(tags.map((t: { name: string }) => t.name).sort());
+          setTagsLoaded(true);
         }
       })
       .catch(() => {});
@@ -581,6 +634,14 @@ export default function BooksPage() {
   useEffect(() => {
     fetchTags();
   }, [fetchTags]);
+
+  useEffect(() => {
+    const refresh = () => { fetchTags(); void refetchCategories(); void refetch(); };
+    const onStorage = (event: StorageEvent) => { if (event.key === "nowen-tags-updated") refresh(); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("storage", onStorage);
+    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("storage", onStorage); };
+  }, [fetchTags, refetch, refetchCategories]);
 
   // Filter comics (server-side filtering is primary)
   const filteredComics = useMemo(() => {
@@ -591,31 +652,32 @@ export default function BooksPage() {
   // 离开页面时保存滚动位置
   useEffect(() => {
     const handleBeforeUnload = () => {
-      sessionStorage.setItem("homeScrollY", String(window.scrollY));
+      sessionStorage.setItem(`${positionKey}:scroll`, String(window.scrollY));
     };
     // 使用 visibilitychange 和 beforeunload 双重保存
     const handleVisibility = () => {
       if (document.visibilityState === "hidden") {
-        sessionStorage.setItem("homeScrollY", String(window.scrollY));
+        sessionStorage.setItem(`${positionKey}:scroll`, String(window.scrollY));
       }
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       // 组件卸载时保存（SPA 内部导航）
-      sessionStorage.setItem("homeScrollY", String(window.scrollY));
+      sessionStorage.setItem(`${positionKey}:scroll`, String(window.scrollY));
       window.removeEventListener("beforeunload", handleBeforeUnload);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, []);
+  }, [positionKey]);
 
   // 数据加载完成后恢复滚动位置（仅首次加载时恢复一次）
   const scrollRestoredRef = useRef(false);
   useEffect(() => {
     if (scrollRestoredRef.current) return;
+    if (focus || fresh) { scrollRestoredRef.current = true; return; }
     if (loading || fetching) return;
     // 数据已加载完成，尝试恢复滚动位置
-    const savedY = sessionStorage.getItem("homeScrollY");
+    const savedY = sessionStorage.getItem(`${positionKey}:scroll`);
     if (savedY) {
       const y = parseInt(savedY, 10);
       if (!isNaN(y) && y > 0) {
@@ -636,12 +698,24 @@ export default function BooksPage() {
   const effectiveTotalPages = Math.max(1, totalPages);
 
   useEffect(() => {
-    if (!loading && !fetching && !pageResetGuardRef.current && currentPage > effectiveTotalPages) {
-      setCurrentPage(effectiveTotalPages);
-    }
-  }, [currentPage, effectiveTotalPages, loading, fetching]);
+    if (!ready || fetching || listError || searchQuery !== debouncedSearch) return;
+    const page = Math.min(positivePage(actualPage ?? currentPage), effectiveTotalPages);
+    if (page !== currentPage) setCurrentPage(page);
+  }, [currentPage, actualPage, effectiveTotalPages, ready, fetching, listError, searchQuery, debouncedSearch]);
+
+  useEffect(() => {
+    if (!tagsLoaded || selectedTags.length === 0) return;
+    const validNames = new Set(allTags);
+    const remaining = selectedTags.filter(tag => validNames.has(tag));
+    if (remaining.length === selectedTags.length) return;
+    setSelectedTags(remaining);
+    setCurrentPage(1);
+    toast.warning(locale === "zh" ? "已清除不存在的标签筛选" : "Removed unavailable tag filters");
+  }, [allTags, tagsLoaded, selectedTags, locale, toast]);
 
   const handleTagToggle = (tag: string) => {
+    setUntagged(false);
+    setCurrentPage(1);
     setSelectedTags((prev) =>
       prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
     );
@@ -653,52 +727,25 @@ export default function BooksPage() {
   }, []);
 
   // 手动扫描文库
+  const refreshShelf = useCallback(async () => {
+    setDirectoryRevision(value => value + 1);
+    await Promise.all([
+      refetch(),
+      fetchAccessibleLibraries().then(setAccessibleLibraries).catch(() => toast.warning("未能更新书库计数，请稍后刷新")),
+    ]);
+  }, [refetch, toast]);
+
   const handleScanLibrary = useCallback(async () => {
     setScanningLibrary(true);
     try {
-      await fetch(apiPath("/api/sync"), { method: "POST" });
-      // 等待一小段时间让后端完成扫描
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      await refetch();
-    } catch {
-      // 扫描失败不影响体验
+      toast.success(await scanBookshelf());
+    } catch (reason) {
+      toast.error(typeof reason === "object" && reason && "message" in reason ? String(reason.message) : "书库扫描未完成");
     } finally {
+      await refreshShelf();
       setScanningLibrary(false);
     }
-  }, [refetch]);
-
-  const handleFileChange = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = e.target.files;
-      if (!files || files.length === 0) return;
-
-      setUploading(true);
-      try {
-        const libId = selectedLibraryId || undefined;
-        const result = await uploadComics(files, undefined, libId);
-        if (result.success) {
-          // 触发后端扫描，确保新文件入库
-          try {
-            await fetch(apiPath("/api/sync"), { method: "POST" });
-          } catch {
-            // 扫描失败不影响提示
-          }
-          await refetch();
-          toast.success(
-            `${t.home.uploadSuccess || "上传成功"}: ${result.successCount}/${result.totalCount}`
-          );
-        } else {
-          toast.error(result.message || t.home.uploadFailed);
-        }
-      } catch {
-        toast.error(t.home.uploadFailed);
-      } finally {
-        setUploading(false);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-      }
-    },
-    [refetch, toast, t, selectedLibraryId]
-  );
+  }, [refreshShelf, toast]);
 
   // Batch selection handlers
   const toggleSelect = useCallback((id: string) => {
@@ -726,28 +773,19 @@ export default function BooksPage() {
   }, []);
 
   const handleBatchDelete = useCallback(async (deleteFiles?: boolean, confirmExpandedDelete?: boolean) => {
-    const ids = Array.from(selectedIds);
-    // 先播放删除动画
-    setRemovingIds(new Set(ids));
-    // 等动画播完后再真正删除
-    setTimeout(async () => {
-      try {
-        const result = await batchWorkOperation("delete", worksFor(ids), deleteFiles ? {
-          deleteFiles: true,
-          confirmExpandedDelete: Boolean(confirmExpandedDelete),
-        } : {});
-        if (deleteFiles && Array.isArray(result.fileErrors) && result.fileErrors.length > 0) {
-          toast.error(`记录已移除，但 ${result.fileErrors.length} 个文件删除失败`);
-        }
-        setRemovingIds(new Set());
-        exitBatchMode();
-        await refetch();
-      } catch (reason) {
-        setRemovingIds(new Set());
-        toast.error(reason instanceof Error ? reason.message : "删除失败");
-      }
-    }, 400);
-  }, [selectedIds, exitBatchMode, refetch, worksFor, toast]);
+    const targets = worksFor(selectedIds);
+    exitBatchMode();
+    try {
+      await batchWorkOperation("delete", targets, deleteFiles ? {
+        deleteFiles: true,
+        confirmExpandedDelete: Boolean(confirmExpandedDelete),
+      } : {});
+    } catch (reason) {
+      toast.error(typeof reason === "object" && reason && "message" in reason ? String(reason.message) : "删除失败");
+    } finally {
+      await refreshShelf();
+    }
+  }, [selectedIds, exitBatchMode, refreshShelf, worksFor, toast]);
 
   const handleBatchFavorite = useCallback(async () => {
     await batchWorkOperation("favorite", worksFor(selectedIds), { isFavorite: true });
@@ -961,75 +999,121 @@ export default function BooksPage() {
     await refetch();
   }, [dragId, dragOverId, sortedComics, refetch, workById]);
 
+  const zh = locale === "zh";
+  const viewOptions = [
+    { value: "grid", label: readOnly ? (zh ? "网格" : "Grid") : (zh ? "立体" : "3D"),
+      icon: readOnly ? <ShelfIcon name="grid" /> : <Layers className="shelf-icon" aria-hidden="true" /> },
+    { value: "flat", label: zh ? "平面" : "Flat", icon: <ShelfIcon name="grid" /> },
+    { value: "list", label: zh ? "列表" : "List", icon: <ShelfIcon name="list" /> },
+  ] as const;
+  const statuses = [
+    { value: "", label: t.home.allStatuses },
+    { value: "unread", label: t.dashboard.unread },
+    { value: "reading", label: zh ? "阅读中" : t.home.statusReading },
+    { value: "finished", label: t.home.statusFinished },
+  ];
+  const sorts = [
+    { value: "title", label: t.home.sortByTitle, short: zh ? "标题" : "Title" },
+    { value: "addedAt", label: t.home.sortByAdded, short: zh ? "添加" : "Added" },
+    { value: "lastReadAt", label: zh ? "按最近阅读" : t.home.sortByLastRead, short: zh ? "最近" : "Recent" },
+    ...readOnly ? [] : [
+      { value: "rating", label: t.home.sortByRating, short: zh ? "评分" : "Rating" },
+      { value: "custom", label: zh ? "按自定义" : t.home.sortByCustom, short: zh ? "自定" : "Custom" },
+    ],
+  ];
+  const statusLabel = statuses.find(s => s.value === readingStatusFilter)!.label;
+  const sort = sorts.find(s => s.value === effectiveSort) ?? sorts[0];
+  const direction = sortOrder === "asc" ? `${t.home.ascending} → ${t.home.descending}` : `${t.home.descending} → ${t.home.ascending}`;
+  const randomLabel = zh ? "随机一本" : t.dashboard.randomPick;
+  const manageLabel = zh ? "管理" : "Manage";
+  const visibilityLabel = zh ? "管理显示的书库" : "Manage visible libraries";
+  const multiLabel = multiMode ? (zh ? "完成书库多选" : "Finish selecting libraries") : (zh ? "多选书库" : "Select multiple libraries");
+  const folderLabel = zh ? "目录" : "Folders";
+  const filterLabel = zh ? "筛选" : "Filters";
+  const filterCount = Number(!!selectedCategory || uncategorized) + Number(untagged) + selectedTags.length;
+  const activeFilters: { label: string; remove: () => void }[] = [];
+  if (searchQuery) activeFilters.push({ label: `${zh ? "搜索：" : "Search: "}${searchQuery}`, remove: () => setSearchQuery("") });
+  if (!readOnly) {
+    if (selectedCategory) activeFilters.push({
+      label: selectedCategory === "uncategorized" ? t.categoryFilter.uncategorized : categories.find(c => c.slug === selectedCategory)?.name || selectedCategory,
+      remove: () => setSelectedCategory(null),
+    });
+    if (uncategorized) activeFilters.push({ label: t.categoryFilter.uncategorized, remove: () => setUncategorized(false) });
+    if (untagged) activeFilters.push({ label: locale === "zh" ? "无标签" : "Untagged", remove: () => setUntagged(false) });
+    for (const tag of selectedTags) activeFilters.push({ label: `#${tag}`, remove: () => handleTagToggle(tag) });
+  }
+  const clearFilters = () => {
+    setSearchQuery("");
+    if (!readOnly) {
+      setFavoritesOnly(false);
+      setReadingStatusFilter("");
+      setUncategorized(false);
+      setUntagged(false);
+      setSelectedCategory(null);
+      setSelectedTags([]);
+    }
+    setPanel(null);
+  };
+
+  const canChooseLibraries = accessibleLibraries.length > 1;
+  const libraryActions = canChooseLibraries && <>
+    {(visibleLibraries.length > 1 || multiMode) && (
+      <button type="button" aria-pressed={multiMode} title={multiLabel} aria-label={multiLabel}
+        onClick={() => { setMultiMode(!multiMode); if (multiMode || panel !== "manage") setPanel(null); }}>
+        <ShelfIcon name={multiMode ? "check" : "multi"} />
+        <span>{multiMode ? (zh ? "完成" : "Done") : (zh ? "多选" : "Multi-select")}</span>
+      </button>
+    )}
+    <button type="button" {...trigger("visibility")} title={visibilityLabel} aria-label={visibilityLabel}>
+      <ShelfIcon name="show" /><span>{zh ? "管理显示" : "Visibility"}</span>
+    </button>
+  </>;
+  const showPanel = panel === "random" ? picking || !!randomWork : !!panel;
+  const batchControls = !readOnly && hasManageableLibrary && <>
+    <button type="button" aria-pressed={batchMode} onClick={() => {
+      if (batchMode) exitBatchMode(); else setBatchMode(true);
+      setPanel(null);
+    }}>
+      <ShelfIcon name="multi" />{batchMode ? t.navbar.exitBatch : zh ? "批量管理" : t.navbar.batch}
+    </button>
+    {batchMode && (
+      <button type="button" onClick={handleSelectAll} aria-pressed={selectedIds.size === sortedComics.length && sortedComics.length > 0}>
+        <CheckCheck size={20} />{t.navbar.selectAll} · {selectedIds.size}
+      </button>
+    )}
+  </>;
+
   return (
     <div className="min-h-screen overflow-x-clip" style={{ background: "var(--theme-background)" }}>
 
       <Navbar
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        onUpload={hasManageableLibrary ? handleUpload : undefined}
-        uploading={uploading}
-        aiSearchMode={aiSearchMode}
-        onAiSearchModeChange={aiConfigured ? setAiSearchMode : undefined}
-        onScanLibrary={handleScanLibrary}
+        onUpload={canUpload ? handleUpload : undefined}
+        uploading={uploadDialogOpen}
+        aiSearchMode={!readOnly && aiSearchMode}
+        onAiSearchModeChange={!readOnly && aiConfigured ? setAiSearchMode : undefined}
+        onScanLibrary={readOnly || !localTargets.length ? undefined : handleScanLibrary}
         scanning={scanningLibrary}
       />
 
       {/* Main Content */}
-      <div className={`mx-auto w-full max-w-[2200px] px-6 sm:px-8 lg:px-10 2xl:px-14 pt-[var(--shell-topbar-height)] transition-[padding] duration-300 ease-out ${batchMode ? "pb-32" : "pb-20 sm:pb-12"}`}>
-      <main className="min-w-0 space-y-4 pt-3 sm:pt-4">
-        {/* Data Source Indicator — 空库提示 */}
-        {!loading && !browseDirectories && displayComics.length === 0 && apiTotal === 0 && !debouncedSearch && selectedTags.length === 0 && !favoritesOnly && !selectedCategory && selectedLibraryIds.length === 0 && (
-          <div className="mb-4 flex items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-4 py-3">
-            <span className="text-sm text-amber-400">
-              {t.home.mockDataNotice}{" "}
-              <code className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs">.zip</code>{" / "}
-              <code className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs">.cbz</code>{" / "}
-              <code className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs">.epub</code>{" / "}
-              <code className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs">.txt</code>{" "}
-              {t.home.mockDataNotice2}{" "}
-              <code className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-xs">
-                comics/
-              </code>{" "}
-              {t.home.mockDataNotice3}
-            </span>
-          </div>
+      <div className={`mx-auto w-full max-w-[2200px] px-3 sm:px-6 lg:px-8 2xl:px-12 pt-[var(--shell-topbar-height)] ${batchMode ? "pb-32" : "pb-24 sm:pb-12"}`}>
+      <main className="library-shelf min-w-0 pt-2 sm:pt-5">
+        {!loading && emptyLibrary && displayComics.length === 0 && selectedLibraryIds.length === 0 && (
+          <p className="mb-3 text-sm text-muted">
+            {t.home.mockDataNotice} .zip / .cbz / .epub / .txt {t.home.mockDataNotice2} comics/ {t.home.mockDataNotice3}
+          </p>
         )}
 
-        {/* Loading — 骨架屏 */}
         {loading && (
-          <div className="space-y-6">
-            <section className="home-hero dashboard-glass rounded-2xl p-4 sm:p-6">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-                <div className="min-w-0">
-                  <div className="skeleton-shimmer mb-2 h-6 w-40 rounded" />
-                  <div className="skeleton-shimmer h-4 w-64 max-w-full rounded" />
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <div className="skeleton-shimmer h-9 w-20 rounded-lg" />
-                  <div className="skeleton-shimmer h-9 w-20 rounded-lg" />
-                </div>
-              </div>
-            </section>
-
-            {/* 骨架：Tab 栏 */}
-            <div className="flex items-center gap-2">
-              {[1, 2, 3].map((i) => (
-                <div key={i} className="skeleton-shimmer h-8 w-16 rounded-lg" />
-              ))}
-            </div>
-            {/* 骨架：漫画网格 */}
-            <div className="grid grid-cols-2 gap-2.5 sm:gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 2xl:grid-cols-9">
-              {Array.from({ length: 12 }).map((_, i) => (
-                <div key={i} className="overflow-hidden rounded-xl bg-card">
-                  <div className="skeleton-shimmer aspect-[5/7] w-full" />
-                  <div className="space-y-2 p-3">
-                    <div className="skeleton-shimmer h-4 w-3/4 rounded" />
-                    <div className="flex gap-1.5">
-                      <div className="skeleton-shimmer h-4 w-12 rounded-md" />
-                      <div className="skeleton-shimmer h-4 w-10 rounded-md" />
-                    </div>
-                  </div>
+          <div role="status" aria-label="加载中">
+            <div className="my-6 h-6 w-40 rounded bg-card" />
+            <div className={cardsClass} data-flat={viewMode === "flat" ? "" : undefined} aria-hidden>
+              {Array.from({ length: 12 }, (_, i) => (
+                <div key={i} className={`library-book-card ${viewMode === "list" ? "library-book-row" : ""}`}>
+                  <div className="library-book-cover bg-card" />
+                  <div className="mt-2 h-4 w-2/3 rounded bg-card" />
                 </div>
               ))}
             </div>
@@ -1038,298 +1122,224 @@ export default function BooksPage() {
 
         {!loading && (
           <>
-            {/* 书库筛选 + 视图切换 */}
-            <div className="flex items-center justify-between gap-1 sm:gap-1.5 mb-4">
-              <div className="flex items-center gap-1 sm:gap-1.5">
-                {/* Library Tabs — accessible library filter */}
-                {visibleLibraries.length > 0 && (
-                  <LibraryTabsBar
-                    libraries={visibleLibraries}
-                    selectedIds={selectedLibraryIds}
-                    onChange={handleLibraryTabsChange}
-                    hiddenIds={hiddenLibraryIds}
-                    onToggleVisible={handleToggleLibraryVisible}
-                    onShowAll={handleShowAllLibraries}
-                    allLibraries={accessibleLibraries}
-                  />
-                )}
+            <div className="library-index" lang={zh ? "zh-CN" : "en"}>
+            <section className="shelf-stage" aria-label={zh ? "书库" : "Library"}
+              onKeyDown={event => { if (event.key === "Escape" && panel) closePanel(); }}>
+              {accessibleLibraries.length > 0 && (
+                <LibraryTabsBar locale={locale} files={mode === "files"} libraries={accessibleLibraries}
+                  selectedIds={selectedLibraryIds} hiddenIds={hiddenLibraryIds} multiMode={multiMode}
+                  onChange={ids => { setPanel(null); changeShelf(ids); }}>
+                  {libraryActions}
+                </LibraryTabsBar>
+              )}
+              <div className={accessibleLibraries.length ? "sr-only" : "shelf-summary"} role="status" aria-live="polite">
+                {accessibleLibraries.filter(lib => !canChooseLibraries || selectedLibraryIds.includes(lib.id)).map(lib => lib.name).join(zh ? "、" : ", ") || t.common.all}
+                {` · ${apiTotal.toLocaleString(zh ? "zh-CN" : "en-US")} ${zh ? mode === "files" ? "个文件" : "部作品" : mode}`}
               </div>
-
-              {/* View Toggle — 在此处始终可见 */}
-              <div className="flex items-center rounded-lg border border-border/60 bg-card/50 p-0.5">
-                <button
-                  onClick={() => setViewMode("grid")}
-                  className={`flex h-7 w-7 items-center justify-center rounded-md transition-all duration-200 ${
-                    viewMode === "grid"
-                      ? "bg-accent text-white shadow-sm"
-                      : "text-muted hover:text-foreground"
-                  }`}
-                >
-                  <LayoutGrid className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  onClick={() => setViewMode("list")}
-                  className={`flex h-7 w-7 items-center justify-center rounded-md transition-all duration-200 ${
-                    viewMode === "list"
-                      ? "bg-accent text-white shadow-sm"
-                      : "text-muted hover:text-foreground"
-                  }`}
-                >
-                  <List className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Library Control Console */}
-            <section className="rounded-xl dashboard-glass px-3 py-2 sm:px-4 sm:py-2.5 space-y-1.5">
-            {/* Stats + actions | filters + sort */}
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-              {/* Left — library stats and actions */}
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-                {!browseDirectories && (
-                  <StatsBar
-                    totalComics={apiTotal}
-                    filteredCount={apiTotal}
-                  />
-                )}
-
-                <button
-                  onClick={() => setShowDuplicates(true)}
-                  className="flex h-8 items-center gap-1.5 rounded-lg bg-card px-2.5 text-xs font-medium text-muted transition-colors hover:text-foreground"
-                  title={t.duplicates.detect}
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{t.duplicates.detect}</span>
-                </button>
-
-                {hasManageableLibrary && (
-                <button
-                  onClick={() => {
-                    if (batchMode) exitBatchMode();
-                    else setBatchMode(true);
-                  }}
-                  className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                    batchMode
-                      ? "motion-button bg-accent text-white shadow-sm shadow-accent/25"
-                      : "bg-card text-muted hover:text-foreground"
-                  }`}
-                  title={t.navbar.batch}
-                >
-                  <CheckSquare className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{batchMode ? t.navbar.exitBatch : t.navbar.batch}</span>
-                </button>
-                )}
-
-                {batchMode && (
-                  <button
-                    onClick={handleSelectAll}
-                    className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                      selectedIds.size === sortedComics.length && sortedComics.length > 0
-                        ? "bg-accent/20 text-accent"
-                        : "bg-card text-muted hover:text-foreground"
-                    }`}
-                    title={t.navbar.selectAll}
-                  >
-                    <CheckCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{t.navbar.selectAll}</span>
-                  </button>
-                )}
-
-                <button
-                  onClick={() => setFavoritesOnly(!favoritesOnly)}
-                  className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                    favoritesOnly
-                      ? "bg-rose-500/20 text-rose-400"
-                      : "bg-card text-muted hover:text-foreground"
-                  }`}
-                >
-                  <span>{favoritesOnly ? "♥" : "♡"}</span>
-                  <span className="hidden sm:inline">{t.home.favorites}</span>
-                </button>
-              </div>
-
-              {/* Right — status / sort / directory */}
-              <div className="w-full sm:w-auto overflow-x-auto scrollbar-hide" style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}>
-                <div className="flex items-center gap-1.5 sm:gap-2 min-w-max">
-                  <button
-                    type="button"
-                    onClick={() => setShowTagFilter((value) => !value)}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                      showTagFilter
-                        ? "bg-accent/15 text-accent"
-                        : "bg-card text-muted hover:text-foreground"
-                    }`}
-                  >
-                    <Tag className="h-3.5 w-3.5" />
-                    标签
-                    <span className="opacity-60">{allTags.length}</span>
-                  </button>
-
-                  <ToolbarSelect
-                    value={readingStatusFilter}
-                    onChange={setReadingStatusFilter}
-                    ariaLabel={t.home.allStatuses}
-                    options={[
-                      { value: "", label: t.home.allStatuses },
-                      { value: "want", label: t.home.statusWant },
-                      { value: "reading", label: t.home.statusReading },
-                      { value: "finished", label: t.home.statusFinished },
-                    ]}
-                  />
-
-                  <button
-                    onClick={() => { setUncategorized(!uncategorized); if (!uncategorized) setSelectedCategory(null); }}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                      uncategorized
-                        ? "bg-orange-500/20 text-orange-400"
-                        : "bg-card text-muted hover:text-foreground"
-                    }`}
-                  >
-                    未分类
-                  </button>
-
-                  <button
-                    onClick={() => { setUntagged(!untagged); if (!untagged) setSelectedTags([]); }}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-all ${
-                      untagged
-                        ? "bg-orange-500/20 text-orange-400"
-                        : "bg-card text-muted hover:text-foreground"
-                    }`}
-                  >
-                    无标签
-                  </button>
-
-                  <ToolbarSelect
-                    value={sortBy}
-                    onChange={setSortBy}
-                    ariaLabel={t.home.sortByTitle}
-                    options={[
-                      { value: "title", label: t.home.sortByTitle },
-                      { value: "addedAt", label: t.home.sortByAdded },
-                      { value: "lastReadAt", label: t.home.sortByLastRead },
-                      { value: "rating", label: t.home.sortByRating },
-                      { value: "custom", label: t.home.sortByCustom },
-                    ]}
-                  />
-
-                  <button
-                    onClick={() =>
-                      setSortOrder((o) => (o === "asc" ? "desc" : "asc"))
-                    }
-                    className="flex h-8 w-8 items-center justify-center rounded-lg bg-card text-muted transition-colors hover:text-foreground"
-                    title={sortOrder === "asc" ? t.home.ascending : t.home.descending}
-                  >
-                    {sortOrder === "asc" ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      const next = !browseDirectories;
-                      setBrowseDirectories(next);
-                      localStorage.setItem("books:browseDirectories", String(next));
-                      navigateDirectory("");
-                      safeSetCurrentPage(1);
-                    }}
-                    disabled={!canBrowseDirectories}
-                    title={canBrowseDirectories ? "按目录浏览当前书库" : "目录浏览需要先选择一个书库"}
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
-                      browseDirectories
-                        ? "bg-accent/15 text-accent"
-                        : "bg-card text-muted hover:text-foreground"
-                    }`}
-                  >
-                    <Folder className="h-3.5 w-3.5" />
-                    目录
-                  </button>
+              <div className="library-toolbar">
+                <div className="shelf-group">
+                  <div className="shelf-segment library-modes" role="group" aria-label={zh ? "浏览方式" : "Browse by"}>
+                    {(["works", "files"] as const).map(value => (
+                      <button key={value} type="button" aria-pressed={mode === value}
+                        onClick={() => { setPanel(null); changeShelf(selectedLibraryIds, value); }}>
+                        <ShelfIcon name={value} />{value === "works" ? (zh ? "作品" : "Works") : (zh ? "文件" : "Files")}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="shelf-group shelf-facets">
+                    {!readOnly && <>
+                      <button type="button" className="shelf-heart" onClick={() => { setPanel(null); setFavoritesOnly(!favoritesOnly); }}
+                        aria-pressed={favoritesOnly} aria-label={t.home.favorites} title={t.home.favorites}>
+                        <ShelfIcon name="heart" /><span>{t.home.favorites}</span>
+                      </button>
+                      <button type="button" className="shelf-status" data-chosen={!!readingStatusFilter}
+                        {...trigger("status")} title={statusLabel} aria-label={statusLabel}>
+                        <ShelfIcon name="status" /><span>{statusLabel}</span><ShelfIcon name="down" />
+                      </button>
+                      <button type="button" className="shelf-filter" data-chosen={filterCount > 0} {...trigger("filters")}
+                        title={`${t.categoryFilter.label} · ${t.tagFilter.label} (${allTags.length})`}
+                        aria-label={filterCount ? `${filterLabel} (${filterCount})` : filterLabel}>
+                        <ShelfIcon name="filter" /><span>{filterLabel}</span>{filterCount > 0 && <b>{filterCount}</b>}
+                      </button>
+                    </>}
+                    <button type="button" className="shelf-folders" title={folderLabel} aria-label={folderLabel}
+                      disabled={!canBrowseDirectories && !accessibleLibraries.length}
+                      {...trigger("directories")} aria-pressed={browseDirectories}
+                      onClick={event => {
+                        if (browseDirectories) setPanel(null);
+                        else trigger("directories").onClick(event);
+                        if (canBrowseDirectories) {
+                          setBrowseDirectories(!browseDirectories);
+                          navigateDirectory("");
+                        }
+                      }}>
+                      <ShelfIcon name="folder" /><span>{folderLabel}</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="shelf-group">
+                  <div className="shelf-group shelf-aux">
+                    {!readOnly && (
+                      <button type="button" className="shelf-random" disabled={picking || searchQuery !== debouncedSearch}
+                        onClick={event => { panelTrigger.current = event.currentTarget; void pickRandom(); }}
+                        aria-expanded={panel === "random" && showPanel} aria-label={randomLabel} title={randomLabel}>
+                        {picking ? <Loader2 size={20} className="animate-spin" /> : <ShelfIcon name="dice" />}<span>{randomLabel}</span>
+                      </button>
+                    )}
+                    {(!readOnly || canChooseLibraries) && (
+                      <button type="button" className={readOnly ? "shelf-manage shelf-compact" : "shelf-manage"}
+                        {...trigger("manage")} title={manageLabel} aria-label={manageLabel}>
+                        <ShelfIcon name="more" /><span>{manageLabel}</span><ShelfIcon name="down" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="shelf-group shelf-order">
+                    <div className="library-sort">
+                      <button type="button" {...trigger("sort")} title={sort.label} aria-label={sort.label}>
+                        <span>{sort.label}</span><span>{sort.short}</span><ShelfIcon name="down" />
+                      </button>
+                      <button type="button" aria-label={direction} title={direction}
+                        onClick={() => { setPanel(null); setSortOrder(o => o === "asc" ? "desc" : "asc"); }}>
+                        <ShelfIcon name={sortOrder === "asc" ? "asc" : "desc"} />
+                      </button>
+                    </div>
+                    <div className="shelf-segment library-view-switch" role="group" aria-label={zh ? "书架视图" : "Shelf view"}>
+                      {viewOptions.map(({ value, label, icon }) => {
+                        if (readOnly && value === "flat") return null;
+                        return <button type="button" key={value} onClick={() => changeView(value)}
+                          title={label} aria-pressed={viewMode === value}>
+                          {icon}{label}
+                        </button>;
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {/* Category Filter */}
-            {effectiveCategories.length > 0 && (
-              <div className="mt-1.5">
-                <CategoryFilter
-                  categories={effectiveCategories}
-                  selectedCategory={selectedCategory}
-                  onCategorySelect={setSelectedCategory}
-                />
-              </div>
-            )}
-
-            {/* Tag Filter */}
-            {showTagFilter && (
-            <div className="mt-1.5">
-              <TagFilter
-                allTags={allTags}
-                selectedTags={selectedTags}
-                onTagToggle={handleTagToggle}
-                onClearAll={() => setSelectedTags([])}
-                onTagsTranslated={() => {
-                  refetch();
-                  // Refresh global tags after translation
-                  fetchTags();
-                }}
-              />
-            </div>
-            )}
-
-              {/* Clear filters — visible when any filter is active */}
-              {(favoritesOnly || readingStatusFilter || uncategorized || untagged || selectedCategory || selectedTags.length > 0 || selectedLibraryIds.length > 0) && (
-                <div className="flex items-center">
-                  <button
-                    onClick={() => {
-                      setFavoritesOnly(false);
-                      setReadingStatusFilter("");
-                      setUncategorized(false);
-                      setUntagged(false);
-                      setSelectedCategory(null);
-                      setSelectedTags([]);
-                      setSelectedLibraryIds([]);
-                    }}
-                    className="motion-button flex h-8 items-center gap-1.5 rounded-lg border border-border/40 px-3 text-xs font-medium text-muted transition-colors hover:text-foreground hover:border-border"
-                  >
-                    ✖ {t.dataExport?.clearFilters || "清除筛选"}
+              {(activeFilters.length > 0 || (!readOnly && (favoritesOnly || readingStatusFilter))) && (
+                <div className="library-active" role="group" aria-label={zh ? "附加筛选" : "Additional filters"}>
+                  {activeFilters.map(({ label, remove }, index) => (
+                    <button type="button" key={`${label}:${index}`} onClick={() => { setPanel(null); remove(); }} title={label}
+                      aria-label={`${zh ? "移除" : "Remove"} ${label}`}>
+                      <span>{label}</span><ShelfIcon name="close" />
+                    </button>
+                  ))}
+                  <button type="button" onClick={clearFilters}><ShelfIcon name="reset" />{zh ? "清除筛选" : t.dataExport.clearFilters}</button>
+                </div>
+              )}
+              {showPanel && (
+                <div id="shelf-options" className={panel === "filters" ? "shelf-menu shelf-filter-panel" : "shelf-menu"}
+                  role="group" aria-label={panel === "filters" ? filterLabel : zh ? "操作选项" : "Options"}>
+                  {(panel === "sort" || (panel === "status" && !readOnly)) && <>
+                    <strong>{panel === "sort" ? (zh ? "排序方式" : "Sort by") : (zh ? "阅读状态" : "Reading status")}</strong>
+                    {(panel === "sort" ? sorts : statuses).map(({ value, label }) => {
+                      const active = value === (panel === "sort" ? effectiveSort : readingStatusFilter);
+                      return <button key={value} type="button" aria-pressed={active} onClick={() => {
+                        if (panel === "sort") setSortBy(value); else setReadingStatusFilter(value);
+                        closePanel();
+                      }}>{active && <ShelfIcon name="check" />}{label}</button>;
+                    })}
+                  </>}
+                  {panel === "visibility" && <>
+                    <strong>{zh ? "显示书库" : "Visible libraries"}</strong>
+                    {accessibleLibraries.map(lib => {
+                      const hidden = hiddenLibraryIds.includes(lib.id);
+                      return <button key={lib.id} type="button" aria-pressed={!hidden} onClick={() => handleToggleLibraryVisible(lib.id)}>
+                        <ShelfIcon name={hidden ? "hide" : "show"} />{lib.name}
+                      </button>;
+                    })}
+                    <button type="button" onClick={handleShowAllLibraries}>{zh ? "全部显示" : "Show all"}</button>
+                  </>}
+                  {panel === "directories" && browseLibraryId && <>
+                    <strong>{accessibleLibraries.find(lib => lib.id === browseLibraryId)?.name}</strong>
+                    <button type="button" aria-pressed={!directory} onClick={() => navigateDirectory("")}>
+                      <ShelfIcon name="folder" />{zh ? "根目录" : "Root"}
+                    </button>
+                    {waitingDirectory ? <Loader2 size={20} className="animate-spin" /> : <>
+                      {directory && <strong>{directoryCrumbs[directoryCrumbs.length - 1]?.name || directory}</strong>}
+                      {directoryNodes.map(node => (
+                        <button type="button" key={node.path} onClick={() => navigateDirectory(node.path)}>
+                          <ShelfIcon name="folder" />{node.name}
+                        </button>
+                      ))}
+                    </>}
+                  </>}
+                  {panel === "directories" && !browseLibraryId && <>
+                    <strong>{zh ? "选择一个书库查看目录" : "Choose a library to browse folders"}</strong>
+                    {visibleLibraries.map(lib => (
+                      <button type="button" key={lib.id} onClick={() => {
+                        changeShelf([lib.id]);
+                        setBrowseDirectories(true);
+                        navigateDirectory("");
+                      }}><ShelfIcon name="folder" />{lib.name}</button>
+                    ))}
+                    {!visibleLibraries.length && <button type="button" {...trigger("visibility")}>{visibilityLabel}</button>}
+                  </>}
+                  {panel === "manage" && <>
+                    {canChooseLibraries && <div className={readOnly ? "shelf-group" : "shelf-compact"}>{libraryActions}</div>}
+                    {batchControls}
+                    {!readOnly && <button type="button" onClick={() => { closePanel(); setShowDuplicates(true); }}>
+                      <ShelfIcon name="copy" />{zh ? "重复检测" : t.duplicates.detect}
+                    </button>}
+                  </>}
+                  {panel === "random" && !readOnly && <>
+                    <ShelfIcon name="dice" />
+                    {randomWork && <button type="button" className="shelf-choice" onClick={openRandomWork}>{randomWork.title}</button>}
+                    {picking ? <Loader2 size={20} className="animate-spin" /> : (
+                      <button type="button" onClick={pickRandom} disabled={searchQuery !== debouncedSearch}>{zh ? "换一本" : "Pick another"}</button>
+                    )}
+                  </>}
+                  {panel === "filters" && !readOnly && <>
+                    <div className="shelf-categories" role="group" aria-label={t.categoryFilter.label}>
+                      <strong>{t.categoryFilter.label}</strong>
+                      <button type="button" aria-pressed={!selectedCategory && !uncategorized}
+                        onClick={() => { setSelectedCategory(null); setUncategorized(false); }}>{zh ? "全部分类" : "All categories"}</button>
+                      {effectiveCategories.map(category => (
+                        <button type="button" key={category.slug} aria-pressed={selectedCategory === category.slug}
+                          onClick={() => { setSelectedCategory(category.slug); setUncategorized(false); }}>{category.name}</button>
+                      ))}
+                      <button type="button" aria-pressed={uncategorized || selectedCategory === "uncategorized"}
+                        onClick={() => { setUncategorized(true); setSelectedCategory(null); }}>{t.categoryFilter.uncategorized}</button>
+                    </div>
+                    <TagFilter allTags={allTags} selectedTags={selectedTags} untagged={untagged}
+                      onTagToggle={handleTagToggle}
+                      onUntaggedToggle={() => { setUntagged(!untagged); if (!untagged) setSelectedTags([]); }}
+                      onClearAll={() => { setSelectedTags([]); setUntagged(false); }}
+                      onTagsTranslated={() => { refetch(); fetchTags(); }} />
+                  </>}
+                  <button type="button" className="shelf-close" title={t.common.close} aria-label={t.common.close} onClick={closePanel}>
+                    <ShelfIcon name="close" />
                   </button>
                 </div>
               )}
+              {batchMode && !readOnly && panel !== "manage" && <div className="shelf-menu">{batchControls}</div>}
             </section>
+            </div>
 
             {/* AI Semantic Search Results (Phase 4) */}
-            {aiSearchMode && debouncedSearch && (
+            {!readOnly && aiSearchMode && debouncedSearch && (
               <div className="mb-6">
                 <div className="mb-3 flex items-center gap-2">
-                  <Brain className="h-4 w-4 text-purple-400" />
-                  <span className="text-sm font-medium text-purple-400">
+                  <Brain className="h-4 w-4 text-accent" />
+                  <span className="text-sm font-medium text-accent">
                     {t.navbar?.aiSearchTitle || "AI 语义搜索结果"}
                   </span>
-                  {aiSearchLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-purple-400" />}
+                  {aiSearchLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />}
                 </div>
                 {aiSearchResults.length > 0 ? (
                   <div className="space-y-2">
                     {aiSearchResults.map((result) => (
                       <a
                         key={result.comicId}
-                        href={`/work/${result.comicId}`}
-                        className="flex items-center gap-4 rounded-xl border border-purple-500/15 bg-purple-500/5 p-3 transition-all hover:border-purple-500/30 hover:bg-purple-500/10"
+                        href={`${getBasePath()}${buildWorkDetailPath(result.comicId)}`}
+                        className="flex items-baseline gap-3 py-1 hover:text-accent"
                       >
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-purple-500/15">
-                          <span className="text-xs font-bold text-purple-400">{Math.round(result.score)}</span>
+                        <span className="w-8 shrink-0 text-right text-sm font-semibold text-accent">{Math.round(result.score)}</span>
+                        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                          <p className="text-sm font-medium">{result.title}</p>
+                          {result.reason && <p className="mt-1 text-xs text-muted">{result.reason}</p>}
+                          {!!result.matchedOn?.length && <p className="mt-1 text-xs text-muted">{result.matchedOn.slice(0, 3).join(" · ")}</p>}
                         </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-medium text-foreground truncate">{result.title}</p>
-                          {result.reason && (
-                            <p className="mt-0.5 text-xs text-purple-400/70 line-clamp-1">{result.reason}</p>
-                          )}
-                        </div>
-                        {result.matchedOn && result.matchedOn.length > 0 && (
-                          <div className="flex shrink-0 gap-1">
-                            {result.matchedOn.slice(0, 3).map((m) => (
-                              <span key={m} className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[9px] text-purple-400/60">
-                                {m}
-                              </span>
-                            ))}
-                          </div>
-                        )}
                       </a>
                     ))}
                   </div>
@@ -1352,7 +1362,7 @@ export default function BooksPage() {
                   全部
                 </button>
                 {directoryCrumbs.map((crumb) => (
-                  <span key={crumb.path} className="flex items-center gap-1">
+                  <span key={crumb.path} className="flex min-w-0 max-w-full items-center gap-1 break-all">
                     <ChevronRight className="h-3 w-3 opacity-50" />
                     <button
                       onClick={() => navigateDirectory(crumb.path)}
@@ -1370,50 +1380,57 @@ export default function BooksPage() {
               </div>
             )}
 
-            {/* Library Content Header */}
-            <div className="mt-6 mb-5 flex flex-col sm:flex-row sm:items-end justify-between gap-1">
-              <div>
-                <h2 className="text-base font-semibold text-foreground text-balance">
-                  {browseDirectories
-                    ? directory === ""
-                      ? "全部目录"
-                      : directoryCrumbs[directoryCrumbs.length - 1]?.name || "目录"
-                    : "全部作品"}
-                </h2>
-                <p className="text-[11px] text-muted mt-0.5">
-                  {`${apiTotal} 项作品`}
-                  {browseDirectories && directoryTotal > 0
-                    ? ` · ${directoryTotal} 个目录`
-                    : ""}
-                  {activePage > 1 ? ` · 第 ${activePage} 页` : ""}
-                </p>
-              </div>
+            <div className="flex flex-wrap items-baseline gap-x-3">
+              <h2 className={browseDirectories ? "mb-3 mt-2 break-all text-base font-semibold text-foreground" : "sr-only"}>
+                {browseDirectories
+                  ? directory === "" ? "全部目录" : directoryCrumbs[directoryCrumbs.length - 1]?.name || "目录"
+                  : mode === "files" ? "全部文件" : "全部作品"}
+              </h2>
+              {browseDirectories && directoryTotal > 0 && <span className="text-xs text-muted">{directoryTotal} 个目录</span>}
+              {activePage > 1 && <span className="mb-4 text-xs text-muted">第 {activePage} 页</span>}
             </div>
-            {/* Comics Grid */}
+            {viewMode === "flat" && (
+              <svg className="absolute pointer-events-none" width="0" height="0" aria-hidden="true" focusable="false">
+                <defs>
+                  <filter id="shelf-flat-detail" x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
+                    <feConvolveMatrix order="3" kernelMatrix="0 -0.035 0 -0.035 1.14 -0.035 0 -0.035 0" divisor="1" edgeMode="duplicate" preserveAlpha="true" />
+                  </filter>
+                </defs>
+              </svg>
+            )}
             <div className={`transition-opacity duration-200 ${fetching ? "opacity-50 pointer-events-none" : "opacity-100"}`}>
-            {sortedComics.length > 0 || (browseDirectories && directoryNodes.length > 0) ? (
-              <div
-                className={
-                  viewMode === "grid"
-                    ? "grid grid-cols-2 gap-2.5 sm:gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 2xl:grid-cols-9"
-                    : "grid grid-cols-1 gap-2 sm:gap-3"
-                }
-              >
+            {listError || (browseDirectories && directoryError) ? (
+              <p role="alert" className="py-12 text-center text-sm text-muted">{listError || "目录加载失败"}</p>
+            ) : waitingDirectory ? null : fileList.files.length > 0 || sortedComics.length > 0 || (browseDirectories && directoryNodes.length > 0) ? (
+              <div className={cardsClass} data-flat={viewMode === "flat" ? "" : undefined}>
                 {browseDirectories && directoryNodes.map((node) => (
                   <DirectoryCard
                     key={`dir:${node.path}`}
                     node={node}
-                    viewMode={viewMode}
+                    files={mode === "files"}
+                    viewMode={layout}
                     onOpen={(target) => {
                       navigateDirectory(target.path);
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }}
                   />
                 ))}
-                {sortedComics.map((comic, index) => (
-                    <ScrollReveal key={comic.id} disabled={index < 20} delay={index >= 20 ? (index - 20) % 6 * 50 : 0}>
+                {readOnly && fileList.files.map(file => (
+                  <ShelfFileCard key={file.id} file={file} viewMode={layout} focused={file.id === focus}
+                    canManage={isAdmin || accessibleLibraries.some(lib => lib.id === file.libraryId && lib.canManage)} />
+                ))}
+                {!readOnly && sortedComics.map((comic, index) => (
+                    <ScrollReveal key={comic.id} className={viewMode === "flat" ? "shelf-flat-slot" : undefined}
+                      disabled={index < 20} delay={index >= 20 ? (index - 20) % 6 * 50 : 0}>
                     <ComicCard
                       comic={comic}
+                      fileBadge={fileBadge(workById.get(comic.id))}
+                      shelf={{
+                        cloud: workById.get(comic.id)?.libraryId.startsWith("d115_"),
+                        ...shelfQuantity(workById.get(comic.id), locale === 'en'),
+                        formats: workById.get(comic.id)?.formats ?? [],
+                        onFavorite: toggleWorkFavorite,
+                      }}
                       isReal={useRealData}
                       viewMode={viewMode}
                       batchMode={batchMode}
@@ -1426,8 +1443,7 @@ export default function BooksPage() {
                       isDragOver={dragOverId === comic.id}
                       isDragging={dragId === comic.id}
                       tagData={comic.tagData}
-                      showTags={viewMode !== "grid"}
-                      uniformAspect
+                      showTags={layout === "list"}
                       animationIndex={index < 20 ? index : undefined}
                       isRemoving={removingIds.has(comic.id)}
                       onContextMenu={(e, c) => {
@@ -1437,16 +1453,16 @@ export default function BooksPage() {
                     </ScrollReveal>
                 ))}
               </div>
+            ) : fetching ? null : readOnly ? (
+              <p className="py-16 text-center text-sm text-muted">{mode === "files" ? "没有匹配的文件" : "没有匹配的作品"}</p>
             ) : (
               <div className="flex flex-col items-center justify-center py-24 sm:py-32 text-center">
-                <div className="mb-4 flex h-20 w-20 items-center justify-center rounded-2xl bg-card">
-                  <span className="text-4xl">{favoritesOnly ? "❤️" : apiTotal === 0 ? "📚" : "🔍"}</span>
-                </div>
+                <BookOpen className="mb-4 text-muted" size={32} strokeWidth={1.5} aria-hidden />
                 <h3 className="mb-2 text-lg font-medium text-foreground/80">
-                  {apiTotal === 0 ? t.home.emptyLibrary : t.home.noMatchingComics}
+                  {emptyLibrary ? t.home.emptyLibrary : t.home.noMatchingComics}
                 </h3>
                 <p className="max-w-sm text-sm text-muted mb-5">
-                  {apiTotal === 0
+                  {emptyLibrary
                     ? selectedLibraryIds.length > 0
                       ? "当前书库还没有内容，你可以切换到全部，或去书库管理中扫描/导入内容。"
                       : t.home.emptyLibraryHint
@@ -1454,46 +1470,22 @@ export default function BooksPage() {
                 </p>
                 {/* 引导性操作按钮 */}
                 <div className="flex flex-wrap items-center justify-center gap-3">
-                  {favoritesOnly ? (
-                    <button
-                      onClick={() => setFavoritesOnly(false)}
-                      className="flex items-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
-                    >
-                      ✖ {t.dataExport?.clearFilters || "清除筛选条件"}
-                    </button>
-                  ) : apiTotal === 0 ? (
+                  {emptyLibrary ? (
                     <>
-                      <button
-                        onClick={handleUpload}
-                        className="flex items-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
-                      >
-                        <Upload className="h-4 w-4" />
-                        {t.dataExport?.uploadFiles || "上传文件"}
-                      </button>
-                      <button
-                        onClick={() => {
-                          fetch(apiPath("/api/sync"), { method: "POST" }).then(() => refetch());
-                        }}
-                        className="flex items-center gap-2 rounded-lg border border-border/60 px-4 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-card"
-                      >
-                        🔄 {t.dataExport?.scanDirs || "扫描目录"}
-                      </button>
+                      {canUpload && <button onClick={handleUpload} className="library-primary">
+                        <Upload size={16} />{t.dataExport?.uploadFiles || "上传文件"}
+                      </button>}
+                      {isAdmin && (localTargets.length ? (
+                        <button onClick={handleScanLibrary} disabled={scanningLibrary} className="px-3 py-2 text-sm hover:text-accent disabled:opacity-50">
+                          {t.dataExport?.scanDirs || "扫描目录"}
+                        </button>
+                      ) : (
+                        <button type="button" className="library-primary" onClick={() => router.push("/settings?tab=libraries")}>管理书库</button>
+                      ))}
                     </>
                   ) : (
-                    <button
-                      onClick={() => {
-                        setSearchQuery("");
-                        setSelectedTags([]);
-                        setFavoritesOnly(false);
-                        setReadingStatusFilter("");
-                        setUncategorized(false);
-                        setUntagged(false);
-                        setSelectedCategory(null);
-                        setSelectedLibraryIds([]);
-                      }}
-                      className="flex items-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
-                    >
-                      ✖ {t.dataExport?.clearFilters || "清除筛选条件"}
+                    <button onClick={favoritesOnly ? () => setFavoritesOnly(false) : clearFilters} className="library-primary">
+                      {t.dataExport?.clearFilters || "清除筛选条件"}
                     </button>
                   )}
                 </div>
@@ -1501,15 +1493,13 @@ export default function BooksPage() {
             )}
             </div>
 
-            {browseDirectories && directoryPage < directoryTotalPages && (
-              <div className="mt-4 flex justify-center">
-                <button
-                  onClick={() => setDirectoryPage((page) => page + 1)}
-                  disabled={directoriesLoading}
-                  className="rounded-lg border border-border/60 bg-card px-4 py-2 text-xs font-medium text-foreground transition-colors hover:bg-card-hover disabled:opacity-50"
-                >
-                  {directoriesLoading ? "加载中…" : "加载更多目录"}
-                </button>
+            {browseDirectories && directoryTotalPages > 1 && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs text-muted">
+                <button onClick={() => setDirectoryPage(page => page - 1)} disabled={directoriesLoading || directoryPage <= 1}
+                  className="rounded-lg border border-border/60 bg-card px-3 py-2 hover:text-accent disabled:opacity-40">上一页</button>
+                <span>目录 {directoryPage} / {directoryTotalPages}</span>
+                <button onClick={() => setDirectoryPage(page => page + 1)} disabled={directoriesLoading || directoryPage >= directoryTotalPages}
+                  className="rounded-lg border border-border/60 bg-card px-3 py-2 hover:text-accent disabled:opacity-40">下一页</button>
               </div>
             )}
 
@@ -1558,8 +1548,8 @@ export default function BooksPage() {
                         onClick={() => setActivePage(p)}
                         className={`flex h-8 min-w-[32px] sm:h-9 sm:min-w-[36px] items-center justify-center rounded-lg px-1.5 sm:px-2 text-xs sm:text-sm font-medium transition-colors ${
                           activePage === p
-                            ? "bg-accent text-white"
-                            : "motion-button border border-border/60 text-muted hover:border-border hover:text-foreground"
+                            ? "bg-[var(--ym-action)] text-[color:var(--ym-on-action)]"
+                            : "text-muted hover:text-foreground"
                         }`}
                       >
                         {p}
@@ -1636,8 +1626,13 @@ export default function BooksPage() {
                     value={pageSize}
                     onChange={(e) => {
                       const newSize = parseInt(e.target.value);
-                      setPageSize(newSize);
-                      setCurrentPage(1);
+                      setActivePage(1);
+                      if (readOnly) {
+                        setFilePageSize(newSize);
+                        sessionStorage.setItem(`${account}:filePageSize`, String(newSize));
+                        return;
+                      }
+                      setWorkPageSize(newSize);
                       fetch(apiPath("/api/site-settings"))
                         .then((r) => r.json())
                         .then((data) => {
@@ -1663,12 +1658,13 @@ export default function BooksPage() {
       </main>
     </div>
 
+      {!readOnly && <>
       {/* Batch Toolbar */}
       {batchMode && selectedIds.size > 0 && (
         <BatchToolbar
           selectedCount={selectedIds.size}
           onCancel={exitBatchMode}
-          onDelete={handleBatchDelete}
+          onDelete={selectedWorksForDelete.some(work => work.libraryId.startsWith("d115_")) ? undefined : handleBatchDelete}
           onFavorite={handleBatchFavorite}
           onUnfavorite={handleBatchUnfavorite}
           onAddTags={handleBatchAddTags}
@@ -1699,37 +1695,26 @@ export default function BooksPage() {
           isFavorite={contextMenu.comic.isFavorite}
           isAdmin={hasManageableLibrary}
           canFavorite={true}
-          canDelete={true}
+          canDelete={!workById.get(contextMenu.comic.id)?.libraryId.startsWith("d115_")}
           onClose={() => setContextMenu(null)}
           onRead={(id) => {
             const c = sortedComics.find((c) => c.id === id);
             if (c) {
               const isNovel = c.type === "novel" || (!c.type && c.filename && /\.(txt|epub|mobi|azw3|html|htm)$/i.test(c.filename));
-              router.push(c.detailHref || (isNovel ? `/novel/${id}` : `/reader/${id}`));
+              router.push(c.readHref || c.detailHref || (isNovel ? `/novel/${id}` : `/reader/${id}`), c.readState);
             }
           }}
           onDetail={() => router.push(contextMenu.comic.detailHref || `/work/${contextMenu.comic.id}`)}
-          onToggleFavorite={async (id) => {
-            try {
-              await batchWorkOperation(
-                contextMenu.comic.isFavorite ? "unfavorite" : "favorite",
-                worksFor([id]),
-                { isFavorite: !contextMenu.comic.isFavorite },
-              );
-              await refetch();
-            } catch {
-              toast.error(t.contextMenu?.favoriteFailed || "收藏操作失败");
-            }
-          }}
+          onToggleFavorite={toggleWorkFavorite}
           onDelete={async (id) => {
             setRemovingIds(new Set([id]));
             setTimeout(async () => {
               try {
                 await batchWorkOperation("delete", worksFor([id]));
-                await refetch();
+                await refreshShelf();
                 toast.success(t.comicDetail?.deleteSuccess || "删除成功");
               } catch (reason) {
-                toast.error(reason instanceof Error ? reason.message : "删除失败");
+                toast.error(typeof reason === "object" && reason && "message" in reason ? String(reason.message) : "删除失败");
               } finally {
                 setRemovingIds(new Set());
               }
@@ -1744,16 +1729,17 @@ export default function BooksPage() {
       <DuplicateDetector
         open={showDuplicates}
         onClose={() => setShowDuplicates(false)}
-        onDeleted={refetch}
+        onDeleted={refreshShelf}
       />
 
       {/* Unified Upload Dialog */}
       <UploadDialog
         open={uploadDialogOpen}
         onClose={() => setUploadDialogOpen(false)}
-        defaultLibraryId={selectedLibraryId}
-        onUploaded={async () => { await refetch(); }}
+        defaultLibraryId={localTargets.length === 1 ? localTargets[0].id : ""}
+        onUploaded={refreshShelf}
       />
+      </>}
     </div>
   );
 }

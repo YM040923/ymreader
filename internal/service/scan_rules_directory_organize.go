@@ -24,251 +24,214 @@ type directoryOrganizePlan struct {
 	FolderComic bool   `json:"folderComic"`
 }
 
-func runDirectoryOrganizeAction(batchID string, ids []string, rule *config.DirectoryOrganizeRule, dryRun bool, workRoots map[string]string) (organized, skipped, failed int) {
-	if rule == nil || !rule.Enabled || len(ids) == 0 {
-		return 0, 0, 0
-	}
-
-	mode := strings.ToLower(strings.TrimSpace(rule.Mode))
-	if mode == "" {
-		mode = "hardlink"
-	}
-	if mode != "hardlink" && mode != "move" {
-		mode = "hardlink"
-	}
-	strategy := strings.ToLower(strings.TrimSpace(rule.Strategy))
-	if strategy == "" {
-		strategy = "smartdir"
-	}
-
-	hardlinkTargetDir := strings.TrimSpace(rule.HardlinkTargetDir)
-	if hardlinkTargetDir == "" {
-		hardlinkTargetDir = config.DefaultOrganizedLibraryDir()
-	}
-	if mode == "hardlink" {
-		if abs, err := filepath.Abs(hardlinkTargetDir); err == nil {
-			hardlinkTargetDir = abs
-		}
-		if isInsideAnyScanRoot(hardlinkTargetDir) {
-			failed += len(ids)
-			for _, id := range ids {
-				_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-					BatchID: batchID,
-					ComicID: id,
-					Action:  "directory_organize",
-					Status:  "failed",
-					Message: "hardlink target directory must not be inside any scan directory: " + hardlinkTargetDir,
-				})
-			}
-			return 0, 0, failed
-		}
-	}
-
+func runDirectoryOrganizeAction(result *ScanRuleRunResult, items []store.ComicListItem, rule *config.DirectoryOrganizeRule, workRoots map[string]string) {
 	updateProgress(func(p *ScanRuleProgress) {
-		p.Stage = "directory_organize"
-		p.StageLabel = "目录整理"
-		p.Current = 0
-		p.Total = len(ids)
-		p.CurrentDir = ""
+		p.Stage, p.StageLabel = "directory_organize", "整理本地文件"
+		p.Current, p.Total, p.CurrentDir = 0, len(items), ""
 	})
-
-	for _, id := range ids {
-		comic, err := store.GetComicByID(id)
-		if err != nil || comic == nil {
-			skipped++
-			updateProgress(func(p *ScanRuleProgress) { p.Skipped++; p.Current++ })
-			continue
-		}
-
+	owners, err := LoadLibraryOwnership()
+	var targetRoot string
+	if err == nil && rule.Mode == "hardlink" {
+		targetRoot, err = scanRuleHardlinkRoot(rule.HardlinkTargetDir, owners)
+	}
+	if err != nil {
+		result.Failed += len(items)
+		result.record(store.ScanRuleOpLog{Action: "directory_organize", Status: "failed", Message: err.Error()})
+		updateProgress(func(p *ScanRuleProgress) { p.Failed, p.Current = result.Failed, p.Total })
+		return
+	}
+	for _, comic := range items {
 		oldRel := normalizeScanRelPath(comic.Filename)
-		targetRel := buildDirectoryOrganizeRelPath(oldRel, strategy)
-		if workRoot := strings.TrimSpace(workRoots[id]); workRoot != "" {
-			targetRel = buildWorkAwareDirectoryOrganizeRelPath(
-				oldRel,
-				workRoot,
-				strategy,
-			)
-		}
-		if oldRel == "" || targetRel == "" {
-			skipped++
-			updateProgress(func(p *ScanRuleProgress) { p.Skipped++; p.Current++ })
-			continue
-		}
-
-		displayDir := path.Dir(strings.TrimSuffix(oldRel, "/"))
-		if displayDir == "." || displayDir == "/" {
-			displayDir = path.Base(strings.TrimSuffix(oldRel, "/"))
-		}
-		updateProgress(func(p *ScanRuleProgress) { p.CurrentDir = displayDir })
-
-		resolved, err := GlobalFileResolver.ResolveContentPath(id)
-		if err != nil || resolved.AbsolutePath == "" {
-			failed++
-			updateProgress(func(p *ScanRuleProgress) { p.Failed++; p.Current++ })
-			_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-				BatchID: batchID,
-				ComicID: id,
-				Action:  "directory_organize",
-				Status:  "failed",
-				Message: "source file not found: " + oldRel,
-			})
-			continue
-		}
-		sourceAbs := resolved.AbsolutePath
-		scanRoot := resolved.RootPath
-
 		plan := directoryOrganizePlan{
-			ComicID:     id,
-			Mode:        mode,
-			From:        oldRel,
-			To:          targetRel,
-			TargetRoot:  hardlinkTargetDir,
-			DryRun:      dryRun,
+			ComicID: comic.ID, Mode: rule.Mode, From: oldRel, TargetRoot: targetRoot,
+			To:          buildWorkAwareDirectoryOrganizeRelPath(oldRel, workRoots[comic.ID], rule.Strategy),
+			DryRun:      result.DryRun,
 			FolderComic: strings.HasSuffix(oldRel, "/"),
 		}
-
-		var changed bool
-		if mode == "move" {
-			changed, err = applyDirectoryMovePlan(batchID, comic.ID, oldRel, targetRel, sourceAbs, scanRoot, dryRun, plan)
-		} else {
-			changed, err = applyDirectoryHardlinkPlan(batchID, comic.ID, oldRel, targetRel, sourceAbs, hardlinkTargetDir, dryRun, plan)
+		updateProgress(func(p *ScanRuleProgress) { p.CurrentDir = oldRel })
+		changed, err := applyScanRulePlan(&plan, comic.LibraryID, owners)
+		entry := store.ScanRuleOpLog{ComicID: plan.ComicID, Action: "directory_organize", FromValue: oldRel, ToValue: plan.To}
+		switch {
+		case err != nil:
+			result.Failed++
+			entry.Status, entry.Message = "failed", fmt.Sprintf("%s：%v", oldRel, err)
+			result.record(entry)
+		case !changed:
+			result.Skipped++
+		default:
+			result.DirectoryOrganized++
+			if result.DryRun {
+				if len(result.Plans) < 20 {
+					result.Plans = append(result.Plans, plan)
+				}
+			} else {
+				if plan.Mode == "hardlink" {
+					entry.ToValue = filepath.Join(plan.TargetRoot, filepath.FromSlash(plan.To))
+				}
+				payload, _ := json.Marshal(plan)
+				entry.Status, entry.Message = "success", string(payload)
+				result.record(entry)
+			}
 		}
-		if err != nil {
-			failed++
-			updateProgress(func(p *ScanRuleProgress) { p.Failed++; p.Current++ })
-			_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-				BatchID:   batchID,
-				ComicID:   id,
-				Action:    "directory_organize",
-				Status:    "failed",
-				FromValue: oldRel,
-				ToValue:   targetRel,
-				Message:   err.Error(),
-			})
-			continue
-		}
-		if changed {
-			organized++
-			updateProgress(func(p *ScanRuleProgress) { p.DirectoryOrganized++; p.Current++ })
-		} else {
-			skipped++
-			updateProgress(func(p *ScanRuleProgress) { p.Skipped++; p.Current++ })
-		}
+		result.advance()
 	}
-
-	return organized, skipped, failed
 }
 
-func applyDirectoryMovePlan(batchID, comicID, oldRel, targetRel, sourceAbs, scanRoot string, dryRun bool, plan directoryOrganizePlan) (bool, error) {
-	if sameSlashPath(oldRel, targetRel) {
-		return false, nil
+func scanRuleHardlinkRoot(target string, owners *LibraryOwnership) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		target = config.DefaultOrganizedLibraryDir()
 	}
-
-	comic, _ := store.GetComicByID(comicID)
-	libraryID := ""
-	if comic != nil {
-		libraryID = comic.LibraryID
+	if store.IsDrive115Root(target) {
+		return "", ErrDrive115ReadOnly
 	}
-	newID := store.PathToID(libraryID, targetRel)
-	if newID != comicID {
-		if existing, _ := store.GetComicByID(newID); existing != nil {
-			return false, fmt.Errorf("target comic already exists in database: %s", targetRel)
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	resolved := canonicalPath(abs)
+	for _, claim := range owners.claims {
+		if pathWithin(claim.Canonical, resolved) {
+			return "", fmt.Errorf("硬链接目标不能位于书库目录内：%s", abs)
 		}
 	}
-	if exists, err := store.ComicRelativePathExists(libraryID, targetRel, comicID); err != nil {
-		return false, err
-	} else if exists {
-		return false, fmt.Errorf("target relative path already exists in library: %s", targetRel)
+	for _, root := range config.GetAllScanDirs() {
+		if root := canonicalPath(root); root != "" && pathWithin(root, resolved) {
+			return "", fmt.Errorf("硬链接目标不能位于扫描目录内：%s", abs)
+		}
 	}
+	return abs, nil
+}
 
-	targetAbs := filepath.Join(scanRoot, filepath.FromSlash(strings.TrimSuffix(targetRel, "/")))
-	if sameDiskPath(sourceAbs, targetAbs) {
+func applyScanRulePlan(plan *directoryOrganizePlan, libraryID string, owners *LibraryOwnership) (bool, error) {
+	if isDrive115Source(plan.ComicID, libraryID, plan.From) || store.HasDrive115Root(plan.To, plan.TargetRoot) {
+		return false, ErrDrive115ReadOnly
+	}
+	rel := filepath.FromSlash(strings.TrimSuffix(plan.To, "/"))
+	if rel == "" || rel == "." || !filepath.IsLocal(rel) || filepath.Clean(rel) != rel {
+		return false, fmt.Errorf("整理路径无效：%s", plan.To)
+	}
+	resolved, err := GlobalFileResolver.ResolveContentPath(plan.ComicID)
+	if err != nil || resolved.AbsolutePath == "" || resolved.LibraryID != libraryID || !sameSlashPath(resolved.RelativePath, plan.From) {
+		return false, fmt.Errorf("源文件不存在或书库归属已变化")
+	}
+	source := resolved.AbsolutePath
+	if store.HasDrive115Root(source, resolved.RootPath) || !owners.IsOwnedBy(libraryID, source) {
+		return false, fmt.Errorf("源文件不在所选本地书库内")
+	}
+	if plan.Mode == "move" {
+		plan.TargetRoot = resolved.RootPath
+	}
+	if plan.TargetRoot == "" {
+		return false, fmt.Errorf("整理目录为空")
+	}
+	target := filepath.Join(plan.TargetRoot, rel)
+	canonicalTarget := canonicalPath(target)
+	if !pathWithin(canonicalPath(plan.TargetRoot), canonicalTarget) ||
+		(plan.FolderComic && pathWithin(canonicalPath(source), canonicalTarget) && !sameDiskPath(source, target)) {
+		return false, fmt.Errorf("整理路径越界或指向源文件夹内部")
+	}
+	if plan.Mode == "hardlink" {
+		if _, inside := owners.ownerForCanonicalPath(canonicalTarget); inside {
+			return false, fmt.Errorf("硬链接目标不能位于书库目录内")
+		}
+		if plan.FolderComic {
+			return hardlinkDirectory(source, target, plan.DryRun)
+		}
+		return hardlinkFile(source, target, plan.DryRun)
+	}
+	if plan.Mode != "move" || !owners.isCanonicalPathOwnedBy(libraryID, canonicalTarget) {
+		return false, fmt.Errorf("不能跨书库移动文件")
+	}
+	if sameSlashPath(plan.From, plan.To) || sameDiskPath(source, target) {
 		return false, nil
 	}
-	if pathExists(targetAbs) {
-		return false, fmt.Errorf("target path already exists: %s", targetAbs)
+	newID := store.PathToID(libraryID, plan.To)
+	if newID != plan.ComicID {
+		if existing, err := store.GetComicByID(newID); err != nil {
+			return false, err
+		} else if existing != nil {
+			return false, fmt.Errorf("书库中已存在目标文件：%s", plan.To)
+		}
 	}
-	if wouldMoveIntoItself(sourceAbs, targetAbs) {
-		return false, fmt.Errorf("refuse to move directory into itself: %s -> %s", sourceAbs, targetAbs)
+	if exists, err := store.ComicRelativePathExists(libraryID, plan.To, plan.ComicID); err != nil {
+		return false, err
+	} else if exists {
+		return false, fmt.Errorf("书库中已存在目标路径：%s", plan.To)
 	}
-
-	planBytes, _ := json.Marshal(plan)
-	if dryRun {
-		_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-			BatchID:   batchID,
-			ComicID:   comicID,
-			Action:    "directory_organize",
-			Status:    "dryRun",
-			FromValue: oldRel,
-			ToValue:   targetRel,
-			Message:   string(planBytes),
-		})
+	if _, err := os.Lstat(target); err == nil {
+		return false, fmt.Errorf("目标路径已存在：%s", plan.To)
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	if plan.DryRun {
 		return true, nil
 	}
-
-	if err := os.MkdirAll(filepath.Dir(targetAbs), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return false, err
 	}
-	if err := os.Rename(sourceAbs, targetAbs); err != nil {
+	if err := os.Rename(source, target); err != nil {
 		return false, err
 	}
-	if err := store.UpdateComicIdentityAfterMove(comicID, newID, targetRel, ""); err != nil {
-		_ = os.Rename(targetAbs, sourceAbs)
+	if err := store.UpdateComicIdentityAfterMove(plan.ComicID, newID, plan.To, ""); err != nil {
+		if rollback := os.Rename(target, source); rollback != nil {
+			return false, fmt.Errorf("%v；恢复原路径失败：%w", err, rollback)
+		}
 		return false, err
 	}
-	cleanupEmptyParents(scanRoot, sourceAbs)
-
-	_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-		BatchID:   batchID,
-		ComicID:   newID,
-		Action:    "directory_organize",
-		Status:    "success",
-		FromValue: oldRel,
-		ToValue:   targetRel,
-		Message:   string(planBytes),
-	})
+	plan.ComicID = newID
+	// Empty parent directories were not selected for organization.
 	return true, nil
 }
 
-func applyDirectoryHardlinkPlan(batchID, comicID, oldRel, targetRel, sourceAbs, targetRoot string, dryRun bool, plan directoryOrganizePlan) (bool, error) {
-	if strings.TrimSpace(targetRoot) == "" {
-		return false, fmt.Errorf("hardlink target directory is empty")
-	}
-	targetAbs := filepath.Join(targetRoot, filepath.FromSlash(strings.TrimSuffix(targetRel, "/")))
-	planBytes, _ := json.Marshal(plan)
+func hardlinkDirectory(sourceDir, targetDir string, dryRun bool) (bool, error) {
+	changed := false
+	err := filepath.WalkDir(sourceDir, func(current string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(sourceDir, current)
+		if err != nil {
+			return err
+		}
+		dest := filepath.Join(targetDir, rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("散图目录包含符号链接：%s", rel)
+		}
+		if d.IsDir() {
+			if info, err := os.Lstat(dest); err == nil && !info.IsDir() {
+				return fmt.Errorf("目标不是普通文件夹：%s", dest)
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		linked, err := hardlinkFile(current, dest, dryRun)
+		changed = changed || linked
+		return err
+	})
+	return changed, err
+}
 
-	if dryRun {
-		_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-			BatchID:   batchID,
-			ComicID:   comicID,
-			Action:    "directory_organize",
-			Status:    "dryRun",
-			FromValue: oldRel,
-			ToValue:   targetAbs,
-			Message:   string(planBytes),
-		})
-		return true, nil
-	}
-
-	var err error
-	if strings.HasSuffix(oldRel, "/") {
-		err = hardlinkDirectory(sourceAbs, targetAbs)
-	} else {
-		err = hardlinkFile(sourceAbs, targetAbs)
-	}
-	if err != nil {
+func hardlinkFile(sourceFile, targetFile string, dryRun bool) (bool, error) {
+	if targetInfo, err := os.Lstat(targetFile); err == nil {
+		sourceInfo, sourceErr := os.Stat(sourceFile)
+		if sourceErr == nil && os.SameFile(sourceInfo, targetInfo) {
+			return false, nil
+		}
+		return false, fmt.Errorf("目标路径已存在：%s", targetFile)
+	} else if !os.IsNotExist(err) {
 		return false, err
 	}
-
-	_ = store.InsertScanRuleOpLog(store.ScanRuleOpLog{
-		BatchID:   batchID,
-		ComicID:   comicID,
-		Action:    "directory_organize",
-		Status:    "success",
-		FromValue: oldRel,
-		ToValue:   targetAbs,
-		Message:   string(planBytes),
-	})
+	if dryRun {
+		return true, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(targetFile), 0755); err != nil {
+		return false, err
+	}
+	if err := os.Link(sourceFile, targetFile); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -339,40 +302,6 @@ func cleanOrganizeDirParts(dir string) []string {
 	return parts
 }
 
-func hardlinkDirectory(sourceDir, targetDir string) error {
-	return filepath.WalkDir(sourceDir, func(current string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(sourceDir, current)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return os.MkdirAll(targetDir, 0755)
-		}
-		dest := filepath.Join(targetDir, rel)
-		if d.IsDir() {
-			return os.MkdirAll(dest, 0755)
-		}
-		return hardlinkFile(current, dest)
-	})
-}
-
-func hardlinkFile(sourceFile, targetFile string) error {
-	if err := os.MkdirAll(filepath.Dir(targetFile), 0755); err != nil {
-		return err
-	}
-	if targetInfo, err := os.Stat(targetFile); err == nil {
-		sourceInfo, sourceErr := os.Stat(sourceFile)
-		if sourceErr == nil && os.SameFile(sourceInfo, targetInfo) {
-			return nil
-		}
-		return fmt.Errorf("target path already exists: %s", targetFile)
-	}
-	return os.Link(sourceFile, targetFile)
-}
-
 func normalizeScanRelPath(filename string) string {
 	rel := filepath.ToSlash(strings.TrimSpace(filename))
 	rel = strings.TrimLeft(rel, "/")
@@ -409,9 +338,6 @@ func sanitizePathSegment(s string) string {
 	}
 	out := strings.Join(strings.Fields(b.String()), " ")
 	out = strings.Trim(out, " .")
-	if out == "" {
-		return ""
-	}
 	return out
 }
 
@@ -427,11 +353,6 @@ func isOrganizeNoiseDir(s string) bool {
 		return true
 	}
 	return false
-}
-
-func pathExists(p string) bool {
-	_, err := os.Stat(p)
-	return err == nil
 }
 
 func sameSlashPath(a, b string) bool {
@@ -454,69 +375,4 @@ func sameDiskPath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
-}
-
-func isInsideAnyScanRoot(target string) bool {
-	targetAbs, err := filepath.Abs(target)
-	if err != nil {
-		return false
-	}
-	targetAbs = filepath.Clean(targetAbs)
-	for _, root := range config.GetAllScanDirs() {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		rootAbs, err := filepath.Abs(root)
-		if err != nil {
-			continue
-		}
-		rootAbs = filepath.Clean(rootAbs)
-		if sameDiskPath(targetAbs, rootAbs) || pathHasPrefix(targetAbs, rootAbs) {
-			return true
-		}
-	}
-	return false
-}
-
-func pathHasPrefix(child, parent string) bool {
-	child = filepath.Clean(child)
-	parent = filepath.Clean(parent)
-	if runtime.GOOS == "windows" {
-		child = strings.ToLower(child)
-		parent = strings.ToLower(parent)
-	}
-	sep := string(filepath.Separator)
-	if !strings.HasSuffix(parent, sep) {
-		parent += sep
-	}
-	return strings.HasPrefix(child, parent)
-}
-
-func wouldMoveIntoItself(sourceAbs, targetAbs string) bool {
-	sourceAbs = filepath.Clean(sourceAbs)
-	targetAbs = filepath.Clean(targetAbs)
-	if runtime.GOOS == "windows" {
-		sourceAbs = strings.ToLower(sourceAbs)
-		targetAbs = strings.ToLower(targetAbs)
-	}
-	if sourceAbs == targetAbs {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if !strings.HasSuffix(sourceAbs, sep) {
-		sourceAbs += sep
-	}
-	return strings.HasPrefix(targetAbs, sourceAbs)
-}
-
-func cleanupEmptyParents(root, oldPath string) {
-	root = filepath.Clean(root)
-	parent := filepath.Dir(filepath.Clean(oldPath))
-	for parent != "." && parent != root && parent != filepath.Dir(parent) {
-		if err := os.Remove(parent); err != nil {
-			return
-		}
-		parent = filepath.Dir(parent)
-	}
 }

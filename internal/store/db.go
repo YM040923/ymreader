@@ -10,7 +10,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var db *sql.DB
+var db, writeDB *sql.DB
+var databaseGeneration uint64
 
 // DB returns the global database connection.
 func DB() *sql.DB {
@@ -71,6 +72,24 @@ func InitDB(dbPath string) error {
 		return fmt.Errorf("failed to create tables: %w", err)
 	}
 
+	// Private in-memory databases cannot share schema across connections.
+	if dbPath == ":memory:" {
+		db.SetMaxOpenConns(1)
+		writeDB = db
+	} else {
+		writeDB, err = sql.Open("sqlite", dsn+"&_txlock=immediate")
+		if err != nil {
+			_ = db.Close()
+			return fmt.Errorf("open database writer: %w", err)
+		}
+		writeDB.SetMaxOpenConns(1)
+		writeDB.SetMaxIdleConns(1)
+		if err = writeDB.Ping(); err != nil {
+			CloseDB()
+			return fmt.Errorf("connect database writer: %w", err)
+		}
+	}
+	databaseGeneration++
 	log.Println("[DB] Database schema ready.")
 
 	// 自动完整性检查与索引修复
@@ -137,6 +156,9 @@ func CountComics() (int, error) {
 
 // CloseDB
 func CloseDB() {
+	if writeDB != nil && writeDB != db {
+		_ = writeDB.Close()
+	}
 	if db != nil {
 		_ = db.Close()
 	}
@@ -238,7 +260,7 @@ func createTables() error {
 			"externalRatingSource"    TEXT NOT NULL DEFAULT '',
 			"externalRatingUpdatedAt" TEXT NOT NULL DEFAULT ''
 			)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS "Comic_library_path_key" ON "Comic"("libraryId", "relativePath") WHERE "libraryId" != '' AND "relativePath" != ''`,
+		comicLibraryPathIndex,
 		`DROP INDEX IF EXISTS "Comic_filename_key"`,
 		`CREATE INDEX IF NOT EXISTS "Comic_title_idx" ON "Comic"("title")`,
 		`CREATE INDEX IF NOT EXISTS "Comic_titleSortKey_idx" ON "Comic"("titleSortKey", "title", "id")`,
@@ -364,6 +386,7 @@ func createTables() error {
 			"rating"        INTEGER,
 			"totalReadTime" INTEGER NOT NULL DEFAULT 0,
 			"readingStatus" TEXT NOT NULL DEFAULT '',
+			"positionRatio" REAL,
 			PRIMARY KEY ("userId", "comicId"),
 			CONSTRAINT "UCS_userId_fkey" FOREIGN KEY ("userId")
 				REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
@@ -378,30 +401,11 @@ func createTables() error {
 		// ============================================================
 		// FTS5 全文搜索虚拟表
 		// ============================================================
-		`CREATE VIRTUAL TABLE IF NOT EXISTS "ComicFTS" USING fts5(
-			title, author, filename, description, genre,
-			content="Comic", content_rowid="rowid"
+		`CREATE VIRTUAL TABLE IF NOT EXISTS ComicFTS USING fts5(
+			title, author, filename, description, seriesName, genre,
+			content='Comic', content_rowid='rowid'
 		)`,
-
-		// 触发器：插入时同步到 FTS
-		`CREATE TRIGGER IF NOT EXISTS "Comic_ai_fts" AFTER INSERT ON "Comic" BEGIN
-			INSERT INTO "ComicFTS"(rowid, title, author, filename, description, genre)
-			VALUES (new.rowid, new.title, new.author, new.filename, new.description, new.genre);
-		END`,
-
-		// 触发器：删除时同步到 FTS
-		`CREATE TRIGGER IF NOT EXISTS "Comic_ad_fts" AFTER DELETE ON "Comic" BEGIN
-			INSERT INTO "ComicFTS"("ComicFTS", rowid, title, author, filename, description, genre)
-			VALUES ('delete', old.rowid, old.title, old.author, old.filename, old.description, old.genre);
-		END`,
-
-		// 触发器：更新时同步到 FTS
-		`CREATE TRIGGER IF NOT EXISTS "Comic_au_fts" AFTER UPDATE ON "Comic" BEGIN
-			INSERT INTO "ComicFTS"("ComicFTS", rowid, title, author, filename, description, genre)
-			VALUES ('delete', old.rowid, old.title, old.author, old.filename, old.description, old.genre);
-			INSERT INTO "ComicFTS"(rowid, title, author, filename, description, genre)
-			VALUES (new.rowid, new.title, new.author, new.filename, new.description, new.genre);
-		END`,
+		comicSearchTriggers,
 
 		// ============================================================
 		// Library (书库)

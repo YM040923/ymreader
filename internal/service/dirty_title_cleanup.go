@@ -23,7 +23,7 @@ func cleanupDirtyTitlesImpl() (int, error) {
 		return 0, nil
 	}
 	rows, err := dbConn.Query(
-		`SELECT "id", "title", "filename" FROM "Comic" WHERE "title" LIKE '%{N%}%'`,
+		`SELECT "id", "title", "filename", COALESCE("libraryId", '') FROM "Comic" WHERE "title" LIKE '%{N%}%'`,
 	)
 	if err != nil {
 		return 0, err
@@ -34,7 +34,8 @@ func cleanupDirtyTitlesImpl() (int, error) {
 	var todo []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.id, &it.title, &it.filename); err != nil {
+		var libraryID string
+		if err := rows.Scan(&it.id, &it.title, &it.filename, &libraryID); err != nil || isDrive115Source(it.id, libraryID, it.filename) {
 			continue
 		}
 		todo = append(todo, it)

@@ -11,19 +11,18 @@ import (
 	"github.com/nowen-reader/nowen-reader/internal/archive"
 )
 
-// InvalidateContentFileCaches closes cached archive readers that keep source
-// files open on Windows and clears metadata derived from the content file.
+// InvalidateContentFileCaches retires matching readers and clears file metadata.
 func InvalidateContentFileCaches(comicID, absolutePath string) {
 	if absolutePath != "" {
 		readerPoolMu.Lock()
-		for cachedPath, cached := range readerPool {
+		for cachedPath := range readerPool {
 			if sameContentFilePath(cachedPath, absolutePath) {
-				cached.reader.Close()
-				delete(readerPool, cachedPath)
+				retireReaderLocked(cachedPath)
 			}
 		}
 		readerPoolMu.Unlock()
 
+		archive.ClearZipKindCache(absolutePath)
 		archive.ClearPdfPageCountCache(absolutePath)
 	}
 

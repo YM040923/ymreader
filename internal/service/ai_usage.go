@@ -27,7 +27,8 @@ func GetAIStatus() AIStatus {
 	cfg := LoadAIConfig()
 
 	var status AIStatus
-	status.CloudAI.Configured = cfg.EnableCloudAI && cfg.CloudAPIKey != ""
+	_, endpointErr := ResolveAIEndpoint(cfg, false)
+	status.CloudAI.Configured = validateCloudCall(cfg) == nil && endpointErr == nil
 	status.CloudAI.Provider = cfg.CloudProvider
 	status.CloudAI.Model = cfg.CloudModel
 

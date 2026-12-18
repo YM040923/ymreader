@@ -59,6 +59,7 @@ import { useTranslation, useLocale } from "@/lib/i18n";
 import ForbiddenPage from "@/components/ForbiddenPage";
 import { useToast } from "@/components/Toast";
 import { MetadataSearch } from "@/components/MetadataSearch";
+import { usePlatformCoverSearch } from "@/hooks/useMetadataSources";
 import { SimilarComics } from "@/components/Recommendations";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { getComicTagsWithSource } from "@/api/comics";
@@ -95,6 +96,7 @@ export default function ComicDetailPage() {
   }
 
   const { comic, loading, error: comicError, statusCode, refetch } = useComicDetail(comicId);
+  const libraryId = comic && "libraryId" in comic && typeof comic.libraryId === "string" ? comic.libraryId : undefined;
   const canManage = isAdmin || !!(comic as any)?.canManage; // use as any to suppress TS error for now, since it might not be in ComicData yet
   const { categories: allCategories, refetch: refetchCategories, initCategories } = useCategories();
 
@@ -489,46 +491,28 @@ export default function ComicDetailPage() {
     }
   }, [comicId, t]);
 
+  const searchPlatformCover = usePlatformCoverSearch(comicId, libraryId, isNovelComic(comic ?? {}), locale);
   const handleCoverFromPlatform = useCallback(async () => {
     if (!comic) return;
     setCoverLoading(true);
     setShowCoverMenu(false);
     try {
-      // Use metadata search to find cover from platforms
-      const res = await fetch(apiPath("/api/metadata/search"), {
+      const saved = await searchPlatformCover(comic.title, url => fetch(apiPath(`/api/comics/${comicId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: comic.title,
-          sources: ["anilist", "bangumi", "mangadex", "kitsu"],
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const results = data.results || [];
-        // Find the first result with a cover URL
-        for (const r of results) {
-          if (r.coverUrl) {
-            const coverRes = await fetch(apiPath(`/api/comics/${comicId}/cover`), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ url: r.coverUrl }),
-            });
-            if (coverRes.ok) {
-              invalidateSwCache(`/api/comics/${comicId}/thumbnail`);
-              invalidateComicsCache();
-              setCoverKey(Date.now());
-              break;
-            }
-          }
-        }
+        body: JSON.stringify({ url }),
+      }));
+      if (saved) {
+        invalidateSwCache(`/api/comics/${comicId}/thumbnail`);
+        invalidateComicsCache();
+        setCoverKey(Date.now());
       }
     } catch (err) {
-      console.error("Platform cover fetch failed:", err);
+      toast.warning(err instanceof Error ? err.message : "未取得在线封面");
     } finally {
       setCoverLoading(false);
     }
-  }, [comic, comicId]);
+  }, [comic, comicId, searchPlatformCover, toast]);
 
   // AI 生成简介
   const handleAiSummary = useCallback(async () => {
@@ -1810,10 +1794,13 @@ export default function ComicDetailPage() {
               </h3>
               <MetadataSearch
                 comicId={comic.id}
+                libraryId={libraryId}
                 comicTitle={comic.title}
                 filename={comic.filename}
                 comicType={comic.type}
-                onApplied={() => {
+                onApplied={warning => {
+                  if (warning) toast.warning(warning);
+                  else toast.success("资料已更新");
                   invalidateSwCache(`/api/comics/${comic.id}/thumbnail`);
                   invalidateComicsCache();
                   setCoverKey(Date.now());

@@ -30,6 +30,10 @@ func (h *ImageHandler) GetPdfRangeFile(c *gin.Context) {
 		return
 	}
 
+	if store.IsDrive115Comic(id) {
+		serveDriveOriginal(c, id, true)
+		return
+	}
 	fp, _, err := service.FindComicFilePath(id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "File not found: " + err.Error()})

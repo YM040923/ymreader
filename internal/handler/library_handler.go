@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -9,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/middleware"
 	"github.com/nowen-reader/nowen-reader/internal/model"
@@ -35,34 +35,45 @@ func (h *LibraryHandler) ListLibraries(c *gin.Context) {
 		return
 	}
 
-	// Add comic count for each library
+	types := make(map[string]string, len(libraries))
+	for _, lib := range libraries {
+		types[lib.ID] = lib.Type
+	}
+	counts, err := store.GetLibraryCounts(types)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch library counts"})
+		return
+	}
 	type libraryWithCount struct {
 		model.Library
-		ComicCount int `json:"comicCount"`
-		WorkCount  int `json:"workCount"`
-		UnitCount  int `json:"unitCount"`
-		FileCount  int `json:"fileCount"`
+		store.LibraryCounts
 	}
-
 	result := make([]libraryWithCount, len(libraries))
 	for i, lib := range libraries {
-		count, _ := store.GetLibraryComicCount(lib.ID)
-		workCount, unitCount, fileCount, _ := store.GetLibraryWorkCounts(lib.ID)
-		if lib.Type == "novel" {
-			workCount = count
-			unitCount = count
-			fileCount = count
-		}
-		result[i] = libraryWithCount{
-			Library:    lib,
-			ComicCount: workCount,
-			WorkCount:  workCount,
-			UnitCount:  unitCount,
-			FileCount:  fileCount,
-		}
+		result[i] = libraryWithCount{lib, counts[lib.ID]}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"libraries": result})
+}
+
+func (h *LibraryHandler) ReorderLibraries(c *gin.Context) {
+	var req struct {
+		IDs []string `json:"ids" binding:"required,min=1"`
+	}
+	if c.ShouldBindJSON(&req) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提交书库顺序"})
+		return
+	}
+	ok, err := store.ReorderLibraries(req.IDs)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存书库顺序失败"})
+		return
+	}
+	if !ok {
+		c.JSON(http.StatusConflict, gin.H{"error": "书库列表有变化，请重新排序"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
 // ============================================================
@@ -118,6 +129,10 @@ func (h *LibraryHandler) CreateLibrary(c *gin.Context) {
 		}
 	}
 
+	if store.HasDrive115Root(allPaths...) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ym115:// 是 115 书库保留路径，不能用于本地书库"})
+		return
+	}
 	// 验证路径：去空、去重、检查重叠
 	allPaths = validateAndCleanRootPaths(allPaths)
 	if len(allPaths) == 0 {
@@ -207,6 +222,22 @@ func (h *LibraryHandler) UpdateLibrary(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	if store.IsDrive115Library(id) {
+		if (req.Type != nil && *req.Type != existing.Type) ||
+			(req.ScanEnabled != nil && *req.ScanEnabled) ||
+			(req.RootPath != nil && *req.RootPath != existing.RootPath) ||
+			(req.RootPaths != nil && (len(req.RootPaths) != 1 || req.RootPaths[0] != existing.RootPath)) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "115 书库不能修改路径、类型或开启自动扫描，请在书库管理中手动同步"})
+			return
+		}
+		// A full edit form may echo the unchanged URI. Never clean it as a host path.
+		req.RootPath, req.RootPaths = nil, nil
+		existing.ScanEnabled = false
+	} else if (req.RootPath != nil && store.HasDrive115Root(*req.RootPath)) || store.HasDrive115Root(req.RootPaths...) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ym115:// 是 115 书库保留路径，不能用于本地书库"})
 		return
 	}
 
@@ -300,6 +331,14 @@ func (h *LibraryHandler) UpdateLibrary(c *gin.Context) {
 
 func (h *LibraryHandler) DeleteLibrary(c *gin.Context) {
 	id := c.Param("id")
+	if store.IsDrive115Library(id) {
+		unlock, ok := service.Drive115().BeginRemoval(id)
+		if !ok {
+			c.JSON(http.StatusConflict, gin.H{"error": "请先中止 115 同步"})
+			return
+		}
+		defer unlock()
+	}
 
 	existing, err := store.GetLibraryByID(id)
 	if err != nil {
@@ -379,17 +418,10 @@ func cleanupLibraryContentCaches(comicIDs map[string]struct{}) (thumbnailDeleted
 		return 0, 0
 	}
 
-	tw := config.GetThumbnailWidth()
-	th := config.GetThumbnailHeight()
-	thumbsDir := config.GetThumbnailsDir()
+	thumbnailDeleted = archive.ClearComicThumbnails(comicIDs)
 	pagesDir := config.GetPagesCacheDir()
 
 	for comicID := range comicIDs {
-		thumbName := filepath.Base(filepath.Clean(comicID)) + "_" + fmt.Sprintf("%d", tw) + "x" + fmt.Sprintf("%d", th) + ".webp"
-		if err := os.Remove(filepath.Join(thumbsDir, thumbName)); err == nil {
-			thumbnailDeleted++
-		}
-
 		if pageCachePath, ok := safeCachePath(pagesDir, comicID); ok {
 			if _, err := os.Stat(pageCachePath); err == nil {
 				if err := os.RemoveAll(pageCachePath); err == nil {
@@ -557,14 +589,10 @@ func (h *LibraryHandler) DeletePreview(c *gin.Context) {
 	if comicCount > 0 {
 		ids, err := store.GetComicIDsByLibraryID(id)
 		if err == nil {
-			tw := config.GetThumbnailWidth()
-			th := config.GetThumbnailHeight()
-			thumbsDir := config.GetThumbnailsDir()
 			pagesDir := config.GetPagesCacheDir()
 
 			for comicID := range ids {
-				thumbName := filepath.Base(filepath.Clean(comicID)) + "_" + fmt.Sprintf("%d", tw) + "x" + fmt.Sprintf("%d", th) + ".webp"
-				if _, err := os.Stat(filepath.Join(thumbsDir, thumbName)); err == nil {
+				if _, err := archive.StatThumbnail(archive.ThumbnailCacheName(comicID)); err == nil {
 					thumbnailCacheCount++
 				}
 				if pageCachePath, ok := safeCachePath(pagesDir, comicID); ok {

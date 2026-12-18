@@ -58,7 +58,10 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 	}
 
 	isZh := strings.HasPrefix(lang, "zh")
-	var results []ComicMetadata
+	if data.Data == nil {
+		return nil
+	}
+	results := make([]ComicMetadata, 0, len(data.Data))
 
 	for _, manga := range data.Data {
 		attrs := manga.Attributes
@@ -121,6 +124,7 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 
 		results = append(results, ComicMetadata{
 			Title:       title,
+			Aliases:     metadataTitleVariants(attrs.Title, attrs.AltTitles...),
 			Author:      strings.Join(authors, ", "),
 			Year:        attrs.Year,
 			Description: desc,
@@ -128,6 +132,7 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 			Language:    attrs.OriginalLanguage,
 			CoverURL:    coverURL,
 			Source:      "mangadex",
+			providerID:  manga.ID,
 		})
 	}
 	return results

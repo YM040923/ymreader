@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ type workDirectoryNode struct {
 	HasChildren  bool   `json:"hasChildren"`
 	CoverURL     string `json:"coverUrl,omitempty"`
 	CoverComicID string `json:"coverComicId,omitempty"`
+	Depth        int    `json:"depth,omitempty"`
 }
 
 type workDirectoryListing struct {
@@ -68,27 +68,8 @@ func validWorkDirectory(value string) bool {
 	return true
 }
 
-// workDirectoryPath is the directory a Work belongs to in browse mode. A Work
-// backed by a single loose file stores the file stem in RootPath, so its real
-// directory is the parent path; otherwise RootPath is already the directory.
 func workDirectoryPath(work service.Work) string {
-	root := normalizeWorkDirectory(work.RootPath)
-	if root == "" {
-		return ""
-	}
-	if len(work.Units) == 1 {
-		relative := normalizeWorkDirectory(work.Units[0].RelativePath)
-		if relative != "" {
-			stem := strings.TrimSuffix(relative, path.Ext(relative))
-			if strings.EqualFold(stem, root) {
-				if index := strings.LastIndex(root, "/"); index >= 0 {
-					return root[:index]
-				}
-				return ""
-			}
-		}
-	}
-	return root
+	return service.WorkDirectoryPath(work)
 }
 
 // buildWorkDirectoryNodes derives immediate child directories below parent
@@ -207,35 +188,70 @@ func (h *LibraryHandler) ListWorkDirectories(c *gin.Context) {
 		pageSize = maxWorkDirectoryPageSize
 	}
 
-	catalog, err := NewWorkHandler().loadWorkCatalog(c)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load works"})
+	var libraryWorks []service.Work
+	switch c.DefaultQuery("view", "works") {
+	case "files", "editions":
+		libraryWorks, err = fileDirectoryEntries(uid, libraryID, c.Query("view") == "editions")
+	case "works":
+		indexed, indexErr := store.GetWorkDirectoryPage(libraryID, parent, page, pageSize)
+		if indexErr != nil {
+			writeWorkReadError(c, indexErr)
+			return
+		}
+		if indexed != nil {
+			nodes := make([]workDirectoryNode, 0, len(indexed.Directories))
+			for _, child := range indexed.Directories {
+				nodes = append(nodes, workDirectoryNode{
+					Name: child.Name, Path: strings.TrimPrefix(indexed.Parent+"/"+child.Name, "/"),
+					WorkCount: child.WorkCount, HasChildren: child.HasChildren,
+					CoverComicID: child.CoverComicID, CoverURL: child.CoverURL,
+				})
+			}
+			writeWorkDirectories(c, libraryID, indexed.Parent, nodes, indexed.Total, indexed.Page, pageSize)
+			return
+		}
+		var catalog *workCatalog
+		catalog, err = readScopedWorkCatalog(uid, []string{libraryID}, true, nil)
+		if err == nil {
+			libraryWorks = catalog.Works
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid directory view"})
 		return
 	}
-	libraryWorks := make([]service.Work, 0, len(catalog.Works))
-	for _, work := range catalog.Works {
-		if work.LibraryID == libraryID {
-			libraryWorks = append(libraryWorks, work)
+	if err != nil {
+		writeWorkReadError(c, err)
+		return
+	}
+	if parent != "" {
+		valid := ""
+		for _, work := range libraryWorks {
+			dir := workDirectoryPath(work)
+			candidate := parent
+			for len(candidate) > len(valid) {
+				if dir == candidate || strings.HasPrefix(dir, candidate+"/") {
+					valid = candidate
+					break
+				}
+				candidate = parentDirectory(candidate)
+			}
+			if valid == parent {
+				break
+			}
+		}
+		if parent != valid {
+			parent, page = valid, 1
 		}
 	}
-
 	directories := buildWorkDirectoryNodes(libraryWorks, parent)
 	total := len(directories)
-	totalPages := 1
-	if total > 0 {
-		totalPages = (total + pageSize - 1) / pageSize
-	}
+	page = min(page, 1+max(0, total-1)/pageSize)
 	start := (page - 1) * pageSize
-	if start >= total {
-		directories = []workDirectoryNode{}
-	} else {
-		end := start + pageSize
-		if end > total {
-			end = total
-		}
-		directories = directories[start:end]
-	}
+	writeWorkDirectories(c, libraryID, parent, directories[start:min(start+pageSize, total)], total, page, pageSize)
+}
 
+func writeWorkDirectories(c *gin.Context, libraryID, parent string, directories []workDirectoryNode, total, page, pageSize int) {
+	totalPages := 1 + max(0, total-1)/pageSize
 	breadcrumbs := make([]workDirectoryBreadcrumb, 0, 4)
 	if parent != "" {
 		segments := strings.Split(parent, "/")
@@ -247,7 +263,11 @@ func (h *LibraryHandler) ListWorkDirectories(c *gin.Context) {
 		}
 	}
 
-	c.Header("Cache-Control", "private, max-age=15, stale-while-revalidate=60")
+	c.Header("Cache-Control", "private, no-cache")
+	if strings.HasSuffix(c.FullPath(), "/upstream/api/libraries/:id/directories") {
+		writeUpstreamDirectories(c, libraryID, parent, breadcrumbs, directories, total, page, pageSize, totalPages)
+		return
+	}
 	c.JSON(http.StatusOK, workDirectoryListing{
 		LibraryID:   libraryID,
 		Parent:      parent,

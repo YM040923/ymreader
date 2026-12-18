@@ -30,6 +30,30 @@ func TestRunMigrations(t *testing.T) {
 	}
 }
 
+func TestReaderSyncMigrationKeepsLegacyProgress(t *testing.T) {
+	setupTestDB(t)
+	if _, err := DB().Exec(`DELETE FROM _migrations WHERE version=55;
+		DROP TRIGGER UserComicState_clearPosition;
+		DROP TABLE ReaderMark;
+		DROP TABLE ReaderPreferences;
+		ALTER TABLE UserComicState DROP COLUMN positionRatio;
+		INSERT INTO User (id, username, password) VALUES ('legacy-user','legacy-name','unused');
+		INSERT INTO Comic (id, title, filename, pageCount) VALUES ('legacy-book','book','book.txt',12);
+		INSERT INTO UserComicState (userId, comicId, lastReadPage, lastReadAt) VALUES ('legacy-user','legacy-book',3,CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := RunMigrations(); err != nil {
+			t.Fatal(err)
+		}
+		var page int
+		var ratio sql.NullFloat64
+		if err := DB().QueryRow(`SELECT lastReadPage, positionRatio FROM UserComicState WHERE userId='legacy-user' AND comicId='legacy-book'`).Scan(&page, &ratio); err != nil || page != 3 || ratio.Valid {
+			t.Fatalf("legacy position: page=%d ratio=%v err=%v", page, ratio, err)
+		}
+	}
+}
+
 func TestReadingActivityMigrationUpgradesLegacyDatabase(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
 	legacyDB, err := sql.Open("sqlite", dbPath)

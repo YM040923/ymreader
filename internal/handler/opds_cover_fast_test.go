@@ -14,13 +14,135 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
+	"github.com/nowen-reader/nowen-reader/internal/middleware"
 	"github.com/nowen-reader/nowen-reader/internal/model"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 	"github.com/nowen-reader/nowen-reader/internal/workmodel"
 )
 
+func setupShelfWorkCover(t *testing.T) (*gin.Engine, string, string) {
+	t.Helper()
+	t.Setenv("DATA_DIR", t.TempDir())
+	r := setupTestRouter(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	resetWorkCatalogCache()
+	cookie := createWorkTestUserSession(t, "cover-viewer", "cover-session")
+	createWorkTestLibrary(t, "cover-books", "Books", "private")
+	const root = "封面作品"
+	createWorkTestComics(t, "cover-books", []workTestComic{
+		{ID: "cover-1", Path: root + "/第001话.cbz", Title: "第001话"},
+		{ID: "cover-2", Path: root + "/第002话.cbz", Title: "第002话"},
+	})
+	if err := store.SetUserLibraryAccess("cover-viewer", []store.LibraryAccessReq{{LibraryID: "cover-books", CanView: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDetectedLogicalWorks([]store.LogicalWorkSeed{{LibraryID: "cover-books", RootPath: root, Title: root}}); err != nil {
+		t.Fatal(err)
+	}
+	id := workmodel.StableWorkID("cover-books", root)
+	local, comicID := "local", "cover-2"
+	if err := store.UpdateLogicalWorkCover(id, store.LogicalWorkCoverUpdate{CoverURL: &local, CoverComicID: &comicID}); err != nil {
+		t.Fatal(err)
+	}
+	return r, cookie, id
+}
+
+func TestShelfWorkCoverUsesViewPermissionBeforeCache(t *testing.T) {
+	r, cookie, id := setupShelfWorkCover(t)
+	data := []byte("\x89PNG\r\n\x1a\nshelf-cover")
+	name := archive.WorkCoverCacheName(id)
+	if err := archive.SaveThumbnail(name, data); err != nil {
+		t.Fatal(err)
+	}
+	info, err := archive.StatThumbnail(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := fetchSingleWorkForTest(t, r, cookie, "")
+	want := fmt.Sprintf("/api/works/%s/cover?v=%d", id, info.ModTime().UnixNano())
+	if work.CoverURL != want {
+		t.Fatalf("shelf cover=%q want %q", work.CoverURL, want)
+	}
+	response := performAuthedRequest(r, http.MethodGet, work.CoverURL, nil, cookie)
+	etag := response.Header().Get("ETag")
+	if response.Code != http.StatusOK || response.Body.String() != string(data) || etag == "" ||
+		response.Header().Get("Cache-Control") != "private, max-age=300, must-revalidate" || response.Header().Get("Vary") != "Authorization, Cookie" {
+		t.Fatalf("cover status=%d headers=%v body=%q", response.Code, response.Header(), response.Body.String())
+	}
+	head := performAuthedRequest(r, http.MethodHead, work.CoverURL, nil, cookie)
+	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("ETag") != etag || head.Header().Get("Content-Length") != strconv.Itoa(len(data)) {
+		t.Fatalf("HEAD status=%d headers=%v", head.Code, head.Header())
+	}
+	if w := performAuthedRequest(r, http.MethodGet, work.CoverURL, nil, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous cover status=%d", w.Code)
+	}
+	for _, path := range []string{"/api/opds/work-cover/" + id, "/api/opds/download/cover-2", "/api/comics/cover-2/download"} {
+		if w := performAuthedRequest(r, http.MethodGet, path, nil, cookie); w.Code != http.StatusForbidden {
+			t.Fatalf("view-only %s status=%d body=%s", path, w.Code, w.Body.String())
+		}
+	}
+
+	checkConditional := func(session string, wantStatus int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, work.CoverURL, nil)
+		req.AddCookie(&http.Cookie{Name: middleware.SessionCookie, Value: session})
+		req.Header.Set("If-None-Match", etag)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != wantStatus || (wantStatus != http.StatusNotModified && w.Header().Get("ETag") != "") {
+			t.Fatalf("conditional status=%d want %d headers=%v", w.Code, wantStatus, w.Header())
+		}
+	}
+	checkConditional(cookie, http.StatusNotModified)
+	other := createWorkTestUserSession(t, "other-viewer", "other-session")
+	createWorkTestLibrary(t, "other-books", "Other", "private")
+	if err := store.SetUserLibraryAccess("other-viewer", []store.LibraryAccessReq{{LibraryID: "other-books", CanView: true}}); err != nil {
+		t.Fatal(err)
+	}
+	checkConditional(other, http.StatusForbidden)
+	if _, err := store.DB().Exec(`UPDATE "Library" SET "enabled" = 0 WHERE "id" = 'cover-books'`); err != nil {
+		t.Fatal(err)
+	}
+	checkConditional(cookie, http.StatusForbidden)
+	if _, err := store.DB().Exec(`UPDATE "Library" SET "enabled" = 1, "defaultAccess" = 'public' WHERE "id" = 'cover-books'`); err != nil {
+		t.Fatal(err)
+	}
+	checkConditional(other, http.StatusNotModified)
+	if _, err := store.DB().Exec(`UPDATE "LogicalWork" SET "missingSince" = ? WHERE "id" = ?`, time.Now().UTC(), id); err != nil {
+		t.Fatal(err)
+	}
+	checkConditional(cookie, http.StatusNotFound)
+}
+
+func TestShelfWorkCoverRepresentativeStaysInLibrary(t *testing.T) {
+	r, cookie, id := setupShelfWorkCover(t)
+	path := store.BuildLogicalWorkCoverURL(id)
+	if path != "/api/works/"+id+"/cover" {
+		t.Fatalf("uncached URL=%q", path)
+	}
+	data := []byte("\x89PNG\r\n\x1a\nrepresentative")
+	if err := archive.SaveThumbnail(archive.ThumbnailCacheName("cover-2"), data); err != nil {
+		t.Fatal(err)
+	}
+	w := performAuthedRequest(r, http.MethodGet, path, nil, cookie)
+	if w.Code != http.StatusOK || w.Body.String() != string(data) || w.Header().Get("Vary") != "Authorization, Cookie" || !strings.HasPrefix(w.Header().Get("Cache-Control"), "private,") {
+		t.Fatalf("fallback status=%d headers=%v body=%q", w.Code, w.Header(), w.Body.String())
+	}
+	createWorkTestLibrary(t, "hidden-books", "Hidden", "private")
+	if _, err := store.DB().Exec(`UPDATE "Comic" SET "libraryId" = 'hidden-books' WHERE "id" = 'cover-2'`); err != nil {
+		t.Fatal(err)
+	}
+	w = performAuthedRequest(r, http.MethodGet, path, nil, cookie)
+	if w.Code != http.StatusNotFound || w.Header().Get("ETag") != "" {
+		t.Fatalf("moved representative status=%d headers=%v", w.Code, w.Header())
+	}
+}
+
 func TestWorkCoverFastUsesPersistedWorkWithoutLoadingFullCatalog(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
 	setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)
@@ -220,6 +342,7 @@ func TestWorkCoverFastFallsBackToRepresentativeComicCover(t *testing.T) {
 }
 
 func TestWorkCoverFastFallsBackToLegacyWorkCatalogWhenLogicalWorkIsMissing(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
 	setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)
@@ -295,6 +418,7 @@ func TestWorkCoverFastRequiresDownloadPermissionForPersistedWork(t *testing.T) {
 
 func setupPersistedFastWorkCover(t *testing.T) (*OPDSHandler, *model.User, string, string, []byte) {
 	t.Helper()
+	t.Setenv("DATA_DIR", t.TempDir())
 	setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)

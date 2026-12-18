@@ -51,6 +51,45 @@ func TestInitDB(t *testing.T) {
 	}
 }
 
+func TestDatabaseWriterReservation(t *testing.T) {
+	setupTestDB(t)
+	if writeDB == DB() || writeDB.Stats().MaxOpenConnections != 1 {
+		t.Fatal("file-backed databases should have a dedicated single writer")
+	}
+	var writerPath string
+	if err := writeDB.QueryRow(`PRAGMA database_list`).Scan(new(int), new(string), &writerPath); err != nil || writerPath == "" || writerPath != GetDBStats().Path {
+		t.Fatalf("writer %q differs from reader %+v: %v", writerPath, GetDBStats(), err)
+	}
+	var enabled bool
+	if err := writeDB.QueryRow(`PRAGMA foreign_keys`).Scan(&enabled); err != nil || !enabled {
+		t.Fatalf("writer foreign keys: %t %v", enabled, err)
+	}
+	tx, err := writeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var readerTables, writerTables int
+	if err := DB().QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&readerTables); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&writerTables); err != nil || writerTables != readerTables {
+		t.Fatalf("%s: %d on writer vs %d on reader: %v", writerPath, writerTables, readerTables, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO Comic(id,filename,title) VALUES('reservation','file.cbz','Test')`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := CountComics(); err != nil || n != 0 {
+		t.Fatalf("reader saw pending writes: %d %v", n, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := CountComics(); err != nil || n != 1 {
+		t.Fatalf("reader missed committed writes: %d %v", n, err)
+	}
+}
+
 func TestUserCRUD(t *testing.T) {
 	setupTestDB(t)
 

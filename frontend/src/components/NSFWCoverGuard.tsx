@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import { BookOpen, Eye, EyeOff } from "lucide-react";
+import { driveCoverId } from "@/hooks/useDrive115Visible";
 
 interface NSFWCoverGuardProps {
   src?: string | null;
@@ -23,27 +24,11 @@ interface NSFWCoverGuardProps {
 function DefaultCover({ title, className = "" }: { title: string; className?: string }) {
   return (
     <div
-      className={`absolute inset-0 flex flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-slate-100 via-slate-200 to-slate-300 text-slate-500 dark:from-slate-800 dark:via-slate-900 dark:to-slate-950 dark:text-slate-300 ${className}`}
+      className={`absolute inset-0 flex flex-col items-center justify-center gap-3 overflow-hidden bg-surface p-2 text-foreground ${className}`}
       aria-label={title || "默认封面"}
     >
-      <div className="absolute inset-x-4 top-4 h-px bg-white/40 dark:bg-white/10" />
-      <div className="absolute inset-y-4 left-4 w-px bg-white/40 dark:bg-white/10" />
-      <div className="absolute -right-8 -top-10 h-24 w-24 rounded-full bg-white/40 blur-2xl dark:bg-white/10" />
-      <div className="absolute -bottom-12 -left-10 h-28 w-28 rounded-full bg-accent/20 blur-3xl" />
-
-      <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl border border-white/50 bg-white/45 shadow-sm backdrop-blur-sm dark:border-white/10 dark:bg-white/10">
-        <BookOpen className="h-7 w-7 text-accent/80" strokeWidth={1.8} />
-      </div>
-      <div className="relative mt-4 px-4 text-center">
-        <p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-slate-400 dark:text-slate-500">
-          No Cover
-        </p>
-        {title && (
-          <p className="mt-2 line-clamp-2 text-xs font-semibold leading-snug text-slate-600 dark:text-slate-200">
-            {title}
-          </p>
-        )}
-      </div>
+      <BookOpen className="h-6 w-6 shrink-0 text-accent" strokeWidth={1.7} aria-hidden="true" />
+      {title && <p className="line-clamp-3 max-w-full text-balance break-words text-center text-sm font-semibold leading-snug">{title}</p>}
     </div>
   );
 }
@@ -72,6 +57,7 @@ export default function NSFWCoverGuard({
   const [loadFailed, setLoadFailed] = useState(false);
   const [reportedFallbackLoad, setReportedFallbackLoad] = useState(false);
   const safeSrc = typeof src === "string" ? src.trim() : "";
+  const driveId = driveCoverId(safeSrc);
   const hasValidSrc = safeSrc.length > 0;
   const showFallback = !hasValidSrc || loadFailed;
   const shouldBlur = isNSFW && blurEnabled && !revealed;
@@ -94,7 +80,8 @@ export default function NSFWCoverGuard({
     : { width: width || 200, height: height || 280 };
 
   return (
-    <div className="relative w-full h-full group" onClick={shouldBlur ? (e) => { e.preventDefault(); e.stopPropagation(); } : onClick}>
+    <div className="relative w-full h-full group" data-drive115={driveId} data-cover-url={driveId ? safeSrc : undefined}
+      onClick={shouldBlur ? (e) => { e.preventDefault(); e.stopPropagation(); } : onClick}>
       {showFallback ? (
         <DefaultCover
           title={alt}

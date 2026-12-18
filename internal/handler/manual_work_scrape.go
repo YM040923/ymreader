@@ -43,19 +43,13 @@ func (h *MetadataHandler) StartLibraryWorkScrapeTask(c *gin.Context) {
 		Force bool `json:"force"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	query := c.Request.URL.Query()
-	query.Set("libraryId", libraryID)
-	c.Request.URL.RawQuery = query.Encode()
-	targets, err := discoverMetadataTargets(c, nil)
+	works, err := service.LibraryScrapeWorks(libraryID)
+	if err == nil {
+		err = service.PrepareLibraryScrapeWorks(works)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to discover library Works"})
 		return
-	}
-	works := make([]service.Work, 0, len(targets))
-	for _, target := range targets {
-		if target.EntityType == "work" && target.Work != nil && target.Work.LibraryID == libraryID {
-			works = append(works, *target.Work)
-		}
 	}
 	task, err := service.StartManualWorkScrapeTask(libraryID, works, body.Force)
 	if err != nil {

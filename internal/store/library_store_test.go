@@ -45,6 +45,33 @@ func TestGetLibraryWorkCountsFallsBackToDistinctRootsBeforeLogicalWorksPersist(t
 	}
 }
 
+func TestLibraryOrderIsAtomic(t *testing.T) {
+	setupTestDB(t)
+	if err := RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	local := &model.Library{Name: "Local", RootPath: "/local", Enabled: true, Type: "comic", ScanEnabled: true}
+	if err := CreateLibrary(local); err != nil {
+		t.Fatal(err)
+	}
+	remote, err := CreateDrive115Library("1", "123", "Folder", "Cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ReorderLibraries([]string{local.ID, remote, "default"}); !ok || err != nil {
+		t.Fatalf("order: %v, %v", ok, err)
+	}
+	for _, ids := range [][]string{{local.ID, remote}, {remote, remote, "default"}, {remote, "missing", local.ID}} {
+		if ok, err := ReorderLibraries(ids); ok || err != nil {
+			t.Fatalf("invalid list %v: %v, %v", ids, ok, err)
+		}
+	}
+	libs, err := GetAllLibraries()
+	if err != nil || len(libs) != 3 || libs[0].ID != local.ID || libs[1].ID != remote || libs[1].SortOrder != 1 || libs[2].ID != "default" || !libs[0].ScanEnabled || !IsDrive115Root(libs[1].RootPath) {
+		t.Fatalf("partial change: %+v, %v", libs, err)
+	}
+}
+
 func TestLibraryCRUD(t *testing.T) {
 	setupTestDB(t)
 

@@ -35,6 +35,26 @@ for (const origin of ["/books?page=2", "/favorites?page=3", "/group/7", "/comic/
   history.dispose();
 }
 
+{
+  const books = '/books?view=files&page=2';
+  const detail = '/work/w?comicId=c&unitId=u';
+  const history = createMemoryRouter([{ path: '*', element: null }], { initialEntries: [books, detail] });
+  const module = { exports: {} };
+  vm.runInNewContext(compile(navigationSource), {
+    module, exports: module.exports, window: { history: { state: { idx: 2 } } },
+    require: () => ({ useNavigate: () => history.navigate }),
+  });
+  const router = module.exports.useRouter();
+  await router.push('/reader/c?workId=w&unitId=u', { fromWorkDetail: 'w' });
+  await router.replace('/reader/next?workId=w&unitId=n', history.state.location.state);
+  assert.equal(history.state.location.state.fromWorkDetail, 'w');
+  router.back('/work/w');
+  assert.equal(history.state.location.pathname + history.state.location.search, detail);
+  router.back('/books');
+  assert.equal(history.state.location.pathname + history.state.location.search, books);
+  history.dispose();
+}
+
 for (const state of [{ idx: 0 }, null]) {
   const history = createMemoryRouter([{ path: "*", element: null }], { initialEntries: ["/reader/book-a"] });
   let pending;
@@ -51,7 +71,11 @@ for (const state of [{ idx: 0 }, null]) {
   history.dispose();
 }
 
-// Run the actual page initializer and URL-sync effects without loading the whole UI.
+// Run the scoped shelf initializer and URL-sync effects without loading the whole UI.
+const shelfModel = {};
+vm.runInNewContext(compile(fs.readFileSync(new URL('../src/app/books/shelf-model.ts', import.meta.url), 'utf8')), {
+  exports: shelfModel, URLSearchParams,
+});
 const booksSource = fs.readFileSync(new URL("../src/app/books/page.tsx", import.meta.url), "utf8");
 const ast = ts.createSourceFile("books.tsx", booksSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let pageInitializer;
@@ -76,8 +100,8 @@ assert.ok(pageInitializer && pageEffect && searchEffect);
 
 function makePage(url, savedPage = "18", favoritesView = false) {
   const location = new URL(url, "http://localhost");
-  const key = "homePage";
-  const storage = new Map([[key, savedPage]]);
+  const key = shelfModel.shelfKey('/nas', 'u', [], 'works');
+  const storage = new Map([[key, JSON.stringify({ page: Number(savedPage) })]]);
   const state = { idx: 4, key: "list-entry", usr: { previous: "kept" } };
   const history = {
     state,
@@ -87,7 +111,10 @@ function makePage(url, savedPage = "18", favoritesView = false) {
     },
   };
   const context = vm.createContext({
-    URLSearchParams, window: { location, history }, pageResetGuardRef: { current: false },
+    URLSearchParams, window: { location, history }, account: 'u', mode: 'works', positionKey: key,
+    initialPosition: shelfModel.restorePosition(location.searchParams, JSON.parse(storage.get(key)), false),
+    selectedLibraryIds: [], browseDirectories: false, directory: '', directoryPage: 1, focus: '',
+    localStorage: { setItem: (name, value) => storage.set(name, value) },
     sessionStorage: {
       getItem: (name) => storage.get(name) ?? null,
       setItem: (name, value) => storage.set(name, value),
@@ -108,11 +135,11 @@ for (const favorites of [false, true]) {
   assert.equal(page.location.pathname, favorites ? "/nas/favorites" : "/nas/books");
   assert.equal(page.location.searchParams.get("page"), "2");
   assert.equal(page.location.hash, "#list");
-  assert.equal(page.storage.get(page.key), "2");
+  assert.equal(JSON.parse(page.storage.get(page.key)).page, 2);
   page.context.currentPage = 1;
   vm.runInContext(compile(`(${pageEffect})()`), page.context);
   assert.equal(page.location.searchParams.has("page"), false);
-  assert.equal(page.storage.has(page.key), false, "Page one clears the previous stored page immediately");
+  assert.equal(JSON.parse(page.storage.get(page.key)).page, 1, "Page one supersedes the previous saved page immediately");
 }
 assert.equal(makePage("/books").context.currentPage, 18);
 assert.equal(makePage("/books?search=new").context.currentPage, 1);

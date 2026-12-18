@@ -50,7 +50,6 @@ export { subscribe, getSnapshot } from "./stores/scraper-core";
 export {
   setBatchMode,
   setScrapeScope,
-  setShowResults,
   setUpdateTitle,
   setSkipCover,
   loadStats,

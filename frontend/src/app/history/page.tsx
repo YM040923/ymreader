@@ -424,7 +424,7 @@ function HistoryCard({ comic, onDelete, deleting }: { comic: Comic; onDelete: (c
             </Link>
             {!finished && (comic.pageCount || 0) > 0 && (
               <Link
-                href={comic.readHref || comic.detailHref || `/work/${comic.id}`}
+                state={comic.readState} href={comic.readHref || comic.detailHref || `/work/${comic.id}`}
                 className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium bg-accent/10 text-accent hover:bg-accent/20 transition-all"
               >
                 继续阅读

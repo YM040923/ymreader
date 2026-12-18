@@ -25,13 +25,15 @@ import (
 var (
 	unitVolumeRe         = regexp.MustCompile(`(?i)^vol(?:ume)?\s*\.?\s*0*(\d+(?:\.\d+)?)\s*(.*)$`)
 	unitChapterRe        = regexp.MustCompile(`(?i)^ch(?:apter)?\s*\.?\s*0*(\d+(?:\.\d+)?(?:\s*-\s*0*\d+)?)\s*(.*)$`)
-	unitEpisodeRe        = regexp.MustCompile(`(?i)^ep(?:isode)?\s*\.?\s*0*(\d+(?:\.\d+)?)\s*(.*)$`)
+	unitEpisodeRe        = regexp.MustCompile(`(?i)^(?:ep(?:isode)?|scene)[\s._-]*0*(\d+(?:\.\d+)?)\s*(.*)$`)
+	unitHalfRe           = regexp.MustCompile(`^(?:第\s*)?(\d+)[·・](\d+)(?:[话話])?(?:[\s:：_-]+|$)(.*)$`)
+	unitPartRe           = regexp.MustCompile(`^(?:第\s*)?(\d+)(?:[话話])?[（(]?([上中下])[）)]?(?:[\s:：_-]+|$)(.*)$`)
+	unitPlainRe          = regexp.MustCompile(`^(\d{1,5}(?:\.\d+)?)$`)
 	unitChineseRe        = regexp.MustCompile(`^第\s*(0*\d+(?:\.\d+)?(?:\s*-\s*0*\d+)?)\s*(话|話|卷|回|章|册|冊)\s*(.*)$`)
 	unitChineseNumeralRe = regexp.MustCompile(`^第\s*([零〇一二三四五六七八九十百千万两]+)\s*(话|話|卷|回|章|册|冊)\s*(.*)$`)
-	unitChineseBareRe    = regexp.MustCompile(`^第\s*(0*\d+)\s*[_\s]\s*(\S.*)$`)
-	unitBareNumberRe     = regexp.MustCompile(`^0*(\d+)\s+(\S.*)$`)
-	unitBonusRe          = regexp.MustCompile(`^番外\s*0*(\d+)?\s*[-_－—:：·]?\s*(.*)$`)
-	unitExtraRe          = regexp.MustCompile(`(?i)^extra\s*0*(\d+)?\s*[-_－—:：·]?\s*(.*)$`)
+	unitBareNumberRe     = regexp.MustCompile(`^(?:第\s*)?(\d+(?:\.\d+)?)[_\s]+(\S.*)$`)
+	unitBonusRe          = regexp.MustCompile(`^番外\s*(\d+(?:\.\d+)?)\s*(.*)$`)
+	unitExtraRe          = regexp.MustCompile(`(?i)^extra\s*(?:(\d+(?:\.\d+)?)|[-_－—:：·])\s*(.*)$`)
 )
 
 // formatUnitLabel 把一条原始章节名整理成展示用文本。
@@ -42,9 +44,14 @@ func formatUnitLabel(label, workTitle string) string {
 		return ""
 	}
 	cleaned := stripUnitWorkPrefix(label, workTitle)
-	// 带分区前缀的标签保留「第一季 / 第001话」这类层级，只整理最后一段
 	if parts := strings.Split(cleaned, " / "); len(parts) > 1 {
-		parts[len(parts)-1] = formatUnitSegment(parts[len(parts)-1])
+		for i, part := range parts {
+			part = stripUnitWorkPrefix(strings.TrimSpace(part), workTitle)
+			if i == len(parts)-1 || unitVolumeRe.MatchString(part) {
+				part = formatUnitSegment(part)
+			}
+			parts[i] = part
+		}
 		return strings.Join(parts, " / ")
 	}
 	return formatUnitSegment(cleaned)
@@ -65,7 +72,8 @@ func stripUnitWorkPrefix(label, workTitle string) string {
 	if rest == "" {
 		return label
 	}
-	if !startsWithUnitSeparator(rest) && !startsWithUnitMarker(rest) {
+	spaced := len(rest) < len(label)-len(workTitle)
+	if !startsWithUnitSeparator(rest) && !startsWithUnitMarker(rest) && !(spaced && unitSequenceRe.MatchString(rest)) {
 		return label
 	}
 	rest = strings.TrimLeft(rest, " \t\r\n-_－—–/·:：")
@@ -81,12 +89,23 @@ func startsWithUnitSeparator(value string) bool {
 
 func startsWithUnitMarker(value string) bool {
 	lower := strings.ToLower(strings.TrimSpace(value))
-	for _, marker := range []string{"第", "番外", "特别篇", "特典", "序章", "终章", "終章", "后记", "後記", "vol", "ch", "ep", "extra", "prologue", "epilogue", "season", "part"} {
+	for _, marker := range []string{"第", "序章", "终章", "終章", "vol", "ch", "ep", "scene", "prologue", "epilogue", "season", "part"} {
 		if strings.HasPrefix(lower, marker) {
 			return true
 		}
 	}
-	return false
+	return unitSupplementRe.MatchString(value)
+}
+
+func formatNumberedChapter(name string) string {
+	rest := strings.TrimLeft(name, "0123456789")
+	if rest == name || unitPartRe.MatchString(name) || unitHalfRe.MatchString(name) || unitPlainRe.MatchString(name) {
+		return name
+	}
+	if len(rest) > 1 && rest[0] == '.' && rest[1] >= '0' && rest[1] <= '9' {
+		return name
+	}
+	return joinUnitHeading("第"+normalizeUnitNumber(name[:len(name)-len(rest)])+"话", strings.TrimLeft(rest, "、."))
 }
 
 // formatUnitSegment 整理单个章节/卷名。
@@ -94,6 +113,18 @@ func formatUnitSegment(segment string) string {
 	segment = strings.TrimSpace(segment)
 	if segment == "" || segment == "全文" {
 		return segment
+	}
+	if strings.HasPrefix(segment, "附 ") && isSupplementLabel(segment) {
+		segment = strings.TrimSpace(strings.TrimPrefix(segment, "附 "))
+	}
+	if m := unitHalfRe.FindStringSubmatch(segment); m != nil {
+		return joinUnitHeading("第"+normalizeUnitNumber(m[1])+"."+m[2]+"话", m[3])
+	}
+	if m := unitPartRe.FindStringSubmatch(segment); m != nil {
+		return joinUnitHeading("第"+normalizeUnitNumber(m[1])+"话（"+m[2]+"）", m[3])
+	}
+	if m := unitPlainRe.FindStringSubmatch(segment); m != nil {
+		return "第" + normalizeUnitNumber(m[1]) + "话"
 	}
 	if m := unitVolumeRe.FindStringSubmatch(segment); m != nil {
 		return joinUnitHeading("第"+normalizeUnitNumber(m[1])+"卷", m[2])
@@ -109,9 +140,6 @@ func formatUnitSegment(segment string) string {
 	}
 	if m := unitChineseNumeralRe.FindStringSubmatch(segment); m != nil {
 		return joinUnitHeading("第"+m[1]+m[2], m[3])
-	}
-	if m := unitChineseBareRe.FindStringSubmatch(segment); m != nil && !startsWithSectionWord(m[2]) {
-		return "第" + normalizeUnitNumber(m[1]) + "话 " + cleanUnitTitle(m[2])
 	}
 	if m := unitBonusRe.FindStringSubmatch(segment); m != nil {
 		return joinUnitHeading(withUnitNumber("番外", m[1]), m[2])
@@ -170,20 +198,6 @@ func normalizeUnitNumber(raw string) string {
 		return "0"
 	}
 	return trimmed
-}
-
-// unitSortRank 给阅读单元分组：正篇=0，番外/特别篇=1。
-// 番外按字典序总是排在「第…话」前面，排序时需要显式压到最后。
-func unitSortRank(label string) int {
-	for _, segment := range strings.Split(label, " / ") {
-		segment = strings.ToLower(strings.TrimSpace(segment))
-		for _, marker := range []string{"番外", "特别篇", "特別篇", "特典", "后记", "後記", "extra", "special", "omake", "bonus"} {
-			if strings.HasPrefix(segment, marker) {
-				return 1
-			}
-		}
-	}
-	return 0
 }
 
 // startsWithSectionWord 防止把「2 季」「3 部」这类分区名当成章节编号。

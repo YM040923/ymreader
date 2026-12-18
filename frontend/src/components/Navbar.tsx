@@ -1,34 +1,124 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Search,
-  Upload,
-  BookMarked,
-  Loader2,
-  Sun,
-  Moon,
-  Brain,
-  Database,
-  RefreshCw,
-  Tag,
-  MoreVertical,
-  Settings,
-  LogOut,
-  Globe,
-  Clock,
-  PanelTopClose,
+  BarChart3, BookOpen, Brain, Check, ChevronDown, Database, History, Loader2,
+  LogOut, Monitor, Moon, MoreHorizontal, PanelTopClose, RefreshCw, Search, Settings,
+  Sun, Tag, Upload, Wrench, X,
 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useTranslation } from "@/lib/i18n";
-import { useTheme } from "@/lib/theme-context";
+import { useLocale, useTranslation } from "@/lib/i18n";
+import { palettes, useTheme, type Palette } from "@/lib/theme-context";
 import { useAuth } from "@/lib/auth-context";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
 import { useScraperStore } from "@/hooks/useScraperStore";
-import { useSiteSettings } from "@/hooks/useSiteSettings";
+import { getSiteIconUrl, useSiteSettings } from "@/hooks/useSiteSettings";
 import { useShellChrome } from "@/lib/shell-chrome";
-import { apiPath } from "@/lib/base-path";
+import "./app-shell-material.css";
+
+// 只映射站点接口的默认值，不写回配置，也不替换自设名称中的字样。
+export function displaySiteName(configured: string) {
+  const name = configured.trim();
+  return !name || name === "NowenReader" ? "YMReader" : name;
+}
+
+export function SiteMark({ icon }: { icon: string }) {
+  if (icon) return <img className="site-mark" src={getSiteIconUrl()} alt="" />;
+  return (
+    <svg className="site-mark" aria-hidden="true" viewBox="0 0 28 30" fill="currentColor">
+      <path d="M1 1H6.6L12.2 13 1 15.5ZM10 1H24L15.1 12.3ZM27 2V29H16V16.2ZM1 18.5 13 15.9V29H1Z" />
+    </svg>
+  );
+}
+
+// 弹层的首个按钮是打开它的入口。主动关闭时归还焦点，点到外面时不抢焦点。
+function useShellPopup() {
+  const root = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+
+  function close() {
+    setOpen(false);
+    root.current?.querySelector("button")?.focus();
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent | FocusEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      close();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  return { root, open, toggle: () => setOpen(value => !value), close };
+}
+
+export function ThemeSwitcher() {
+  const t = useTranslation();
+  const { preference, setTheme, palette, setPalette } = useTheme();
+  const { locale } = useLocale();
+  const en = locale === "en";
+  const paletteLabel = palettes[palette][en ? 1 : 0];
+  const popup = useShellPopup();
+  const themes = [
+    { value: "light", label: t.siteSettings.themeLight, icon: Sun },
+    { value: "dark", label: t.siteSettings.themeDark, icon: Moon },
+    { value: "system", label: t.siteSettings.themeSystem, icon: Monitor },
+  ] as const;
+  const { icon: Icon, label } = themes.find(item => item.value === preference)!;
+
+  return (
+    <div ref={popup.root} className="shell-theme">
+      <button
+        type="button"
+        className="shell-icon-button"
+        title={`${t.siteSettings.theme} · ${label} · ${paletteLabel}`}
+        aria-label={`${t.siteSettings.theme} · ${label} · ${paletteLabel}`}
+        aria-expanded={popup.open}
+        aria-controls={popup.open ? "shell-theme-options" : undefined}
+        onClick={popup.toggle}
+      >
+        <Icon aria-hidden="true" />
+        <span className="shell-theme-dot" aria-hidden="true" />
+      </button>
+      {popup.open && (
+        <div id="shell-theme-options" className="shell-popup shell-theme-popup" role="group" aria-label={t.siteSettings.theme}>
+          {themes.map(({ value, label, icon: OptionIcon }) => (
+            <button
+              type="button"
+              key={value}
+              className="shell-menu-action"
+              aria-pressed={preference === value}
+              onClick={() => { setTheme(value); popup.close(); }}
+            >
+              <OptionIcon aria-hidden="true" />{label}
+              {preference === value && <Check aria-hidden="true" className="ml-auto" />}
+            </button>
+          ))}
+          <div role="group" aria-label={en ? "Color palette" : "主题色"} className="shell-palettes">
+            <strong>{en ? "Color palette" : "主题色"}</strong>
+            {(Object.keys(palettes) as Palette[]).map(key => (
+              <button type="button" key={key} data-palette={key} aria-pressed={key === palette} onClick={() => setPalette(key)}>
+                <span aria-hidden="true">{key === palette && <Check />}</span>{palettes[key][en ? 1 : 0]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface NavbarProps {
   searchQuery: string;
@@ -39,6 +129,9 @@ interface NavbarProps {
   onAiSearchModeChange?: (mode: boolean) => void;
   onScanLibrary?: () => void;
   scanning?: boolean;
+  searchPlaceholder?: string;
+  dashboardTitle?: string;
+  onSearchSubmit?: () => void;
 }
 
 export default function Navbar({
@@ -50,374 +143,246 @@ export default function Navbar({
   onAiSearchModeChange,
   onScanLibrary,
   scanning,
+  searchPlaceholder,
+  dashboardTitle,
+  onSearchSubmit,
 }: NavbarProps) {
-  const [isSearchFocused, setIsSearchFocused] = useState(false);
   const t = useTranslation();
-  const { theme, toggleTheme } = useTheme();
-  const { user, logout } = useAuth();
-  const isAdmin = user?.role === "admin";
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const scraperT = (t as any).scraper || {};
-  const { batchRunning } = useScraperStore();
-  const { siteName, siteIcon, scraperEnabled } = useSiteSettings();
+  const { locale } = useLocale();
+  const en = locale === "en";
+  const { user } = useAuth();
+  const { siteName, siteIcon } = useSiteSettings();
+  const brand = displaySiteName(siteName);
   const { topbarHidden, toggleTopbar, showTopbar } = useShellChrome();
+  const search = useShellPopup();
+  const account = useShellPopup();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const name = user?.nickname?.trim() || user?.username || "";
+  const searchLabel = en ? "Search library" : "搜索书库";
+  const aiLabel = en ? "AI semantic search" : "AI 语义搜索";
+  const clearLabel = en ? "Clear search" : "清除搜索";
+  const uploadLabel = uploading ? t.navbar.uploading : t.navbar.upload;
+  const scanLabel = scanning ? (t.dataQa?.scanning || t.common.loading) : t.navbar.scanLibrary;
+  const hideLabel = en ? "Hide top bar" : "收起顶栏";
+  const showLabel = en ? "Show top bar" : "展开顶栏";
+  const canScan = user?.role === "admin" ? onScanLibrary : undefined;
 
   return (
     <>
-      <nav
-        className="shell-topbar fixed top-0 left-0 right-0 z-50 h-14 border-b border-border/50 bg-surface/80 backdrop-blur-2xl backdrop-saturate-200 transition-[left,height,border-color] duration-300 ease-out sm:h-16 lg:left-[var(--shell-sidebar-width)] lg:h-[var(--shell-topbar-height)]"
-        aria-hidden={topbarHidden}
-      >
-        <div className="shell-topbar-inner mx-auto flex h-full max-w-[1760px] items-center justify-between px-6 sm:px-8 lg:px-12 transition-opacity duration-200">
-        {/* Logo — 点击返回仪表盘 */}
-        <Link
-          href="/"
-          className="flex items-center gap-2 sm:gap-2.5 shrink-0 rounded-xl transition-opacity hover:opacity-80 lg:hidden"
-          title={t.navbar?.backToDashboard || "返回仪表盘"}
-        >
-          {siteIcon ? (
-            <img src={apiPath(`/api/site-settings/icon?t=${Date.now()}`)} alt="Site Icon" className="h-7 w-7 sm:h-8 sm:w-8 rounded-lg object-contain" />
-          ) : (
-            <div className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-lg bg-accent shadow-lg shadow-accent/20">
-              <BookMarked className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-white" />
-            </div>
-          )}
-          <span className="hidden sm:inline text-xs font-bold tracking-tight text-foreground text-balance">
-            {siteName}
-          </span>
-        </Link>
-
-        {/* Search Bar */}
-        <div className="flex flex-1 items-center justify-center px-2 sm:px-8">
-          <div
-            className={`relative flex w-full max-w-xl lg:max-w-2xl xl:max-w-3xl items-center transition-all duration-300 ${
-              isSearchFocused ? "max-w-2xl lg:max-w-3xl xl:max-w-4xl" : ""
-            }`}
+      <header className={`shell-topbar fixed top-0 left-0 right-0 z-40 lg:left-[var(--shell-sidebar-width)] ${dashboardTitle ? "dashboard-topbar" : "app-shell-navbar"}`}>
+        <div className="shell-topbar-inner">
+          <Link
+            href="/"
+            className="flex min-w-0 items-center gap-2 lg:hidden"
+            title={brand}
+            aria-label={`${brand} · ${en ? "Home" : "首页"}`}
           >
-            {/* AI Search Toggle */}
-            {onAiSearchModeChange && (
+            <SiteMark icon={siteIcon} />
+            <span className="site-wordmark">{brand}</span>
+          </Link>
+          <h1 className="hidden truncate text-base font-semibold lg:block">{dashboardTitle || t.mobileNav.library}</h1>
+
+          <div className="shell-tools">
+            <div ref={search.root} className="library-search-control">
               <button
                 type="button"
-                onClick={() => onAiSearchModeChange(!aiSearchMode)}
-                className={`absolute left-2 z-10 flex h-6 items-center gap-1 rounded-md px-1.5 text-[10px] font-medium transition-all ${
-                  aiSearchMode
-                    ? "bg-purple-500/20 text-purple-400"
-                    : "text-muted hover:text-foreground"
-                }`}
-                title={aiSearchMode ? "AI 语义搜索" : "普通搜索"}
+                className="shell-icon-button shell-search-button"
+                aria-label={searchLabel}
+                title={searchQuery ? `${searchLabel}: ${searchQuery}` : searchLabel}
+                aria-haspopup="dialog"
+                aria-expanded={search.open}
+                aria-controls={search.open ? "shell-search" : undefined}
+                data-active={!!searchQuery || aiSearchMode}
+                onClick={search.toggle}
               >
-                <Brain className="h-3 w-3" />
+                <Search aria-hidden="true" />
+                <span className="hidden truncate lg:block">{searchQuery || (aiSearchMode ? aiLabel : searchLabel)}</span>
+              </button>
+              {search.open && (
+                <section id="shell-search" className="shell-popup library-search-popover" role="dialog" aria-label={searchLabel}>
+                  <form
+                    className="flex min-w-0 items-center gap-1"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if ((event.nativeEvent as SubmitEvent & { isComposing?: boolean }).isComposing) return;
+                      onSearchSubmit?.();
+                      search.close();
+                    }}
+                  >
+                    <button type="submit" className="shell-icon-button" aria-label={t.reader.search}>
+                      <Search aria-hidden="true" />
+                    </button>
+                    <input
+                      ref={inputRef}
+                      autoFocus
+                      type="search"
+                      enterKeyHint="search"
+                      aria-label={aiSearchMode ? aiLabel : searchLabel}
+                      placeholder={aiSearchMode ? t.navbar.aiSearchPlaceholder : searchPlaceholder || t.navbar.searchPlaceholder}
+                      value={searchQuery}
+                      onChange={(event) => onSearchChange(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
+                      }}
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="shell-icon-button"
+                        aria-label={clearLabel}
+                        title={clearLabel}
+                        onClick={() => { onSearchChange(""); inputRef.current?.focus(); }}
+                      >
+                        <X aria-hidden="true" />
+                      </button>
+                    )}
+                    <button type="button" onClick={search.close} className="h-11 shrink-0 px-2 text-sm text-muted hover:text-foreground">
+                      {t.common.close}
+                    </button>
+                  </form>
+                  {onAiSearchModeChange && (
+                    <button
+                      type="button"
+                      className="shell-menu-action library-search-mode"
+                      role="switch"
+                      aria-checked={aiSearchMode}
+                      onClick={() => { onAiSearchModeChange(!aiSearchMode); inputRef.current?.focus(); }}
+                    >
+                      <Brain aria-hidden="true" />{aiLabel}
+                      {aiSearchMode && <Check aria-hidden="true" className="ml-auto" />}
+                    </button>
+                  )}
+                </section>
+              )}
+            </div>
+            {dashboardTitle && canScan && (
+              <button type="button" onClick={canScan} disabled={scanning} className="shell-icon-button shell-scan" aria-label={scanLabel} title={scanLabel}>
+                <RefreshCw aria-hidden="true" className={scanning ? "animate-spin" : ""} />
               </button>
             )}
-            <Search className={`absolute ${onAiSearchModeChange ? "left-10" : "left-3"} h-4 w-4 text-muted`} />
-            <input
-              type="text"
-              placeholder={aiSearchMode
-                ? (t.navbar?.aiSearchPlaceholder || "用自然语言搜索，如「关于巨人的漫画」")
-                : t.navbar.searchPlaceholder
-              }
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              onFocus={() => setIsSearchFocused(true)}
-              onBlur={() => setIsSearchFocused(false)}
-              className={`h-10 sm:h-11 w-full rounded-xl border bg-card/50 ${onAiSearchModeChange ? "pl-16" : "pl-10"} pr-4 text-sm text-foreground placeholder:text-muted/60 outline-none transition-all duration-300 focus:bg-card focus:ring-2 ${
-                aiSearchMode
-                  ? "border-purple-500/40 focus:border-purple-500/60 focus:ring-purple-500/20"
-                  : "border-border/60 focus:border-accent/50 focus:ring-accent/20"
-              }`}
-            />
+            {/* 上传由页面按可管理书库授权，不限定为站点管理员。 */}
+            {onUpload && (
+              <button type="button" onClick={onUpload} disabled={uploading} className="shell-icon-button" aria-label={uploadLabel} title={uploadLabel}>
+                {uploading ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Upload aria-hidden="true" />}
+              </button>
+            )}
+            <ThemeSwitcher />
+            <LanguageSwitcher />
+            {user && (
+              <div ref={account.root} className="dashboard-user-menu">
+                <button
+                  type="button"
+                  className="shell-user-button"
+                  onClick={account.toggle}
+                  aria-label={`${en ? "User menu" : "用户菜单"} · ${name}`}
+                  aria-expanded={account.open}
+                  aria-controls={account.open ? "shell-user-menu" : undefined}
+                  title={name}
+                >
+                  <span className="truncate">{name}</span>
+                  <ChevronDown aria-hidden="true" size={14} className={`shrink-0 ${account.open ? "rotate-180" : ""}`} />
+                  <MoreHorizontal aria-hidden="true" size={20} />
+                </button>
+                {account.open && (
+                  <MoreMenu
+                    onClose={account.close}
+                    onScanLibrary={canScan}
+                    compactScan={!!dashboardTitle}
+                    scanning={scanning}
+                    scanLabel={scanLabel}
+                  />
+                )}
+              </div>
+            )}
+            <button type="button" onClick={toggleTopbar} title={hideLabel} aria-label={hideLabel} className="shell-icon-button shell-hide-topbar">
+              <PanelTopClose aria-hidden="true" />
+            </button>
           </div>
         </div>
-
-        {/* Right Actions */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-          {/* Upload — 仅管理员可见（桌面端保留主按钮，移动端收入菜单） */}
-          {onUpload && (
-          <button
-            onClick={onUpload}
-            disabled={uploading}
-            className="hidden sm:flex h-8 sm:h-9 items-center gap-1.5 sm:gap-2 rounded-xl bg-accent px-2.5 sm:px-4 text-sm font-medium text-white transition-all duration-200 hover:bg-accent-hover hover:shadow-lg hover:shadow-accent/30 disabled:opacity-50"
-          >
-            {uploading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Upload className="h-4 w-4" />
-            )}
-            <span className="hidden sm:inline">{uploading ? t.navbar.uploading : t.navbar.upload}</span>
-          </button>
-          )}
-
-          {/* 收起顶栏 */}
-          <button
-            type="button"
-            onClick={toggleTopbar}
-            title="收起顶栏"
-            aria-label="收起顶栏"
-            className="hidden lg:flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl text-muted transition-colors hover:bg-card-hover hover:text-foreground"
-          >
-            <PanelTopClose className="h-4 w-4" />
-          </button>
-
-          {/* More Menu */}
-          <MoreMenu
-            isAdmin={isAdmin}
-            onUpload={onUpload}
-            uploading={uploading}
-            onScanLibrary={onScanLibrary}
-            scanning={scanning}
-            batchRunning={batchRunning}
-            scraperEnabled={scraperEnabled}
-            theme={theme}
-            toggleTheme={toggleTheme}
-            t={t}
-            scraperT={scraperT}
-            user={user}
-            logout={logout}
-          />
-        </div>
-      </div>
-      </nav>
-
-      {/* 收起后右上角的唤醒热区：指针扫到就展开 */}
+      </header>
       {topbarHidden && (
-        <div
+        <button
+          type="button"
           className="shell-topbar-reveal hidden lg:block"
           onMouseEnter={showTopbar}
-          aria-hidden
-        />
+          onClick={showTopbar}
+          title={showLabel}
+          aria-label={showLabel}
+        >
+          <ChevronDown aria-hidden="true" size={16} />
+        </button>
       )}
     </>
   );
 }
 
-// ============================================================
-// MoreMenu — 右侧下拉菜单
-// ============================================================
-
 interface MoreMenuProps {
-  isAdmin: boolean;
-  onUpload?: () => void;
-  uploading?: boolean;
+  onClose: () => void;
   onScanLibrary?: () => void;
+  compactScan: boolean;
   scanning?: boolean;
-  batchRunning: boolean;
-  scraperEnabled: boolean;
-  theme: string;
-  toggleTheme: () => void;
-  t: Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-  scraperT: Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-  user: { username: string; nickname?: string; role?: string } | null;
-  logout: () => void;
+  scanLabel: string;
 }
 
-function MoreMenu({
-  isAdmin,
-  onUpload,
-  uploading,
-  onScanLibrary,
-  scanning,
-  batchRunning,
-  scraperEnabled,
-  theme,
-  toggleTheme,
-  t,
-  scraperT,
-  user,
-  logout,
-}: MoreMenuProps) {
-  const [open, setOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const router = useRouter();
-
-  // 点击外部关闭 & ESC 键关闭
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        setOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, []);
-
-  const handleAction = useCallback((fn?: () => void) => {
-    setOpen(false);
-    fn?.();
-  }, []);
+function MoreMenu({ onClose, onScanLibrary, compactScan, scanning, scanLabel }: MoreMenuProps) {
+  const { user, logout } = useAuth();
+  const { locale } = useLocale();
+  const t = useTranslation();
+  const { batchRunning } = useScraperStore();
+  const { scraperEnabled } = useSiteSettings();
+  const isAdmin = user?.role === "admin";
+  const en = locale === "en";
 
   return (
-    <div className="relative" ref={menuRef}>
-      <button
-        onClick={() => setOpen(!open)}
-        className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl border border-border/60 text-muted transition-colors duration-200 hover:border-border hover:text-foreground"
-        title="Menu"
-        aria-expanded={open}
-        aria-haspopup="true"
-      >
-        <MoreVertical className="h-4 w-4" />
-      </button>
-
-      {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-56 bg-card border border-border rounded-xl shadow-xl shadow-black/20 z-50 overflow-hidden backdrop-blur-xl" role="menu">
-          {/* 管理员操作 */}
-          {(isAdmin || onUpload || onScanLibrary) && (
-            <>
-              {/* 上传 — 移动端显示 */}
-              {onUpload && (<button
-                onClick={() => handleAction(onUpload)}
-                disabled={uploading}
-                className="sm:hidden w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5 disabled:opacity-50"
-              >
-                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-                {uploading ? t.navbar.uploading : t.navbar.upload}
-              </button>)}
-
-              {/* 扫描文库 */}
-              {onScanLibrary && (
-                <button
-                  onClick={() => handleAction(onScanLibrary)}
-                  disabled={scanning}
-                  className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-4 w-4 ${scanning ? "animate-spin" : ""}`} />
-                  {t.navbar?.scanLibrary || "扫描文库"}
-                </button>
-              )}
-
-              {/* 标签与分类管理 */}
-              <button
-                onClick={() => handleAction(() => router.push("/tag-manager"))}
-                className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5"
-              >
-                <Tag className="h-4 w-4" />
-                {((t as any).tagManager?.title) || "标签与分类管理"}
-              </button>
-
-              {/* 阅读历史 */}
-              <button
-                onClick={() => handleAction(() => router.push("/history"))}
-                className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5"
-              >
-                <Clock className="h-4 w-4" />
-                阅读历史
-              </button>
-
-              {/* 元数据刮削 — 启用时正常显示；未启用时灰显并跳转到设置 */}
-              {scraperEnabled ? (
-                <button
-                  onClick={() => handleAction(() => router.push("/scraper"))}
-                  className={`w-full px-3 py-2.5 text-left text-sm flex items-center gap-2.5 ${
-                    batchRunning
-                      ? "text-purple-500 bg-purple-500/5 hover:bg-purple-500/10"
-                      : "text-muted hover:bg-card-hover hover:text-foreground"
-                  }`}
-                >
-                  <Database className={`h-4 w-4 ${batchRunning ? "animate-pulse" : ""}`} />
-                  {scraperT.navEntry || "元数据刮削"}
-                  {batchRunning && (
-                    <span className="ml-auto relative flex h-2.5 w-2.5">
-                      <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-purple-400 opacity-75" />
-                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-purple-500" />
-                    </span>
-                  )}
-                </button>
-              ) : (
-                <button
-                  onClick={() =>
-                    handleAction(() =>
-                      router.push("/settings?tab=site&highlight=scraperEnabled#scraperEnabled")
-                    )
-                  }
-                  title={
-                    scraperT.navDisabledTip ||
-                    "内容刮削功能当前已关闭，点击前往设置开启"
-                  }
-                  className="w-full px-3 py-2.5 text-left text-sm flex items-center gap-2.5 text-muted/50 hover:bg-card-hover hover:text-muted cursor-pointer"
-                >
-                  <Database className="h-4 w-4 opacity-60" />
-                  <span className="flex-1 truncate">
-                    {scraperT.navEntry || "元数据刮削"}
-                  </span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted/10 text-muted/70 shrink-0">
-                    {scraperT.navDisabledBadge || "未启用"}
-                  </span>
-                </button>
-              )}
-
-              {/* 分隔线 */}
-              <div className="my-1 border-t border-border/50" />
-            </>
+    <div id="shell-user-menu" className="shell-popup shell-user-menu">
+      <div className="flex items-center gap-2 px-3 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-semibold">{user?.nickname || user?.username}</div>
+          <div className="truncate text-xs text-muted">@{user?.username}</div>
+        </div>
+        {isAdmin && <span className="text-xs text-muted">{en ? "Admin" : "管理员"}</span>}
+      </div>
+      <Link className="shell-menu-action" href="/history" onClick={onClose}>
+        <History aria-hidden="true" />{en ? "Reading history" : "阅读历史"}
+      </Link>
+      <Link className="shell-menu-action" href="/recommendations" onClick={onClose}>
+        <BookOpen aria-hidden="true" />{t.recommend.title}
+      </Link>
+      {isAdmin && (
+        <div className="mt-3">
+          {onScanLibrary && (
+            <button type="button" className={`shell-menu-action${compactScan ? " shell-compact-scan" : ""}`} disabled={scanning} onClick={() => { onClose(); onScanLibrary(); }}>
+              <RefreshCw aria-hidden="true" className={scanning ? "animate-spin" : ""} />{scanLabel}
+            </button>
           )}
-
-          {/* 主题切换 */}
-          <button
-            onClick={() => handleAction(toggleTheme)}
-            className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5"
+          <Link className="shell-menu-action" href="/stats" onClick={onClose}>
+            <BarChart3 aria-hidden="true" />{t.stats.title}
+          </Link>
+          <Link className="shell-menu-action" href="/tag-manager" onClick={onClose}>
+            <Tag aria-hidden="true" />{t.tagManager?.title || (en ? "Tags & categories" : "标签与分类")}
+          </Link>
+          <Link
+            className="shell-menu-action"
+            href={scraperEnabled ? "/scraper" : "/settings?tab=scraper&highlight=scraperEnabled#scraperEnabled"}
+            title={!scraperEnabled ? t.scraper?.navDisabledTip : undefined}
+            onClick={onClose}
           >
-            {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            {theme === "dark" ? (t.readerToolbar?.dayMode || "日间模式") : (t.readerToolbar?.nightMode || "夜间模式")}
-          </button>
-
-          {/* 语言切换 */}
-          <div className="w-full px-3 py-2.5 flex items-center gap-2.5 text-sm text-muted">
-            <Globe className="h-4 w-4 shrink-0" />
-            <LanguageSwitcher variant="inline" />
-          </div>
-
-          {/* 分隔线 */}
-          <div className="my-1 border-t border-border/50" />
-
-          {/* 用户信息 & 操作 */}
-          {user && (
-            <>
-              <div className="px-3 py-2 flex items-center gap-2">
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-accent/10 text-accent">
-                  <span className="text-xs font-bold">{(user.nickname || user.username)[0]?.toUpperCase()}</span>
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-foreground truncate">{user.nickname || user.username}</div>
-                  <div className="text-[10px] text-muted">@{user.username}</div>
-                </div>
-                {user.role === "admin" && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-yellow-500/10 text-yellow-500 font-medium">admin</span>
-                )}
-              </div>
-              <button
-                onClick={() => handleAction(() => router.push("/settings"))}
-                className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5"
-              >
-                <Settings className="h-4 w-4" />
-                {t.auth?.settings || "设置"}
-              </button>
-              {isAdmin && (
-                <button
-                  onClick={() => handleAction(() => router.push("/data-admin"))}
-                  className="w-full px-3 py-2.5 text-left text-sm text-muted hover:bg-card-hover hover:text-foreground flex items-center gap-2.5"
-                >
-                  <Database className="h-4 w-4" />
-                  数据管理
-                </button>
-              )}
-              <button
-                onClick={() => { setOpen(false); logout(); }}
-                className="w-full px-3 py-2.5 text-left text-sm text-red-400 hover:bg-red-500/5 flex items-center gap-2.5"
-              >
-                <LogOut className="h-4 w-4" />
-                {t.auth?.logout || "退出登录"}
-              </button>
-            </>
-          )}
+            <Wrench aria-hidden="true" />
+            <span className="min-w-0 flex-1">{t.scraper?.navEntry || (en ? "Metadata scraper" : "元数据刮削")}</span>
+            {scraperEnabled && batchRunning && <span className="h-2 w-2 rounded-full bg-accent" />}
+            {!scraperEnabled && <span className="text-xs text-muted">{t.scraper?.navDisabledBadge || (en ? "Disabled" : "未启用")}</span>}
+          </Link>
+          <Link className="shell-menu-action" href="/data-admin" onClick={onClose}>
+            <Database aria-hidden="true" />{en ? "Data management" : "数据管理"}
+          </Link>
         </div>
       )}
+      <Link className="shell-menu-action mt-3" href="/settings" onClick={onClose}>
+        <Settings aria-hidden="true" />{t.settings.title}
+      </Link>
+      <button type="button" className="shell-menu-action shell-logout" onClick={() => { onClose(); void logout(); }}>
+        <LogOut aria-hidden="true" />{t.auth.logout}
+      </button>
     </div>
   );
 }

@@ -2,8 +2,6 @@ package store
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
@@ -18,11 +16,7 @@ import (
 //   - 当文件不存在或 stat 失败时，返回不带版本号的基础 URL，由 thumbnail 接口按需生成。
 func BuildComicCoverURL(comicID string) string {
 	base := config.JoinBasePath(fmt.Sprintf("/api/comics/%s/thumbnail", comicID))
-	tw := config.GetThumbnailWidth()
-	th := config.GetThumbnailHeight()
-	cacheName := fmt.Sprintf("%s_%dx%d.webp", comicID, tw, th)
-	cachePath := filepath.Join(config.GetThumbnailsDir(), cacheName)
-	if info, err := os.Stat(cachePath); err == nil {
+	if info, err := archive.StatThumbnail(archive.ThumbnailCacheName(comicID)); err == nil {
 		return fmt.Sprintf("%s?v=%d", base, info.ModTime().Unix())
 	}
 	return base
@@ -31,18 +25,16 @@ func BuildComicCoverURL(comicID string) string {
 func BuildSeriesCoverURL(seriesID string) string {
 	coverID := "series_" + seriesID
 	base := config.JoinBasePath(fmt.Sprintf("/api/comics/%s/thumbnail", coverID))
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.SeriesCoverCacheName(seriesID))
-	if info, err := os.Stat(cachePath); err == nil {
-		return fmt.Sprintf("%s?v=%d", base, info.ModTime().Unix())
+	if info, err := archive.StatThumbnail(archive.SeriesCoverCacheName(seriesID)); err == nil {
+		return fmt.Sprintf("%s?v=%d", base, info.ModTime().UnixNano())
 	}
 	return base
 }
 
 func BuildLogicalWorkCoverURL(workID string) string {
-	base := config.JoinBasePath(fmt.Sprintf("/api/opds/work-cover/%s", workID))
-	cachePath := filepath.Join(config.GetThumbnailsDir(), archive.WorkCoverCacheName(workID))
-	if info, err := os.Stat(cachePath); err == nil {
-		return fmt.Sprintf("%s?v=%d", base, info.ModTime().Unix())
+	base := config.JoinBasePath(fmt.Sprintf("/api/works/%s/cover", workID))
+	if info, err := archive.StatThumbnail(archive.WorkCoverCacheName(workID)); err == nil {
+		return fmt.Sprintf("%s?v=%d", base, info.ModTime().UnixNano())
 	}
 	return base
 }

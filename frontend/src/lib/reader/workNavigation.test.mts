@@ -4,6 +4,8 @@ import {
   absolutePageForUnit,
   buildUnitReaderPath,
   clampAbsolutePageToUnit,
+  driveOpening,
+  openingPage,
   findActiveWorkUnit,
   relativePageForUnit,
   slicePagesForUnit,
@@ -81,4 +83,16 @@ assert.equal(
   "/reader/comic_archive?page=7&workId=work_archive&unitId=unit_2",
 );
 
+const cloud = { ...work.units[1], comicId: 'c115_archive', format: 'CBZ' };
+const hint = driveOpening({ ...work, libraryId: 'drive' }, cloud, 7);
+const nav = { workId: work.id, unitId: cloud.id, startPage: 7 };
+assert.equal(openingPage(hint, nav, cloud.comicId)?.page, 7);
+for (const patch of [{ workId: 'other' }, { unitId: 'unit_1' }, { startPage: 8 }]) {
+  assert.equal(openingPage(hint, { ...nav, ...patch }, cloud.comicId), undefined);
+}
+assert.equal(openingPage(hint, nav, 'c115_other'), undefined);
+assert.equal(driveOpening(work, cloud, 3), undefined);
+assert.equal(driveOpening(work, { ...cloud, pageCount: 0 }, 4), undefined);
+assert.equal(driveOpening(work, { ...cloud, format: 'PDF' }, 4), undefined);
+assert.equal(driveOpening(work, work.units[1], 7), undefined);
 console.log("reader work navigation tests passed");

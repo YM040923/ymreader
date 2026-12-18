@@ -5,34 +5,22 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 // ============================================================
 // 哔哩哔哩漫画 manga.bilibili.com
 //
-// 站点是 Nuxt 客户端渲染，详情页 HTML 里没有任何元数据，只能走它自己的 twirp
-// 接口。实测（2026-11）契约：
-//
-//	搜索  POST https://manga.bilibili.com/twirp/comic.v1.Comic/Search
-//	      ?mobi_app=android_comic&device=android&platform=android
-//	      body {"keyWord":"关键词","pageSize":10,"pageNum":1}
-//	      → data.list[]；title 带 <em class="keyword"> 高亮，需要剥掉
-//	      ⚠ 查询串带上 version=5.21.0 时 list 是空的，只回 recommends，
-//	        所以 version 这个参数不能带。
-//	详情  POST https://manga.bilibili.com/twirp/comic.v1.Comic/ComicDetail
-//	      同一组参数，body {"comic_id":25332}
-//	      ⚠ 只有 App 协议给明文，device=pc&platform=web 返回 code=99。
-//
-// 两个接口都要求带上访客指纹 cookie。实测匿名 GET https://www.bilibili.com/
-// 时主站会 Set-Cookie: buvid3，只要回传 buvid3 接口就给 code=0——不需要登录、
-// 不需要 SESSDATA、不需要任何签名。
-//
-// 详情页响应里 ep_list 可能有几百条（境·界 708 话，约 1MB），所以只解需要的字段
-// 并给响应体设上限。
+// 搜索卡片、作品详情和公开作品页的字段并不相同，按同一作品编号合并。
 // ============================================================
 
 const (
@@ -54,7 +42,7 @@ const (
 
 var (
 	biliEmTagRe = regexp.MustCompile(`</?em[^>]*>`)
-	biliYearRe  = regexp.MustCompile(`(?:19|20)\d{2}`)
+	biliYearRe  = regexp.MustCompile(`^((?:19|20)\d{2})(?:[-./]\d{1,2}(?:[-./]\d{1,2})?|年(?:\d{1,2}月(?:\d{1,2}日)?)?)?(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$`)
 )
 
 // ============================================================
@@ -77,7 +65,9 @@ type biliSearchItem struct {
 	AuthorName []string `json:"author_name"`
 	Styles     []string `json:"styles"`
 	Recommend  string   `json:"recommendation"`
+	Evaluate   string   `json:"evaluate"`
 	Total      int      `json:"total"`
+	IsNovel    bool     `json:"is_novel"`
 	Vertical   string   `json:"vertical_cover"`
 	Horizontal string   `json:"horizontal_cover"`
 	Square     string   `json:"square_cover"`
@@ -98,13 +88,20 @@ type biliComicDetail struct {
 	} `json:"tags"`
 	Evaluate     string `json:"evaluate"`
 	Introduction string `json:"introduction"`
-	ReleaseTime  string `json:"release_time"`
-	RenewalTime  string `json:"renewal_time"`
-	Total        int    `json:"total"`
-	Vertical     string `json:"vertical_cover"`
-	Horizontal   string `json:"horizontal_cover"`
-	Square       string `json:"square_cover"`
-	JapanComic   bool   `json:"japan_comic"`
+	Description  string `json:"description"`
+	Wiki         struct {
+		PublishTime string `json:"publish_time"`
+	} `json:"wiki"`
+	ReleaseTime string `json:"release_time"`
+	RenewalTime string `json:"renewal_time"`
+	Total       int    `json:"total"`
+	Vertical    string `json:"vertical_cover"`
+	Horizontal  string `json:"horizontal_cover"`
+	Square      string `json:"square_cover"`
+	JapanComic  bool   `json:"japan_comic"`
+	IsNovel     bool   `json:"is_novel"`
+
+	pageDescription string
 }
 
 // ============================================================
@@ -117,13 +114,11 @@ var (
 	biliCookieAt    time.Time
 )
 
-// biliCookie 返回可用的 buvid3；force 为真时忽略缓存重新向主站引导。
-// 站点不校验 UA 与签名，只校验有没有这个访客指纹。
-func biliCookie(force bool) string {
+func biliCookie() string {
 	biliCookieMu.Lock()
 	defer biliCookieMu.Unlock()
 
-	if !force && biliCookieValue != "" && time.Since(biliCookieAt) < biliCookieTTL {
+	if biliCookieValue != "" && time.Since(biliCookieAt) < biliCookieTTL {
 		return biliCookieValue
 	}
 
@@ -153,15 +148,36 @@ func biliCookie(force bool) string {
 // 入口
 // ============================================================
 
-// SearchBilibiliComic 在哔哩哔哩漫画搜索漫画，并为前排结果补全详情。
+var biliWorkURL = regexp.MustCompile(`(?i)^(?:(?:https?:)?//)?manga\.bilibili\.com/(?:m/)*detail/mc([1-9][0-9]{1,8})/?(?:[?#].*)?$`)
+
+func biliByID(id int) []ComicMetadata {
+	detail := fetchBiliPublicDetail(id)
+	if detail == nil {
+		return nil
+	}
+	if detail.IsNovel {
+		return []ComicMetadata{}
+	}
+	meta := buildBiliMetadata(biliSearchItem{ID: id, Title: biliStripTags(detail.Title)}, detail)
+	meta.providerID = strconv.Itoa(id)
+	return []ComicMetadata{meta}
+}
+
 func SearchBilibiliComic(query, lang string) []ComicMetadata {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil
 	}
 
+	if link := biliWorkURL.FindStringSubmatch(q); link != nil {
+		id, _ := strconv.Atoi(link[1])
+		return biliByID(id)
+	}
+	if metadataLink(q) {
+		return nil
+	}
 	items := fetchBiliSearchItems(q)
-	if len(items) == 0 {
+	if items == nil {
 		return nil
 	}
 
@@ -170,24 +186,34 @@ func SearchBilibiliComic(query, lang string) []ComicMetadata {
 		detailCount = biliDetailLimit
 	}
 
-	// 并发补详情，与 Bangumi 一致（最多 5 个在飞）
+	selection := newComicSelection(q)
+	slices.SortStableFunc(items, func(a, b biliSearchItem) int {
+		return selection.titleRank(buildBiliMetadata(b, nil)) - selection.titleRank(buildBiliMetadata(a, nil))
+	})
 	details := make([]*biliComicDetail, len(items))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 5)
+	attempted := make([]bool, len(items))
 	for i := 0; i < detailCount; i++ {
+		if items[i].IsNovel || i > 0 && !strings.Contains(matchKey(comicTitle(items[i].Title)), selection.want.title) && selection.titleRank(buildBiliMetadata(items[i], nil)) == noTitle {
+			continue
+		}
+		attempted[i] = true
 		wg.Add(1)
-		go func(idx, comicID int) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			details[idx] = fetchBiliComicDetail(comicID)
-		}(i, items[i].ID)
+			details[i] = fetchBiliComicDetail(items[i])
+		}()
 	}
 	wg.Wait()
 
 	results := make([]ComicMetadata, 0, len(items))
 	for i, item := range items {
-		results = append(results, buildBiliMetadata(item, details[i]))
+		meta := buildBiliMetadata(item, details[i])
+		meta.providerID = strconv.Itoa(item.ID)
+		if !attempted[i] {
+			meta.detailUnavailable = false
+		}
+		results = append(results, meta)
 	}
 	return results
 }
@@ -200,14 +226,14 @@ func fetchBiliSearchItems(query string) []biliSearchItem {
 	var data struct {
 		List []biliSearchItem `json:"list"`
 	}
-	if _, ok := biliPost("/twirp/comic.v1.Comic/Search", map[string]any{
+	if !biliPost("/twirp/comic.v1.Comic/Search", map[string]any{
 		"keyWord":  query,
 		"pageSize": biliSearchPageSize,
 		"pageNum":  1,
-	}, &data); !ok {
+	}, &data) {
 		return nil
 	}
-	if len(data.List) == 0 {
+	if data.List == nil {
 		return nil
 	}
 
@@ -225,69 +251,202 @@ func fetchBiliSearchItems(query string) []biliSearchItem {
 	return out
 }
 
-func fetchBiliComicDetail(comicID int) *biliComicDetail {
+func (detail *biliComicDetail) matches(item biliSearchItem) bool {
+	if item.ID <= 0 || detail.ID != item.ID || strings.TrimSpace(item.Title) == "" {
+		return false
+	}
+	key := titleIdentity(biliStripTags(detail.Title))
+	return key.title != "" && key == titleIdentity(item.Title)
+}
+
+func (detail *biliComicDetail) synopsis() string {
+	return firstNonEmpty(biliStripTags(detail.Evaluate), biliStripTags(detail.Description))
+}
+
+func fetchBiliComicDetail(item biliSearchItem) *biliComicDetail {
 	var detail biliComicDetail
-	if _, ok := biliPost("/twirp/comic.v1.Comic/ComicDetail", map[string]any{
-		"comic_id": comicID,
-	}, &detail); !ok {
+	if !biliPost("/twirp/comic.v1.Comic/ComicDetail", map[string]any{
+		"comic_id": item.ID,
+	}, &detail) {
 		return nil
 	}
-	if detail.ID == 0 || strings.TrimSpace(detail.Title) == "" {
-		return nil
+	empty := detail.ID == 0 && strings.TrimSpace(detail.Title) == ""
+	missing := detail.synopsis() == "" && item.Evaluate == "" || biliFirstCover(detail.Vertical, item.Vertical) == ""
+	if !detail.IsNovel && (empty || detail.matches(item) && missing) {
+		if page := fetchBiliPublicDetail(item.ID); page != nil && page.matches(item) {
+			if empty || page.IsNovel {
+				return page
+			}
+			detail.Vertical = biliFirstCover(detail.Vertical, page.Vertical)
+			detail.pageDescription = page.synopsis()
+			detail.ComicAlias = append(detail.ComicAlias, page.ComicAlias...)
+			detail.ReleaseTime = firstNonEmpty(detail.ReleaseTime, page.ReleaseTime)
+			if len(detail.AuthorName) == 0 {
+				detail.AuthorName = page.AuthorName
+			}
+			if len(detail.Tags) == 0 {
+				detail.Tags = page.Tags
+			}
+		}
 	}
 	return &detail
 }
 
-// biliPost 调用 twirp 接口并把 data 解进 out。
-// buvid3 会过期，code=99 时强制重新引导一次再重试；其余错误码直接放弃。
-func biliPost(path string, payload map[string]any, out any) (json.RawMessage, bool) {
+func fetchBiliPublicDetail(id int) *biliComicDetail {
+	if id <= 0 {
+		return nil
+	}
+	client := http.Client{
+		Timeout:       6 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get(fmt.Sprintf("%s/m/detail/mc%d", biliBaseURL, id))
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	return parseBiliPublicDetail(id, io.LimitReader(resp.Body, 2<<20))
+}
+
+// The page also contains unrelated recommendations. Only accept the routed season.
+func parseBiliPublicDetail(id int, body io.Reader) *biliComicDetail {
+	z := html.NewTokenizer(body)
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return nil
+		case html.StartTagToken:
+			tag := z.Token()
+			if tag.Data != "script" || !slices.ContainsFunc(tag.Attr, func(a html.Attribute) bool { return a.Key == "id" && a.Val == "vike_pageContext" }) {
+				continue
+			}
+			var page struct {
+				Route struct {
+					ID string `json:"mangaID"`
+				} `json:"routeParams"`
+				Data struct {
+					ID     int             `json:"seasonId"`
+					Detail biliComicDetail `json:"seasonData"`
+				} `json:"data"`
+			}
+			if z.Next() != html.TextToken || json.Unmarshal(z.Text(), &page) != nil || page.Route.ID != strconv.Itoa(id) || page.Data.ID != id || page.Data.Detail.ID != id || strings.TrimSpace(page.Data.Detail.Title) == "" {
+				return nil
+			}
+			return &page.Data.Detail
+		}
+	}
+}
+
+func parseBiliPageDescription(item biliSearchItem, body string) string {
+	wantPath := fmt.Sprintf("/detail/mc%d", item.ID)
+	var sameID, sameTitle bool
+	var intro, og, description string
+	z := html.NewTokenizer(strings.NewReader(body))
+	for {
+		kind := z.Next()
+		if kind == html.ErrorToken {
+			break
+		}
+		if kind != html.StartTagToken && kind != html.SelfClosingTagToken {
+			continue
+		}
+		tag := z.Token()
+		var key, value, class string
+		for _, attr := range tag.Attr {
+			switch attr.Key {
+			case "property", "name", "rel":
+				key = strings.ToLower(strings.TrimSpace(attr.Val))
+			case "content", "href":
+				value = strings.TrimSpace(attr.Val)
+			case "class":
+				class = attr.Val
+			}
+		}
+		switch tag.Data {
+		case "title":
+			if z.Next() != html.TextToken {
+				continue
+			}
+			key, value = "og:title", strings.TrimSpace(z.Token().Data)
+		case "link":
+			if key != "canonical" {
+				continue
+			}
+		case "meta":
+		default:
+			if slices.Contains(strings.Fields(class), "introduction-text") && z.Next() == html.TextToken {
+				intro = strings.TrimSpace(z.Token().Data)
+			}
+			continue
+		}
+		switch key {
+		case "og:url", "canonical":
+			u, err := url.Parse(value)
+			if err != nil || u.Host != "" && !strings.EqualFold(u.Host, "manga.bilibili.com") || strings.TrimSuffix(u.Path, "/") != wantPath {
+				return ""
+			}
+			sameID = true
+		case "og:title":
+			title := strings.TrimSuffix(value, " - 哔哩哔哩漫画")
+			if strings.TrimSuffix(title, " - 漫画全集在线观看") != item.Title {
+				return ""
+			}
+			sameTitle = true
+		case "og:type":
+			if strings.Contains(strings.ToLower(value), "novel") || strings.Contains(value, "小说") {
+				return ""
+			}
+		case "og:description":
+			og = value
+		case "description":
+			description = value
+		}
+	}
+	if !sameID || !sameTitle || z.Err() != io.EOF {
+		return ""
+	}
+	for _, s := range []string{intro, og, description} {
+		if s = stripHTML(s); s != "" && !strings.HasPrefix(s, "哔哩哔哩正版漫画阅读平台") {
+			return s
+		}
+	}
+	return ""
+}
+
+func biliPost(path string, payload map[string]any, out any) bool {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, false
+		return false
 	}
-
-	var last json.RawMessage
-	for attempt := 0; attempt < 2; attempt++ {
-		resp, err := httpPostJSON(biliBaseURL+path+"?"+biliAppQuery, body, map[string]string{
-			"User-Agent": biliUserAgent,
-			"Accept":     "application/json",
-			"Referer":    biliBaseURL + "/",
-			"Cookie":     biliCookie(attempt > 0),
-		}, 20*time.Second)
-		if err != nil {
-			log.Printf("[metadata] 哔哩哔哩接口 %s 请求失败: %v", path, err)
-			return nil, false
-		}
-
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, biliMaxBodyBytes))
-		resp.Body.Close()
-		if readErr != nil {
-			log.Printf("[metadata] 哔哩哔哩接口 %s 读取失败: %v", path, readErr)
-			return nil, false
-		}
-
-		var env biliEnvelope
-		if err := json.Unmarshal(raw, &env); err != nil {
-			log.Printf("[metadata] 哔哩哔哩接口 %s 非 JSON 响应: %v", path, err)
-			return nil, false
-		}
-		last = env.Data
-
-		if env.Code == 0 && len(env.Data) > 0 {
-			if err := json.Unmarshal(env.Data, out); err != nil {
-				log.Printf("[metadata] 哔哩哔哩接口 %s 解析失败: %v", path, err)
-				return env.Data, false
-			}
-			return env.Data, true
-		}
-
-		if env.Code != 99 {
-			log.Printf("[metadata] 哔哩哔哩接口 %s code=%d msg=%s", path, env.Code, env.Msg)
-			return env.Data, false
-		}
-		log.Printf("[metadata] 哔哩哔哩接口 %s 返回 code=99，刷新访客 cookie 后重试", path)
+	req, err := http.NewRequest(http.MethodPost, biliBaseURL+path+"?"+biliAppQuery, strings.NewReader(string(body)))
+	if err != nil {
+		return false
 	}
-	return last, false
+	req.Header.Set("User-Agent", biliUserAgent)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Referer", biliBaseURL+"/")
+	req.Header.Set("Cookie", biliCookie())
+	client := http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[metadata] 哔哩哔哩接口 %s 请求失败: %v", path, err)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("[metadata] 哔哩哔哩接口 %s HTTP %d", path, resp.StatusCode)
+		return false
+	}
+	var env biliEnvelope
+	if err := json.NewDecoder(io.LimitReader(resp.Body, biliMaxBodyBytes)).Decode(&env); err != nil || env.Code != 0 {
+		log.Printf("[metadata] 哔哩哔哩接口 %s 不可用 code=%d", path, env.Code)
+		return false
+	}
+	return json.Unmarshal(env.Data, out) == nil
 }
 
 // ============================================================
@@ -296,48 +455,49 @@ func biliPost(path string, payload map[string]any, out any) (json.RawMessage, bo
 
 func buildBiliMetadata(item biliSearchItem, detail *biliComicDetail) ComicMetadata {
 	meta := ComicMetadata{
-		Title:    item.Title,
-		Author:   joinBiliNames(item.AuthorName),
-		Genre:    joinBiliNames(item.Styles),
-		CoverURL: biliFirstCover(item.Vertical, item.Horizontal, item.Square),
-		Source:   biliSourceName,
-	}
-	if desc := strings.TrimSpace(biliStripTags(item.Recommend)); desc != "" {
-		meta.Description = desc
+		Title:             item.Title,
+		Aliases:           uniqueNonEmptyStrings(append([]string{item.Title, item.OrgTitle}, item.AliaTitle...)),
+		Author:            joinBiliNames(item.AuthorName),
+		Genre:             joinBiliNames(item.Styles),
+		Description:       firstNonEmpty(biliStripTags(item.Evaluate), biliStripTags(item.Recommend)),
+		CoverURL:          biliFirstCover(item.Vertical, item.Horizontal, item.Square),
+		Source:            biliSourceName,
+		otherMedium:       item.IsNovel,
+		detailUnavailable: true,
 	}
 	if year := biliYear(item.Wiki.PublishTime); year > 0 {
-		y := year
-		meta.Year = &y
+		meta.Year = &year
 	}
-	// 详情缺失时不下猜语言：站点没有语言字段，只有日漫标记可用。
 	if detail == nil {
 		return meta
 	}
-
-	if title := strings.TrimSpace(detail.Title); title != "" {
-		meta.Title = title
+	if detail.ID == 0 && strings.TrimSpace(detail.Title) == "" {
+		// 只有同 ID 作品页的简介时，搜索卡片的署名仍未核实。
+		meta.Description = firstNonEmpty(detail.pageDescription, meta.Description)
+		return meta
+	}
+	if !detail.matches(item) {
+		return meta
+	}
+	if detail.IsNovel {
+		meta.otherMedium = true
+		return meta
 	}
 	if author := joinBiliNames(detail.AuthorName); author != "" {
 		meta.Author = author
+		meta.detailUnavailable = false
 	}
-	if genre := joinBiliNames(biliGenres(detail)); genre != "" {
-		meta.Genre = genre
-	}
-	// evaluate 是长简介，introduction 是一句话推荐语，刮削要的是前者
-	if desc := strings.TrimSpace(detail.Evaluate); desc != "" {
-		meta.Description = desc
-	} else if desc := strings.TrimSpace(detail.Introduction); desc != "" {
-		meta.Description = desc
-	}
-	if cover := biliFirstCover(detail.Vertical, detail.Horizontal, detail.Square); cover != "" {
-		meta.CoverURL = cover
-	}
-	if year := biliYear(detail.ReleaseTime); year > 0 {
-		y := year
-		meta.Year = &y
-	} else if year := biliYear(detail.RenewalTime); year > 0 {
-		y := year
-		meta.Year = &y
+	meta.Aliases = uniqueNonEmptyStrings(append(meta.Aliases, detail.ComicAlias...))
+	meta.Genre = joinBiliNames(append(biliGenres(detail), item.Styles...))
+	meta.Description = firstNonEmpty(detail.synopsis(), biliStripTags(item.Evaluate), detail.pageDescription, biliStripTags(detail.Introduction), meta.Description)
+	meta.CoverURL = biliFirstCover(detail.Vertical, item.Vertical, detail.Horizontal, item.Horizontal, detail.Square, item.Square)
+	if meta.Year == nil {
+		for _, date := range []string{detail.Wiki.PublishTime, detail.ReleaseTime} {
+			if year := biliYear(date); year > 0 {
+				meta.Year = &year
+				break
+			}
+		}
 	}
 	if detail.JapanComic {
 		meta.Language = "ja"
@@ -360,7 +520,8 @@ func biliGenres(detail *biliComicDetail) []string {
 // biliFirstCover 按优先级取第一个可用封面，并统一成 https。
 func biliFirstCover(urls ...string) string {
 	for _, u := range urls {
-		if normalized := normalizeBiliCoverURL(u); normalized != "" {
+		normalized := normalizeBiliCoverURL(u)
+		if parsed, err := url.Parse(normalized); err == nil && parsed.Scheme == "https" && parsed.Host != "" {
 			return normalized
 		}
 	}
@@ -370,12 +531,12 @@ func biliFirstCover(urls ...string) string {
 // biliYear 从 "2020-01-01 00:00:00" 这类字符串里取年份，取不到返回 0。
 // 站点用 Go 零值时间 0001-01-01 表示"没有日期"，这种情况也当取不到。
 func biliYear(value string) int {
-	m := biliYearRe.FindString(value)
-	if m == "" {
+	m := biliYearRe.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
 		return 0
 	}
-	var y int
-	if _, err := fmt.Sscanf(m, "%d", &y); err != nil || y <= 1 {
+	y, err := strconv.Atoi(m[1])
+	if err != nil || y > time.Now().Year()+1 {
 		return 0
 	}
 	return y
@@ -414,5 +575,5 @@ func joinBiliNames(names []string) string {
 
 // biliStripTags 先剥掉搜索接口的高亮 <em>，再走公共的剥 HTML 逻辑。
 func biliStripTags(s string) string {
-	return stripHTML(biliEmTagRe.ReplaceAllString(s, ""))
+	return strings.TrimSpace(html.UnescapeString(stripHTML(biliEmTagRe.ReplaceAllString(s, ""))))
 }

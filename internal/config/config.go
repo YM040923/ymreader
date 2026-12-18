@@ -50,9 +50,8 @@ type StorageThresholdConfig struct {
 	DiskFreeMinMB int64 `json:"diskFreeMinMB,omitempty"` // 磁盘剩余下限
 }
 
-// ScanRulesConfig 描述扫描入库后自动执行的"规则流水线"。
-// 设计原则：默认全关，用户主动启用；默认采用安全的数据库归类/硬链接镜像，
-// 只有用户明确选择 move 模式时才会修改当前扫描目录。
+// ScanRulesConfig 仅控制入库后的作品资料和文件整理，不控制扫描排除或书库归组。
+// 自动执行以有新增为前提；all 限于有新增的本地书库，manual 不自动执行。
 type ScanRulesConfig struct {
 	Enabled     bool   `json:"enabled,omitempty"`     // 总开关
 	ApplyOn     string `json:"applyOn,omitempty"`     // newOnly | all | manual（默认 newOnly）
@@ -72,7 +71,7 @@ type AIInferRule struct {
 	Enabled        bool   `json:"enabled,omitempty"`
 	Scope          string `json:"scope,omitempty"`          // file | folderGroup（默认 folderGroup，按目录去重）
 	MinConfidence  string `json:"minConfidence,omitempty"`  // low | medium | high（默认 medium）
-	ApplyToComic   bool   `json:"applyToComic,omitempty"`   // 是否写回单卷字段（默认 true）
+	ApplyToComic   bool   `json:"applyToComic,omitempty"`   // 兼容旧客户端；只写作品资料，不写单卷
 	OverwriteTitle bool   `json:"overwriteTitle,omitempty"` // 是否覆盖已有 title（默认 false，仅在为空时填充）
 	FallbackToRule bool   `json:"fallbackToRule,omitempty"` // AI 失败时回退规则清洗（默认 true）
 }
@@ -104,9 +103,24 @@ type ScanRuleFilters struct {
 
 // ResolvedScanRules 返回 ScanRules 的可用副本（缺省字段填充默认值）。
 func (c *SiteConfig) ResolvedScanRules() *ScanRulesConfig {
-	r := c.ScanRules
-	if r == nil {
-		r = &ScanRulesConfig{}
+	// GetSiteConfig 只浅拷贝顶层。默认值、预览和排队中的规则不能改动缓存。
+	r := &ScanRulesConfig{}
+	if c.ScanRules != nil {
+		*r = *c.ScanRules
+		if r.AIInfer != nil {
+			ai := *r.AIInfer
+			r.AIInfer = &ai
+		}
+		if r.DirectoryOrganize != nil {
+			dir := *r.DirectoryOrganize
+			r.DirectoryOrganize = &dir
+		}
+		if r.Filters != nil {
+			filters := *r.Filters
+			filters.IncludeExt = append([]string(nil), filters.IncludeExt...)
+			filters.ExcludeExt = append([]string(nil), filters.ExcludeExt...)
+			r.Filters = &filters
+		}
 	}
 	if r.ApplyOn == "" {
 		r.ApplyOn = "newOnly"

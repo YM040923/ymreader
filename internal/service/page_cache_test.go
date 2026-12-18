@@ -8,7 +8,189 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nowen-reader/nowen-reader/internal/model"
+	"github.com/nowen-reader/nowen-reader/internal/store"
 )
+
+func TestReaderPoolRetiresAfterLastLease(t *testing.T) {
+	for _, reason := range []string{"file", "all", "ttl", "lru", "signature"} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			fp := filepath.Join(dir, "book.cbz")
+			createTestZip(t, fp, []string{"1.jpg"})
+			InvalidateReaderPool()
+			t.Cleanup(InvalidateReaderPool)
+			acquire := func(path string) *readerLease {
+				t.Helper()
+				lease, err := getPooledReader(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(lease.release)
+				return lease
+			}
+			first, second := acquire(fp), acquire(fp)
+			if first.reader != second.reader {
+				t.Fatal("leases did not share a reader")
+			}
+			switch reason {
+			case "file":
+				InvalidateContentFileCaches("book", fp)
+			case "all":
+				InvalidateReaderPool()
+			case "ttl":
+				readerPoolMu.Lock()
+				first.lastUsed = time.Time{}
+				readerPoolMu.Unlock()
+				cleanExpiredReaders()
+			case "lru":
+				prev := readerPoolMax
+				readerPoolMax = 1
+				defer func() { readerPoolMax = prev }()
+				other := filepath.Join(dir, "other.cbz")
+				createTestZip(t, other, []string{"2.jpg"})
+				acquire(other).release()
+			case "signature":
+				modified := time.Now().Add(time.Hour)
+				if err := os.Chtimes(fp, modified, modified); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := acquire(fp)
+			if next.reader == first.reader {
+				t.Fatal("retired reader returned to a new caller")
+			}
+			first.release()
+			first.release()
+			if _, err := second.reader.ExtractEntry("1.jpg"); err != nil {
+				t.Fatalf("closed during active lease: %v", err)
+			}
+			second.release()
+			if _, err := second.reader.ExtractEntry("1.jpg"); err == nil {
+				t.Fatal("retired ZIP still open after last release")
+			}
+			if _, err := next.reader.ExtractEntry("1.jpg"); err != nil {
+				t.Fatalf("old lease closed replacement: %v", err)
+			}
+			next.release()
+			if err := RemoveContentFile("book", fp); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReaderPoolConcurrentOpenAndFailure(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "book.cbz")
+	t.Cleanup(InvalidateReaderPool)
+	if err := os.WriteFile(fp, []byte("broken"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if lease, err := getPooledReader(fp); err == nil {
+		lease.release()
+		t.Fatal("invalid archive opened")
+	}
+	readerPoolMu.Lock()
+	failed := readerPool[fp]
+	readerPoolMu.Unlock()
+	if failed != nil {
+		t.Fatal("failed open left a pool entry")
+	}
+	createTestZip(t, fp, []string{"1.jpg"})
+	var wg sync.WaitGroup
+	leases := make([]*readerLease, 12)
+	for i := range leases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lease, err := getPooledReader(fp)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			leases[i] = lease
+		}()
+	}
+	wg.Wait()
+	InvalidateContentFileCaches("book", fp)
+	for _, lease := range leases {
+		if lease != nil {
+			if leases[0] == nil || lease.reader != leases[0].reader {
+				t.Error("concurrent callers received different readers")
+			}
+			if _, err := lease.reader.ExtractEntry("1.jpg"); err != nil {
+				t.Error(err)
+			}
+			lease.release()
+		}
+	}
+}
+
+func TestChapterContentUsesPageListSignature(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
+	setupScannerTestDB(t)
+	root := t.TempDir()
+	fp := filepath.Join(root, "book.txt")
+	const id = "chapter-cache"
+	t.Cleanup(func() { InvalidateContentFileCaches(id, fp) })
+	if err := os.WriteFile(fp, []byte("第一章 开篇\n正文\n第二章 结尾\n结束"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateLibrary(&model.Library{ID: "chapters", Name: "Chapters", RootPath: root, Type: "novel", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO "Comic" ("id", "filename", "title", "libraryId", "type") VALUES (?, 'book.txt', 'Book', 'chapters', 'novel')`, id); err != nil {
+		t.Fatal(err)
+	}
+	pages, err := GetComicPagesEx(id)
+	if err != nil || len(pages.ChapterTitles) == 0 {
+		t.Fatalf("missing chapter titles: %v", err)
+	}
+	original := pages.ChapterTitles[0]
+	info, err := os.Stat(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pageListCacheKey(id, readerSignature(info))
+	cached := cachedPageList(key, true)
+	if cached == nil {
+		t.Fatal("missing versioned page list")
+	}
+	checkTitle := func(want string) {
+		t.Helper()
+		chapter, err := GetChapterContent(id, 0)
+		if err != nil || chapter.Title != want {
+			t.Fatalf("want title %q, got %+v, err=%v", want, chapter, err)
+		}
+	}
+	cached.chapterTitles = []string{"cached title"}
+	checkTitle("cached title")
+	cached.ts = time.Time{}
+	checkTitle(original)
+	cached.ts = time.Now()
+	cached.isNovel = false
+	checkTitle(original)
+	cached.isNovel = true
+	modified := info.ModTime().Add(time.Hour)
+	if err := os.Chtimes(fp, modified, modified); err != nil {
+		t.Fatal(err)
+	}
+	checkTitle(original)
+	if _, err := GetChapterContent(id, -1); err == nil {
+		t.Fatal("invalid chapter accepted")
+	}
+	readerPoolMu.Lock()
+	refs := readerPool[fp].refs
+	readerPoolMu.Unlock()
+	if refs != 1 {
+		t.Fatalf("expected only the pool reference, got %d", refs)
+	}
+	InvalidateContentFileCaches(id, fp)
+	if cachedPageList(key, true) != nil {
+		t.Fatal("versioned title survived invalidation")
+	}
+}
 
 func TestPageCacheAtomicPublishRestartAndSourceVersion(t *testing.T) {
 	dir := t.TempDir()

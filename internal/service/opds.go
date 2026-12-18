@@ -51,6 +51,7 @@ type OPDSComic struct {
 	StreamPageCount     int
 	CoverHref           string
 	SuppressAcquisition bool
+	Alternates          []OPDSComic
 	AcquisitionHref     string
 	AcquisitionType     string
 	StreamHref          string
@@ -319,6 +320,7 @@ func GenerateWorkNavigationFeedWithCover(baseURL, title, feedID, feedCoverHref s
 					Type:   mimeType,
 					Length: opdsFileLength(direct.FileSize),
 				})
+				links = appendEditionLinks(links, baseURL, direct.Alternates)
 			}
 		}
 		// Every Work also exposes its canonical unit feed so clients can browse
@@ -466,6 +468,7 @@ func GenerateAcquisitionFeed(opts OPDSAcquisitionFeedOptions) string {
 				Type:   mimeType,
 				Length: opdsFileLength(comic.FileSize),
 			})
+			links = appendEditionLinks(links, opts.BaseURL, comic.Alternates)
 		}
 		entry := atomEntry{
 			Title:     title,
@@ -678,6 +681,18 @@ func opdsDownloadPath(comicID, filename string) string {
 		return "/api/opds/download/" + comicID
 	}
 	return "/api/opds/download/" + comicID + "/" + url.PathEscape(name)
+}
+
+func appendEditionLinks(links []atomLink, baseURL string, alternates []OPDSComic) []atomLink {
+	for _, alt := range alternates {
+		if mimeType, ok := OPDSAcquisitionMIMEForFilename(alt.Filename); ok {
+			links = append(links, atomLink{
+				Rel: "http://opds-spec.org/acquisition", Type: mimeType,
+				Href: absoluteOPDSURL(baseURL, opdsDownloadPath(alt.ID, alt.Filename)), Length: opdsFileLength(alt.FileSize),
+			})
+		}
+	}
+	return links
 }
 
 func opdsFileLength(fileSize int64) string {

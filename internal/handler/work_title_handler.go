@@ -28,7 +28,7 @@ type chapterTitleBatchResponse struct {
 
 func (h *WorkHandler) BackfillChapterTitles(c *gin.Context) {
 	workID := c.Param("id")
-	works, err := h.loadWorks(c, false)
+	works, err := h.loadWorks(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -72,7 +72,7 @@ func (h *WorkHandler) BackfillChapterTitles(c *gin.Context) {
 }
 
 func (h *WorkHandler) BackfillAllChapterTitles(c *gin.Context) {
-	works, err := h.loadWorks(c, false)
+	works, err := h.loadWorks(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

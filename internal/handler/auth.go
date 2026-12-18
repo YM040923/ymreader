@@ -268,8 +268,36 @@ func (h *AuthHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
+	if currentUser.Role != "admin" && (req.Action != "changePassword" && req.Action != "updateProfile" || req.UserID != "" && req.UserID != currentUser.ID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Unauthorized"})
+		return
+	}
 	switch req.Action {
+	case "resetReaderPassword":
+		if currentUser.Role != "admin" || req.UserID == "" || req.UserID == currentUser.ID {
+			c.JSON(http.StatusForbidden, gin.H{"error": "只能为普通读者重置密码"})
+			return
+		}
+		if len(req.NewPassword) < 8 || len(req.NewPassword) > 72 || req.NewPassword == req.OldPassword {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请设置与管理员密码不同的读者密码（8 至 72 字节）"})
+			return
+		}
+		admin, err := store.GetUserByID(currentUser.ID)
+		if err != nil || admin == nil || admin.Role != "admin" || bcrypt.CompareHashAndPassword([]byte(admin.Password), []byte(req.OldPassword)) != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": "请核对管理员本人密码"})
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+		if err != nil || store.ResetReaderPassword(currentUser.ID, admin.Password, req.UserID, string(hash)) != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "未能重置，请刷新后确认该账号仍为普通读者"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true})
 	case "changePassword":
+		if len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Password must be 6-72 bytes"})
+			return
+		}
 		targetID := req.UserID
 		if targetID == "" {
 			targetID = currentUser.ID

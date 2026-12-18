@@ -79,6 +79,19 @@ export function slicePagesForUnit<T>(
   return pages.slice(start, end);
 }
 
+export function driveOpening(work: Pick<Work, 'id' | 'libraryId'>, unit: WorkUnit, page: number) {
+  if (!unit.comicId.startsWith('c115_') || unit.workId !== work.id || unit.pageCount <= 0 ||
+      !Number.isSafeInteger(page) || !unitContainsAbsolutePage(unit, page) || unit.format?.toLowerCase() === 'pdf') return;
+  return { comicId: unit.comicId, unitId: unit.id, workId: work.id, libraryId: work.libraryId, page };
+}
+
+// The router also carries state across chapter replacements. Only use the exact click's hint.
+export function openingPage(hint: ReturnType<typeof driveOpening>, nav: ReaderNavigation, comicId: string) {
+  if (!hint || !comicId.startsWith('c115_') || hint.comicId !== comicId || hint.unitId !== nav.unitId ||
+      hint.workId !== nav.workId || hint.page !== nav.startPage || !Number.isSafeInteger(hint.page) || hint.page < 0) return;
+  return hint;
+}
+
 export function buildUnitReaderPath(
   workId: string,
   unit: WorkUnit,

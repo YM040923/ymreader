@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter, Routes, Route, Outlet, useLocation, useParams } from "react-router-dom";
 import "@/app/globals.css";
+import "@/components/book-card-size.css";
 
 import { ThemeProvider } from "@/lib/theme-context";
 import { I18nProvider } from "@/lib/i18n";
@@ -20,7 +21,9 @@ import MobileBottomNav from "@/components/MobileBottomNav";
 import PageProgressBar from "@/components/PageProgressBar";
 import { LibraryTypeCompatibilityGuard } from "@/components/LibraryTypeCompatibilityGuard";
 import { seriesIdFromShelfId } from "@/lib/series-id";
-import { getBasePath } from "@/lib/base-path";
+import { apiPath, getBasePath } from "@/lib/base-path";
+import { parseReaderNavigation } from "@/lib/work-model";
+import { openingPage } from "@/lib/reader/workNavigation";
 
 // Pages — imported directly from original Next.js pages
 // The "use client" directive is harmless in Vite
@@ -79,14 +82,29 @@ function ReaderRoute() {
   if (seriesId) {
     return <Navigate to={`/series/${seriesId}`} replace />;
   }
-  return <Reader />;
+  return <OpeningReader id={id} />;
+}
+
+function PageLoading() {
+  return <div className="flex items-center justify-center h-screen"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900 dark:border-white"></div></div>;
+}
+
+function OpeningReader({ id }: { id: string }) {
+  const location = useLocation();
+  const hint = openingPage(location.state?.opening, parseReaderNavigation(location.search), id);
+  const url = hint && apiPath(`/api/comics/${encodeURIComponent(id)}/page/${hint.page}`);
+  return <React.Suspense fallback={url ? <img className="h-dvh w-full bg-black object-contain" src={url} fetchPriority="high" alt="" /> : <PageLoading />}>
+    <Reader />
+  </React.Suspense>;
 }
 
 /** 只替换当前路由内容，外层导航框架保持挂载。 */
 function AnimatedOutlet() {
   const location = useLocation();
+  // One reading session can span several archive files in the same work.
+  const readingWork = location.pathname.startsWith('/reader/') && new URLSearchParams(location.search).get('workId');
   return (
-    <div key={location.pathname} className="animate-page-enter overflow-x-hidden">
+    <div key={readingWork ? `reader:${readingWork}` : location.pathname} className={`animate-page-enter ${location.pathname.startsWith('/work/') ? 'overflow-x-clip' : 'overflow-x-hidden'}`}>
       <Outlet />
     </div>
   );
@@ -146,7 +164,7 @@ function App() {
                     <SiteTitle />
                     <LibraryTypeCompatibilityGuard />
                     <PageProgressBar />
-                    <React.Suspense fallback={<div className="flex items-center justify-center h-screen"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900 dark:border-white"></div></div>}>
+                    <React.Suspense fallback={<PageLoading />}>
                       <AppRoutes />
                     </React.Suspense>
                     <MobileBottomNav />

@@ -23,16 +23,10 @@ assert.match(
   /export async function startLibraryScrape\(/,
   "library scraping must use the shared scraper task",
 );
-assert.match(
-  batchActions,
-  /fetchLibraryScrapeTargets\(libraryId\)/,
-  "the shared library task must load Work targets",
-);
-assert.match(
-  batchActions,
-  /apiPath\("\/api\/metadata\/batch-selected"\)/,
-  "the shared library task must use the unified batch-selected stream",
-);
+assert.match(batchActions, /apiPath\(`\/api\/metadata\/batch-library\/\$\{encodeURIComponent\(libraryId\)\}`\)/,
+  "the server must discover work targets within the requested library");
+assert.match(batchActions, /cloud \? undefined : JSON.stringify\(/,
+  "115 title-only scraping must not inherit local AI settings");
 
 assert.match(
   scraperPage,
@@ -50,8 +44,8 @@ for (const field of ["workCount", "unitCount", "fileCount"]) {
 }
 assert.match(
   librariesApi,
-  /export async function fetchLibraryScrapeTargets\(/,
-  "library API must expose Work targets for the unified task",
+  /export async function saveMetadataSources\(libraryId: string/,
+  "source settings must support library-specific overrides",
 );
 
 assert.doesNotMatch(
@@ -66,7 +60,7 @@ assert.match(
   "each card must derive scrape state from the shared task",
 );
 
-for (const label of ["作品数", "章节/卷数", "文件数", "新增文件"]) {
+for (const label of ["作品数", "章节/卷数", "文件数", "上次新增"]) {
   assert.match(libraryPanel, new RegExp(label), `comic cards must show ${label}`);
 }
 for (const action of ["立即扫描", "编辑书库", "禁用书库", "启用书库", "删除书库"]) {
@@ -75,7 +69,7 @@ for (const action of ["立即扫描", "编辑书库", "禁用书库", "启用书
 
 assert.match(
   libraryPanel,
-  /menuOpen=\{openMenuId === lib\.id\}/,
+  /data-menu-open=\{openMenuId === lib\.id\}/,
   "an open action menu must escape card clipping",
 );
 assert.match(
@@ -84,8 +78,8 @@ assert.match(
   "scan and scrape controls must be mutually exclusive",
 );
 assert.ok(
-  (libraryPanel.match(/\{lib\.type !== "novel" && \(/g) || []).length >= 2,
-  "novel libraries must hide Work scraping in the card and menu",
+  /lib\.type !== "novel" && <button[^>]*?onClick=\{\(\) => handleScrape\(lib\)/.test(libraryPanel) && libraryPanel.includes('if (library.type === "novel" || scrapeBlocked(library)) return;'),
+  "novel libraries must hide and guard work scraping",
 );
 
 console.log("Final Work metadata UI integration tests passed.");

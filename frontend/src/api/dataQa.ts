@@ -5,7 +5,7 @@ import { apiPath } from "@/lib/base-path";
  * 对应后端 /api/admin/data-qa/*
  */
 
-const getBase = () => apiPath("/api/admin/data-qa");
+const base = "/api/admin/data-qa";
 
 // ============================================================
 // Types
@@ -26,6 +26,7 @@ export interface DataQAIssue {
 
 export interface DataQASummary {
   totalIssues: number;
+  info?: number;
   p1: number;
   p2: number;
   p3: number;
@@ -55,6 +56,7 @@ export interface DataQAFixPreviewResult {
   totalPlanned: number;
   plans: DataQAFixPlan[];
   skipped: DataQASkip[];
+  errors?: DataQAFixResultItem[];
 }
 
 export interface DataQAFixResultItem {
@@ -66,6 +68,7 @@ export interface DataQAFixResultItem {
   before: string;
   after: string;
   success: boolean;
+  reason?: string;
 }
 
 export interface DataQAFixResult {
@@ -79,6 +82,8 @@ export interface DataQAFixResult {
 
 export interface PageCountRescanResult {
   queued: number;
+  updated: number;
+  skipped: number;
   comicIds: string[];
   message: string;
 }
@@ -86,14 +91,8 @@ export interface PageCountRescanResult {
 // API calls
 // ============================================================
 
-export async function fetchSummary(): Promise<DataQASummary> {
-  const res = await fetch(apiPath(getBase() + "/summary"), { credentials: "include" });
-  if (!res.ok) throw new Error("Failed to fetch summary: " + res.status);
-  return res.json();
-}
-
-export async function fetchIssues(): Promise<{ issues: DataQAIssue[] }> {
-  const res = await fetch(apiPath(getBase() + "/issues"), { credentials: "include" });
+export async function fetchIssues(): Promise<{ issues: DataQAIssue[]; summary: DataQASummary }> {
+  const res = await fetch(apiPath(base + "/issues"), { credentials: "include" });
   if (!res.ok) throw new Error("Failed to fetch issues: " + res.status);
   return res.json();
 }
@@ -103,7 +102,7 @@ export async function fetchFixPreview(body: {
   issueIds?: string[];
   fixAll?: boolean;
 }): Promise<DataQAFixPreviewResult> {
-  const res = await fetch(apiPath(getBase() + "/fix-preview"), {
+  const res = await fetch(apiPath(base + "/fix-preview"), {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -119,7 +118,7 @@ export async function executeFix(body: {
   fixAll?: boolean;
   confirm: boolean;
 }): Promise<DataQAFixResult> {
-  const res = await fetch(apiPath(getBase() + "/fix"), {
+  const res = await fetch(apiPath(base + "/fix"), {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -134,7 +133,7 @@ export async function triggerPageCountRescan(body: {
   limit?: number;
   includeNegative?: boolean;
 }): Promise<PageCountRescanResult> {
-  const res = await fetch(apiPath(getBase() + "/pagecount-rescan"), {
+  const res = await fetch(apiPath(base + "/pagecount-rescan"), {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },

@@ -90,9 +90,11 @@ func UpsertUserWorkProgressTx(tx *sql.Tx, update WorkProgressUpdate) (UserWorkPr
 	if err != nil && err != sql.ErrNoRows {
 		return UserWorkProgress{}, false, err
 	}
-	if err == nil && current.ClientSessionID == update.ClientSessionID &&
-		update.Sequence <= current.LastSequence {
-		return current, false, nil
+	if err == nil {
+		stale, err := supersededWorkCursorForSessionTx(tx, current, update)
+		if err != nil || stale {
+			return current, false, err
+		}
 	}
 
 	now := time.Now().UTC()
@@ -203,24 +205,25 @@ func getUserWorkProgressRow(row workProgressScanner) (UserWorkProgress, error) {
 // comicBelongsToWorkTx accepts manual Work membership as the authority when a
 // Work no longer maps to one physical directory (merged/split Works).
 func comicBelongsToWorkTx(tx *sql.Tx, workID, comicID, comicPath, rootPath string) (bool, error) {
+	if WorkMembershipTableAvailable() {
+		var manual string
+		err := tx.QueryRow(`SELECT workId FROM WorkMembership WHERE comicId=?`, comicID).Scan(&manual)
+		if err == nil {
+			return manual == workID, nil
+		}
+		if err != sql.ErrNoRows {
+			return false, err
+		}
+	}
 	if comicPathBelongsToWork(comicPath, rootPath) {
 		return true, nil
 	}
-	if !WorkMembershipTableAvailable() {
-		return false, nil
-	}
-	var exists int
-	err := tx.QueryRow(
-		`SELECT 1 FROM "WorkMembership" WHERE "comicId" = ? AND "workId" = ?`,
-		comicID, workID,
-	).Scan(&exists)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	if err != nil {
+	var library string
+	if err := tx.QueryRow(`SELECT libraryId FROM Comic WHERE id=?`, comicID).Scan(&library); err != nil {
 		return false, err
 	}
-	return true, nil
+	owner, err := plannedOwnerTx(tx, library, comicPath)
+	return owner == workID, err
 }
 
 func comicPathBelongsToWork(comicPath, rootPath string) bool {
@@ -352,7 +355,7 @@ func RemapUserWorkProgress(workIDs []string) (int, error) {
 	if len(current) == 0 {
 		return 0, nil
 	}
-	tx, err := db.Begin()
+	tx, err := writeDB.Begin()
 	if err != nil {
 		return 0, err
 	}
@@ -518,6 +521,10 @@ func resolveWorkOwnerForComicTx(tx *sql.Tx, comicID string) (string, error) {
 		}
 		return "", err
 	}
+	owner, err := plannedOwnerTx(tx, libraryID, relativePath)
+	if err != nil {
+		return "", err
+	}
 	rows, err := tx.Query(`
 		SELECT "id", "rootPath" FROM "LogicalWork"
 		WHERE "libraryId" = ? AND "missingSince" IS NULL
@@ -540,6 +547,11 @@ func resolveWorkOwnerForComicTx(tx *sql.Tx, comicID string) (string, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
+	}
+	for _, item := range candidates {
+		if item.id == owner {
+			return owner, nil
+		}
 	}
 	for _, item := range candidates {
 		if comicPathBelongsToWork(relativePath, item.rootPath) {
@@ -588,4 +600,3 @@ func ClearUserWorkProgress(userID, workID string) error {
 	`, userID, workID)
 	return err
 }
-

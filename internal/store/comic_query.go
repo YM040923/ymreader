@@ -11,36 +11,6 @@ import (
 )
 
 // ============================================================
-// FTS5 全文搜索辅助函数
-// ============================================================
-
-// ftsEscapeQuery 将用户输入转换为安全的 FTS5 查询字符串。
-// 对每个词加双引号转义，多个词用 OR 连接，支持中文、英文混合搜索。
-func ftsEscapeQuery(input string) string {
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return `""`
-	}
-	// 将特殊字符替换为空格以拆分词
-	replacer := strings.NewReplacer(
-		`"`, " ", `*`, " ", `(`, " ", `)`, " ",
-		`{`, " ", `}`, " ", `:`, " ", `^`, " ",
-	)
-	input = replacer.Replace(input)
-
-	words := strings.Fields(input)
-	if len(words) == 0 {
-		return `""`
-	}
-	// 每个词用双引号包裹（防止 FTS5 语法错误），用 OR 连接实现模糊匹配
-	quoted := make([]string, len(words))
-	for i, w := range words {
-		quoted[i] = `"` + w + `"` + `*`
-	}
-	return strings.Join(quoted, " OR ")
-}
-
-// ============================================================
 // 列表查询类型定义
 // ============================================================
 
@@ -63,6 +33,8 @@ type ComicListOptions struct {
 	Uncategorized    bool     // 筛选没有分类关联的作品
 	Untagged         bool     // 筛选没有标签关联的作品
 	SeriesView       bool     // 是否开启目录折叠混合视图
+	DirectoryPath    string
+	comicIDs         []string
 }
 
 // ComicListItem 是漫画在列表结果中的序列化表示。
@@ -76,6 +48,7 @@ type ComicListItem struct {
 	AddedAt                 string              `json:"addedAt"`
 	UpdatedAt               string              `json:"updatedAt"`
 	LastReadPage            int                 `json:"lastReadPage"`
+	PositionRatio           *float64            `json:"positionRatio,omitempty"`
 	LastReadAt              *string             `json:"lastReadAt"`
 	IsFavorite              bool                `json:"isFavorite"`
 	Rating                  *int                `json:"rating"`
@@ -103,6 +76,10 @@ type ComicListItem struct {
 	Categories              []ComicCategoryInfo `json:"categories"`
 	CanManage               bool                `json:"canManage,omitempty"`
 	ComicCount              int                 `json:"comicCount,omitempty"`
+	DriveLayout             string              `json:"-"`
+	DriveRevision           string              `json:"-"`
+	DriveSHA1               string              `json:"-"`
+	DriveUnavailable        bool                `json:"-"`
 }
 
 type ComicTagInfo struct {
@@ -126,10 +103,21 @@ type ComicListResult struct {
 	TotalPages int             `json:"totalPages"`
 }
 
-// GetWorkSourceFingerprint returns a cheap change token for the data used to
-// build a user's Work catalog. It covers physical Comic metadata, user state,
-// tags/categories and persisted ComicSeries metadata.
+// Library scope is part of the cache key, personal writes only expire the reader's own entries.
 func GetWorkSourceFingerprint(userID string, libraryIDs []string, filterLibraryIDs bool) (string, error) {
+	if !workTableExists("WorkRevision") {
+		return legacyWorkFingerprint(userID, libraryIDs, filterLibraryIDs)
+	}
+	var catalog, personal int64
+	err := db.QueryRow(`SELECT revision, COALESCE((SELECT revision FROM "WorkRevision" WHERE scope = ?), 0)
+		FROM "WorkRevision" WHERE scope = ''`, "user:"+userID).Scan(&catalog, &personal)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%d:%d", databaseGeneration, catalog, personal), nil
+}
+
+func legacyWorkFingerprint(userID string, libraryIDs []string, filterLibraryIDs bool) (string, error) {
 	conditions := []string{`c."type" = 'comic'`}
 	args := []interface{}{}
 	if filterLibraryIDs {
@@ -426,16 +414,13 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 	if opts.SeriesView {
 		return getAllComicsSeriesView(opts)
 	}
-	// Build WHERE clause
 	var conditions []string
 	var args []interface{}
 
-	if opts.Search != "" {
-		// 使用 FTS5 全文搜索（10000 条记录下比 LIKE 快 10-50 倍）
-		// 对搜索词进行转义，防止 FTS5 语法注入
-		ftsQuery := ftsEscapeQuery(opts.Search)
-		conditions = append(conditions, `c.rowid IN (SELECT rowid FROM "ComicFTS" WHERE "ComicFTS" MATCH ?)`)
-		args = append(args, ftsQuery)
+	if terms := strings.Fields(opts.Search); len(terms) != 0 {
+		clause, values := comicSearchConditions(terms)
+		conditions = append(conditions, clause...)
+		args = append(args, values...)
 	}
 
 	if opts.FavoritesOnly {
@@ -475,6 +460,12 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		conditions = append(conditions, `c."type" = 'novel'`)
 	} else if opts.ContentType == "comic" {
 		conditions = append(conditions, `c."type" = 'comic'`)
+	}
+
+	if opts.DirectoryPath != "" {
+		// The slash boundary excludes similarly named siblings without LIKE wildcards.
+		conditions = append(conditions, `c."relativePath" > ? AND c."relativePath" < ?`)
+		args = append(args, opts.DirectoryPath+"/", opts.DirectoryPath+"0")
 	}
 
 	// ReadingStatus filtering: 阅读状态筛选
@@ -578,24 +569,26 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		orderClause = TitleSortOrderSQL("c", sortDir)
 	}
 
-	// Count total
-	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "Comic" c %s %s`, joinClause, whereClause)
-	countArgs := append(append([]interface{}{}, joinArgs...), args...)
+	source := `"Comic" c`
+	var paginationArgs []any
+	if len(opts.comicIDs) > 0 {
+		source = workPageSource(len(opts.comicIDs))
+		paginationArgs = anyStrings(opts.comicIDs)
+		orderClause = ""
+	}
+	paginationArgs = append(paginationArgs, joinArgs...)
+	paginationArgs = append(paginationArgs, args...)
 	var total int
-	if err := db.QueryRow(countQuery, countArgs...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("count comics: %w", err)
+	if opts.PageSize > 0 {
+		countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM %s %s %s`, source, joinClause, whereClause)
+		if err := db.QueryRow(countQuery, paginationArgs...).Scan(&total); err != nil {
+			return nil, fmt.Errorf("count comics: %w", err)
+		}
 	}
 
-	// Pagination
-	page := opts.Page
+	page := max(1, opts.Page)
 	pageSize := opts.PageSize
-	if page < 1 {
-		page = 1
-	}
-
 	limitClause := ""
-	// 主查询参数顺序：joinArgs(UserID) + args(WHERE) + LIMIT/OFFSET
-	paginationArgs := append(append([]interface{}{}, joinArgs...), args...)
 	if pageSize > 0 {
 		offset := (page - 1) * pageSize
 		limitClause = "LIMIT ? OFFSET ?"
@@ -605,9 +598,6 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 	totalPages := 1
 	if pageSize > 0 && total > 0 {
 		totalPages = (total + pageSize - 1) / pageSize
-	}
-	if pageSize <= 0 {
-		pageSize = total
 	}
 
 	// Main query — 带 UserID 时个人状态完全来自 UserComicState。
@@ -628,9 +618,9 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		       COALESCE(c."libraryId", ''), c."coverImageUrl", c."coverAspectRatio",
 		       c."externalRating", c."externalRatingMax", c."externalRatingSource", c."externalRatingUpdatedAt",
 		       COALESCE(NULLIF(c."relativePath", ''), c."filename")
-		FROM "Comic" c
+		FROM %s
 		%s %s %s %s
-	`, joinClause, whereClause, orderClause, limitClause)
+	`, source, joinClause, whereClause, orderClause, limitClause)
 	} else {
 		query = fmt.Sprintf(`
 		SELECT c."id", c."filename", c."title", c."titleSortKey", c."pageCount", c."fileSize",
@@ -642,9 +632,9 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		       COALESCE(c."libraryId", ''), c."coverImageUrl", c."coverAspectRatio",
 		       c."externalRating", c."externalRatingMax", c."externalRatingSource", c."externalRatingUpdatedAt",
 		       COALESCE(NULLIF(c."relativePath", ''), c."filename")
-		FROM "Comic" c
+		FROM %s
 		%s %s %s
-	`, whereClause, orderClause, limitClause)
+	`, source, whereClause, orderClause, limitClause)
 	}
 
 	rows, err := db.Query(query, paginationArgs...)
@@ -688,18 +678,7 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		c.LastReadPage = int(lastReadPage.Int64)
 		c.IsFavorite = isFavRaw.Valid && isFavRaw.Int64 != 0
 		c.TotalReadTime = int(totalReadTime.Int64)
-		if lastReadAtStr.Valid && lastReadAtStr.String != "" {
-			// SQLite 时间格式不固定（可能是 RFC3339、不带时区，或 'YYYY-MM-DD HH:MM:SS'）
-			s := strings.TrimSpace(lastReadAtStr.String)
-			parsed := parseSQLiteTime(s)
-			if !parsed.IsZero() {
-				v := parsed.UTC().Format(time.RFC3339Nano)
-				c.LastReadAt = &v
-			} else {
-				// 解析失败时退化为原字符串，避免丢失数据
-				c.LastReadAt = &s
-			}
-		}
+		c.LastReadAt = ShelfReadTime(lastReadAtStr.String)
 		if rating.Valid {
 			v := int(rating.Int64)
 			c.Rating = &v
@@ -736,10 +715,20 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		comics = append(comics, c)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if comics == nil {
 		comics = []ComicListItem{}
 	}
+	if pageSize <= 0 {
+		total = len(comics)
+		pageSize = total
+	}
 
+	if err := LoadDrive115Layouts(comics); err != nil {
+		return nil, err
+	}
 	// Batch load tags and categories for all comics
 	if len(comics) > 0 {
 		comicIDs := make([]string, len(comics))
@@ -986,7 +975,7 @@ func GetComicByIDForUser(comicID string, userID string) (*ComicListItem, error) 
 		       COALESCE(ucs."readingStatus", '') AS readingStatus,
 		       c."type", COALESCE(c."libraryId", ''), c."coverAspectRatio",
 		       c."externalRating", c."externalRatingMax", c."externalRatingSource", c."externalRatingUpdatedAt",
-		       COALESCE(NULLIF(c."relativePath", ''), c."filename")
+		       COALESCE(NULLIF(c."relativePath", ''), c."filename"), ucs."positionRatio"
 		FROM "Comic" c
 		LEFT JOIN "UserComicState" ucs ON ucs."comicId" = c."id" AND ucs."userId" = ?
 		WHERE c."id" = ?
@@ -1011,7 +1000,7 @@ func GetComicByIDForUser(comicID string, userID string) (*ComicListItem, error) 
 		&ci.Author, &ci.Publisher, &year, &ci.Description,
 		&ci.Language, &ci.Genre, &ci.MetadataSource,
 		&ci.ReadingStatus, &ci.ComicType, &ci.LibraryID, &ci.CoverAspectRatio,
-		&extRating, &extRatingMax, &extRatingSource, &extRatingUpdatedAtStr, &ci.RelativePath,
+		&extRating, &extRatingMax, &extRatingSource, &extRatingUpdatedAtStr, &ci.RelativePath, &ci.PositionRatio,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
