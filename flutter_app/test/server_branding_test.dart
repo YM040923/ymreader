@@ -262,7 +262,7 @@ void main() {
       serverBrandingServiceProvider.overrideWithValue(service),
     ]);
     addTearDown(container.dispose);
-    expect(container.read(currentServerBrandingProvider).name, 'NowenReader');
+    expect(container.read(currentServerBrandingProvider).name, ServerBranding.defaultName);
     await _settle();
     service.requests.last.response.complete({'siteName': '服务器 A'});
     await _settle();
@@ -270,7 +270,7 @@ void main() {
     expect(container.read(cachedServerBrandingProvider(primary)).name, '服务器 A');
     container.read(selected.notifier).state =
         const ServerBrandingTarget(key: other, baseUrl: other);
-    expect(container.read(currentServerBrandingProvider).name, 'NowenReader');
+    expect(container.read(currentServerBrandingProvider).name, ServerBranding.defaultName);
     await _settle();
     service.requests.last.response.complete({'siteName': '服务器 B'});
     await _settle();
