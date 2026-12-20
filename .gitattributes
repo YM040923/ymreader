@@ -45,3 +45,4 @@ frontend/public/theme-init.js text eol=lf
 
 # Preserve upstream license and copyright files byte for byte.
 licenses/**/*.txt -text
+zhejiao_app/test/assets/OFL.txt -text whitespace=-blank-at-eol
