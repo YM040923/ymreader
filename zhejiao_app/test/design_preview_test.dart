@@ -12,23 +12,13 @@ import 'package:zhejiao_app/preview/preview_page.dart';
 /// 运行：flutter test --update-goldens test/design_preview_test.dart
 /// 产物：test/goldens/*.png
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   setUpAll(() async {
-    final file = File(r'C:\Windows\Fonts\NotoSansSC-VF.ttf');
-    if (file.existsSync()) {
-      final bytes = file.readAsBytesSync();
-      final loader = FontLoader('Noto Sans SC')
-        ..addFont(Future.value(ByteData.sublistView(bytes)));
-      await loader.load();
-    }
-    final icons = File(
-      r'C:\src\flutter\bin\cache\artifacts\material_fonts\materialicons-regular.otf',
-    );
-    if (icons.existsSync()) {
-      final bytes = icons.readAsBytesSync();
-      final loader = FontLoader('MaterialIcons')
-        ..addFont(Future.value(ByteData.sublistView(bytes)));
-      await loader.load();
-    }
+    final bytes = File('test/assets/NotoSansSC-VF.ttf').readAsBytesSync();
+    final loader = FontLoader('Noto Sans SC')
+      ..addFont(Future.value(ByteData.sublistView(bytes)));
+    await loader.load();
   });
 
   Widget app(Brightness brightness) {

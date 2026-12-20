@@ -16,6 +16,12 @@ on:
       - "zhejiao_app/**"
       - ".github/workflows/flutter-ci.yml"
   workflow_dispatch:
+    inputs:
+      update_preview_goldens:
+        description: Regenerate checked-in Flutter preview screenshots and upload them as an artifact
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -60,4 +66,19 @@ jobs:
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Test
-        run: flutter test --reporter expanded
+        env:
+          UPDATE_PREVIEW_GOLDENS: ${{ inputs.update_preview_goldens }}
+        run: |
+          if [ "$UPDATE_PREVIEW_GOLDENS" = true ]; then
+            flutter test --reporter expanded --update-goldens
+          else
+            flutter test --reporter expanded
+          fi
+      - name: Upload refreshed preview screenshots
+        if: inputs.update_preview_goldens && matrix.app == 'zhejiao_app'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhejiao-preview-goldens
+          path: zhejiao_app/test/goldens/*.png
+          if-no-files-found: error
+          retention-days: 1
