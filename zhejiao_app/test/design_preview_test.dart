@@ -15,10 +15,22 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() async {
-    final bytes = File('test/assets/NotoSansSC-VF.ttf').readAsBytesSync();
-    final loader = FontLoader('Noto Sans SC')
-      ..addFont(Future.value(ByteData.sublistView(bytes)));
-    await loader.load();
+    Future<void> load(String family, File file) async {
+      final loader = FontLoader(family)
+        ..addFont(Future.value(ByteData.sublistView(file.readAsBytesSync())));
+      await loader.load();
+    }
+
+    await load('Noto Sans SC', File('test/assets/NotoSansSC-VF.ttf'));
+    var root = File(Platform.resolvedExecutable).absolute.parent;
+    for (var i = 0; i < 5; i++) {
+      root = root.parent;
+    }
+    await load(
+      'MaterialIcons',
+      File(
+          '${root.path}${Platform.pathSeparator}bin${Platform.pathSeparator}cache${Platform.pathSeparator}artifacts${Platform.pathSeparator}material_fonts${Platform.pathSeparator}MaterialIcons-Regular.otf'),
+    );
   });
 
   Widget app(Brightness brightness) {
