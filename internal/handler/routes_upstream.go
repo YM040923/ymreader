@@ -36,6 +36,9 @@ func registerUpstreamRoutes(api *gin.RouterGroup) {
 	read.GET("/history", stats.GetHistory)
 	read.GET("/goals", NewGoalHandler().GetGoalProgress)
 	read.POST("/reading/:id/activity", upstreamActivity)
+	read.GET("/user/reader-preferences", upstreamPreferences)
+	read.PUT("/user/reader-preferences", upstreamPreferences)
+	read.DELETE("/user/reader-preferences", upstreamPreferences)
 
 	books := read.Group("/comics/:id")
 	books.GET("", upstreamDetail)
@@ -46,6 +49,15 @@ func registerUpstreamRoutes(api *gin.RouterGroup) {
 	books.POST("/warmup", upstreamWarmup)
 	books.POST("/warmup-done", upstreamPhysical(NewImageHandler().WarmupDone))
 	books.PUT("/progress", upstreamProgress)
+	for _, asset := range []string{"bookmark", "highlight"} {
+		group := books.Group("/" + asset + "s")
+		marks := upstreamMarks(asset, false)
+		group.GET("", marks)
+		group.POST("", marks)
+		group.PUT("/:markId", marks)
+		group.DELETE("/:markId", marks)
+		group.POST("/import", upstreamMarks(asset, true))
+	}
 	books.PUT("/favorite", upstreamFavorite)
 	books.PUT("/rating", upstreamPhysical(NewComicHandler().UpdateRating))
 	books.PUT("/reading-status", upstreamStatus)

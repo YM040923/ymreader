@@ -48,6 +48,7 @@ type ComicListItem struct {
 	AddedAt                 string              `json:"addedAt"`
 	UpdatedAt               string              `json:"updatedAt"`
 	LastReadPage            int                 `json:"lastReadPage"`
+	ChapterProgress         map[string]ChapterProgress `json:"-"`
 	PositionRatio           *float64            `json:"positionRatio,omitempty"`
 	LastReadAt              *string             `json:"lastReadAt"`
 	IsFavorite              bool                `json:"isFavorite"`
@@ -736,6 +737,10 @@ func GetAllComics(opts ComicListOptions) (*ComicListResult, error) {
 		for i, c := range comics {
 			comicIDs[i] = c.ID
 			comicIdx[c.ID] = i
+		}
+
+		if err := loadChapterProgress(opts.UserID, comics, comicIDs, comicIdx); err != nil {
+			return nil, err
 		}
 
 		// Load tags

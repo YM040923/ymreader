@@ -129,13 +129,121 @@ func TestLibraryLayoutPreviewRestoreKeepsLivePositions(t *testing.T) {
 	export := f.request("GET", layoutURL+"/snapshots/"+id, nil, 200, &archive)
 	if strings.Contains(export.Body.String(), "clientSessionId") || len(archive.Paths) != 3 || archive.Works[origin.ID].Work.Title != "珍藏本" { t.Fatal("invalid snapshot data") }
 	restore := gin.H{"snapshotId": id}
-	if plan := f.preview(restore); len(plan.Conflicts) > 0 { t.Fatalf("restore conflicts: %v", plan) }
+	if plan := f.preview(restore); len(plan.Conflicts) > 0 || len(plan.MetadataChanges) != 0 {
+		t.Fatalf("regrouping alone is not a metadata overwrite: %+v", plan)
+	}
+	// This target isn't a current owner, but restore still writes its retained row.
+	f.exec(`UPDATE LogicalWork SET author='改稿' WHERE id=?`, origin.ID)
+	f.request("POST", layoutURL+"/apply", restore, 409, nil)
+	plan := f.preview(restore)
+	if len(plan.MetadataChanges) != 1 || plan.MetadataChanges[0].WorkID != origin.ID || strings.Join(plan.MetadataChanges[0].Fields, " ") != "author" {
+		t.Fatalf("missing retained work overwrite: %+v", plan)
+	}
+	restore["confirmMetadata"] = true
 	f.read(merged.ID, u, 9)
 	f.request("POST", layoutURL+"/apply", restore, 200, nil)
 	var restored service.Work
 	f.request("GET", "works/"+origin.ID, nil, 200, &restored)
 	if restored.Title != "珍藏本" || restored.ContinuePage != 9 || restored.ContinueUnitID != u.ID || restored.Tags[0].Name != "山水" || restored.Categories[0].Slug != "travel" { t.Fatalf("restored=%+v", restored) }
 	if got := readProgressRows(t); len(got) != 1 || got[0].WorkID != origin.ID || got[0].RelativePage != 9 { t.Fatalf("cursor=%+v", got) }
+}
+
+func TestLibraryLayoutMetadataOnlyRestore(t *testing.T) {
+	f := newShelfFixture(t)
+	works := f.books("山海.cbz", "旧书.cbz")
+	work := works[0]
+	unit := work.Units[0]
+	f.exec(`UPDATE LogicalWork SET title='旧标题',author='原作者',coverComicId=?,coverPage=1,coverSource='comic',
+		year=2001,externalRating=8,externalRatingMax=10,externalRatingUpdatedAt=CURRENT_TIMESTAMP,lastScrapedAt=CURRENT_TIMESTAMP WHERE id=?`, unit.ComicID, work.ID)
+	if err := store.ReplaceLogicalWorkTags(work.ID, []string{"山水", "风景"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceLogicalWorkCategories(work.ID, []string{"travel"}); err != nil {
+		t.Fatal(err)
+	}
+	rule := gin.H{"depth": 0, "editionScope": "library"}
+	if p := f.preview(rule); p.MetadataChanges == nil || len(p.MetadataChanges) != 0 {
+		t.Fatalf("unexpected rule warning: %+v", p)
+	}
+	f.request("POST", layoutURL+"/apply", rule, 200, nil)
+	restore := gin.H{"snapshotId": "1"}
+	// Relation display attributes and bookkeeping do not get restored.
+	f.exec(`UPDATE Tag SET color='#aabbcc' WHERE name='山水'`)
+	f.exec(`UPDATE Category SET name='新分类名' WHERE slug='travel'`)
+	f.exec(`UPDATE LogicalWork SET layoutFingerprint='new',updatedAt=CURRENT_TIMESTAMP WHERE id=?`, work.ID)
+	if p := f.preview(restore); p.MetadataChanges == nil || len(p.MetadataChanges) != 0 {
+		t.Fatalf("spurious metadata changes: %+v", p)
+	}
+	f.exec(`UPDATE LogicalWork SET title='珍藏本',sortTitle='new',author='新作者',publisher='新出版社',year=NULL,
+		description='新简介',language='zh',genre='风景',status='完结',metadataSource='manual',metadataLocked=1,
+		externalRating=9,externalRatingMax=NULL,externalRatingSource='manual',externalRatingUpdatedAt=NULL,
+		coverSource='url',coverComicId=NULL,coverPage=NULL,coverUrl='custom',coverAspectRatio=0.75,coverLocked=1,
+		scrapeStatus='failed',lastScrapedAt=NULL,scrapeError='test' WHERE id=?`, work.ID)
+	if err := store.ReplaceLogicalWorkTags(work.ID, []string{"珍藏"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceLogicalWorkCategories(work.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := f.preview(restore)
+	if p.ChangedFiles != 0 || len(p.Examples) != 0 || len(p.MetadataChanges) != 1 || len(p.Conflicts) != 0 {
+		t.Fatalf("metadata-only preview: %+v", p)
+	}
+	m := p.MetadataChanges[0]
+	want := "title sortTitle author publisher year description language genre status metadataSource metadataLocked externalRating externalRatingMax externalRatingSource externalRatingUpdatedAt coverSource coverComicId coverPage coverUrl coverAspectRatio coverLocked scrapeStatus lastScrapedAt scrapeError tags categories"
+	if m.WorkID != work.ID || m.RootPath != work.RootPath || m.Title != "珍藏本" || !m.Edited || !m.MetadataLocked || !m.CoverLocked || strings.Join(m.Fields, " ") != want {
+		t.Fatalf("wrong overwrite warning: %+v", m)
+	}
+	f.request("POST", layoutURL+"/apply", restore, 400, nil)
+	restore["confirmMetadata"] = true
+	f.exec(`UPDATE LogicalWork SET author='再次修改' WHERE id=?`, work.ID)
+	f.request("POST", layoutURL+"/apply", restore, 409, nil)
+	delete(restore, "confirmMetadata")
+	if next := f.preview(restore); next.Token == p.Token {
+		t.Fatal("changed value with the same affected fields reused token")
+	}
+	f.request("POST", layoutURL+"/apply", restore, 400, nil)
+	if list, err := store.LayoutSnapshots("books"); err != nil || len(list) != 1 {
+		t.Fatalf("rejected restore wrote a snapshot: %v %v", list, err)
+	}
+	f.read(work.ID, unit, 6)
+	restore["confirmMetadata"] = true
+	f.request("POST", layoutURL+"/apply", restore, 200, nil)
+	if got := readProgressRows(t); len(got) != 1 || got[0].RelativePage != 6 {
+		t.Fatalf("lost live cursor: %+v", got)
+	}
+	if p := f.preview(gin.H{"snapshotId": "1"}); len(p.MetadataChanges) != 0 {
+		t.Fatalf("restore and preview disagree: %+v", p)
+	}
+	backup, err := store.ReadLayoutSnapshot("books", "2")
+	if err != nil || backup.Works[work.ID].Work.Author != "再次修改" {
+		t.Fatalf("missing pre-restore edits: %+v %v", backup.Works, err)
+	}
+}
+
+func TestLibraryLayoutRestoreUsesEffectiveCoverAndSnapshotToken(t *testing.T) {
+	f := newShelfFixture(t)
+	works := f.books("山海.cbz", "远山.cbz")
+	work := works[0]
+	f.exec(`UPDATE LogicalWork SET coverComicId=?,coverPage=2 WHERE id=?`, works[1].Units[0].ComicID, work.ID)
+	rule := gin.H{"depth": 0, "editionScope": "library"}
+	f.preview(rule)
+	f.request("POST", layoutURL+"/apply", rule, 200, nil)
+	restore := gin.H{"snapshotId": "1"}
+	p := f.preview(restore)
+	if len(p.MetadataChanges) != 1 || strings.Join(p.MetadataChanges[0].Fields, " ") != "coverComicId coverPage" {
+		t.Fatalf("missing cover clear: %+v", p)
+	}
+	f.exec(`UPDATE LogicalWork SET coverComicId=NULL,coverPage=NULL WHERE id=?`, work.ID)
+	if p := f.preview(restore); len(p.MetadataChanges) != 0 {
+		t.Fatalf("invalid cover would not actually be restored: %+v", p)
+	}
+	f.exec(`UPDATE LayoutSnapshot SET payload=json_set(payload, ?, 'changed') WHERE id=1`, `$.works."`+work.ID+`".metadata.Author`)
+	restore["confirmMetadata"] = true
+	f.request("POST", layoutURL+"/apply", restore, 409, nil)
+	if p := f.preview(restore); len(p.MetadataChanges) != 1 || strings.Join(p.MetadataChanges[0].Fields, " ") != "author" {
+		t.Fatalf("wrong snapshot target: %+v", p)
+	}
 }
 
 func TestLibraryLayoutRejectsStaleOrConflictingChangesAndRollsBack(t *testing.T) {

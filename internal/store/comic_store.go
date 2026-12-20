@@ -258,16 +258,20 @@ func UpdateReadingProgress(comicID string, page int, totalPages int, userID ...s
 	}
 	defer tx.Rollback()
 
-	if err := updateReadingProgressTx(tx, comicID, uid, page, actualTotalPages, now); err != nil {
+	if err := updateReadingProgressTx(tx, comicID, uid, page, actualTotalPages, now, false); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func updateReadingProgressTx(tx *sql.Tx, comicID, userID string, page, totalPages int, now time.Time) error {
+func updateReadingProgressTx(tx *sql.Tx, comicID, userID string, page, totalPages int, now time.Time, workContext bool) error {
 	status := "reading"
 	if totalPages > 0 && page >= totalPages-1 {
 		status = "finished"
+	}
+	status, err := syncChapterPositionTx(tx, comicID, userID, page, now, status, workContext)
+	if err != nil {
+		return err
 	}
 
 	// 始终更新 Comic 表（全局默认值 / 向后兼容）
@@ -375,6 +379,9 @@ func UpdateRating(comicID string, rating *int, userID ...string) error {
 // SetUserReadingStatus 设置用户级阅读状态（UserComicState 表）。
 // 当 status 为空字符串 ("") 时，清空阅读状态并重置阅读进度 (lastReadPage = 0, lastReadAt = NULL)。
 func SetUserReadingStatus(userID, comicID, status string) error {
+	if userID != "" && (status == "" || status == "finished") {
+		return BatchSetReadingStatus(userID, []string{comicID}, status)
+	}
 	if status == "finished" {
 		var pageCount int
 		if err := db.QueryRow(`SELECT "pageCount" FROM "Comic" WHERE "id" = ?`, comicID).Scan(&pageCount); err != nil {
@@ -394,15 +401,6 @@ func SetUserReadingStatus(userID, comicID, status string) error {
 	}
 
 	if status == "" {
-		if userID != "" {
-			if _, err := db.Exec(`
-				INSERT INTO "UserComicState" ("userId", "comicId", "lastReadPage", "lastReadAt", "readingStatus")
-				VALUES (?, ?, 0, NULL, '')
-				ON CONFLICT("userId", "comicId") DO UPDATE SET "lastReadPage" = 0, "lastReadAt" = NULL, "readingStatus" = ''
-			`, userID, comicID); err != nil {
-				return err
-			}
-		}
 		_, err := db.Exec(`
 			UPDATE "Comic" SET "lastReadPage" = 0, "lastReadAt" = NULL, "readingStatus" = '' WHERE "id" = ?
 		`, comicID)

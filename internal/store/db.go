@@ -20,6 +20,9 @@ func DB() *sql.DB {
 
 // InitDB opens the SQLite database and creates tables if needed.
 func InitDB(dbPath string) error {
+	if err := CheckDatabase(dbPath); err != nil {
+		return fmt.Errorf("数据库兼容性检查未通过: %w", err)
+	}
 	// Ensure parent directory exists
 	dir := filepath.Dir(dbPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {

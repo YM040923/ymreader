@@ -37,7 +37,7 @@ func main() {
 	// ============================================================
 	displayVersion := formatVersionForDisplay(Version)
 	fmt.Println("┌─────────────────────────────────────────┐")
-	fmt.Println("│         NowenReader " + displayVersion + padRight(displayVersion, 20) + "│")
+	fmt.Println("│         YMReader    " + displayVersion + padRight(displayVersion, 20) + "│")
 	fmt.Println("│     高性能自托管漫画管理平台              │")
 	fmt.Println("└─────────────────────────────────────────┘")
 	log.Printf("[Main] Version: %s, Build: %s, Commit: %s", Version, BuildTime, GitCommit)

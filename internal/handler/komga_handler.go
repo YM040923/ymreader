@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/archive"
+	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
@@ -272,23 +273,25 @@ func (h *KomgaHandler) SeriesReadProgressUpdate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "books is required"})
 		return
 	}
-	unitByComic := make(map[string]service.WorkUnit, len(work.Units))
-	for _, unit := range work.Units {
-		unitByComic[komgaBookID(work, unit)] = unit
-		for _, alt := range unit.Editions {
-			unitByComic[komgaBookID(work, alt)] = alt
-			unitByComic[alt.ID] = alt
-		}
-	}
+	byID, chapters := komgaProgressUnits(work)
+	inputs := make([]store.ReadingActivityInput, 0, len(body.Books))
 	for _, entry := range body.Books {
-		unit, exists := unitByComic[entry.BookID]
+		unit, exists := byID[entry.BookID]
 		if !exists {
-			continue
-		}
-		if err := h.markUnitRead(c, work, unit); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update progress"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown book in series"})
 			return
 		}
+		input := komgaPosition(work, unit, getUserID(c), chapters[unit.ComicID])
+		if !completeKomgaPosition(&input, unit) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Unknown book page count"})
+			return
+		}
+		inputs = append(inputs, input)
+	}
+	if err := store.SaveReaderPositions(inputs); err != nil {
+		log.Printf("[komga] series position update failed for %s: %v", work.ID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update progress"})
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -425,7 +428,11 @@ func (h *KomgaHandler) BookPageThumbnail(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page number"})
 		return
 	}
-	start, _ := komgaUnitPageWindow(unit, 0)
+	start, count := komgaUnitPageWindow(unit, 0)
+	if number > count && (count > 0 || unit.InternalPath != "") {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Page thumbnail not found"})
+		return
+	}
 	image, pageErr := service.GetOPDSPSEPageImage(unit.ComicID, start+number-1, 300)
 	if pageErr != nil || image == nil || len(image.Data) == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Page thumbnail not found"})
@@ -462,31 +469,37 @@ func (h *KomgaHandler) BookReadProgress(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 			return
 		}
+		_, chapters := komgaProgressUnits(work)
+		input := komgaPosition(work, unit, userID, chapters[unit.ComicID])
 		if body.Completed != nil && *body.Completed {
-			if err := h.markUnitRead(c, work, unit); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update progress"})
+			if !completeKomgaPosition(&input, unit) {
+				c.JSON(http.StatusConflict, gin.H{"error": "Unknown book page count"})
 				return
 			}
-			c.Status(http.StatusNoContent)
-			return
+		} else {
+			if body.Page == nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "page is required"})
+				return
+			}
+			if *body.Page < 1 || (unit.PageCount > 0 && *body.Page > unit.PageCount) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "page is outside the book"})
+				return
+			}
+			input.RelativePage = *body.Page - 1
+			input.Page = unit.StartPage + input.RelativePage
 		}
-		if body.Page == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "page is required"})
-			return
-		}
-		page := *body.Page
-		if page < 1 || (unit.PageCount > 0 && page > unit.PageCount) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "page is outside the book"})
-			return
-		}
-		if err := saveKomgaPosition(work, unit, page-1, userID); err != nil {
+		if err := store.SaveReaderPosition(input); err != nil {
 			log.Printf("[komga] position update failed for %s: %v", work.ID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update progress"})
 			return
 		}
 		c.Status(http.StatusNoContent)
 	case http.MethodDelete:
-		if err := h.clearUnitProgress(work, unit, userID); err != nil {
+		_, chapters := komgaProgressUnits(work)
+		input := komgaPosition(work, unit, userID, chapters[unit.ComicID])
+		input.TrackProgress = false
+		if err := store.ClearReaderUnit(input); err != nil {
+			log.Printf("[komga] clear position failed for %s: %v", work.ID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to clear progress"})
 			return
 		}
@@ -697,7 +710,7 @@ func komgaSeriesFromWork(work service.Work, userID string) komgaSeries {
 		ID:               work.ID,
 		LibraryID:        work.LibraryID,
 		Name:             work.Title,
-		URL:              "/api/v1/series/" + work.ID,
+		URL:              config.JoinBasePath("/api/v1/series/" + work.ID),
 		Created:          optionalKomgaTime(created),
 		LastModified:     optionalKomgaTime(modified),
 		FileLastModified: fileModified,
@@ -782,7 +795,7 @@ func komgaBookFromUnit(work service.Work, unit service.WorkUnit, userID string) 
 		SeriesID:         work.ID,
 		SeriesTitle:      work.Title,
 		Name:             name,
-		URL:              "/api/v1/books/" + bookID,
+		URL:              config.JoinBasePath("/api/v1/books/" + bookID),
 		Number:           number,
 		Created:          optionalKomgaTime(created),
 		LastModified:     optionalKomgaTime(modified),
@@ -825,7 +838,10 @@ func (h *KomgaHandler) unitReadProgress(work service.Work, unit service.WorkUnit
 		page = min(max(0, page), unit.PageCount-1)
 		completed = completed || (unit.LastReadAt != nil && page == unit.PageCount-1)
 	}
-	updated := komgaNow()
+	if completed && unit.PageCount > 0 {
+		page = unit.PageCount - 1
+	}
+	var updated any
 	if unit.LastReadAt != nil {
 		if normalized := normalizeKomgaTime(*unit.LastReadAt); normalized != "" {
 			updated = normalized
@@ -838,85 +854,53 @@ func (h *KomgaHandler) unitReadProgress(work service.Work, unit service.WorkUnit
 	}
 }
 
-// Komga 页码已换成话内下标；文件位置和作品续读必须一起提交，不创建阅读会话。
-func saveKomgaPosition(work service.Work, unit service.WorkUnit, relativePage int, userID string) error {
+// Include alternative editions but never mix chapter windows across archives.
+func komgaProgressUnits(work service.Work) (map[string]service.WorkUnit, map[string][]store.ChapterWindow) {
+	byID := make(map[string]service.WorkUnit)
+	chapters := make(map[string][]store.ChapterWindow)
+	add := func(u service.WorkUnit) {
+		if _, seen := byID[u.ID]; seen {
+			return
+		}
+		byID[u.ID], byID[komgaBookID(work, u)] = u, u
+		if u.InternalPath != "" {
+			chapters[u.ComicID] = append(chapters[u.ComicID], store.ChapterWindow{
+				UnitID: u.ID, StartPage: u.StartPage, PageCount: u.PageCount,
+			})
+		}
+	}
+	for _, u := range work.Units {
+		add(u)
+		for _, alt := range u.Editions {
+			add(alt)
+		}
+	}
+	return byID, chapters
+}
+
+func komgaPosition(work service.Work, unit service.WorkUnit, userID string, chapters []store.ChapterWindow) store.ReadingActivityInput {
 	input := store.ReadingActivityInput{
-		ComicID: unit.ComicID, UserID: userID, Page: unit.StartPage + relativePage,
+		ComicID: unit.ComicID, UserID: userID, Chapters: chapters,
 		ClientSessionID: fmt.Sprintf("komga-position-%d", komgaCursorSequence()), Sequence: 1,
-		TrackProgress: true,
+		TrackProgress: true, UnitStartPage: unit.StartPage, UnitPageCount: unit.PageCount,
 	}
 	if unit.PageCount > 0 && store.LogicalWorkPersistenceAvailable() {
 		input.WorkID, input.UnitID = work.ID, unit.ID
-		input.UnitStartPage, input.UnitPageCount = unit.StartPage, unit.PageCount
-		input.RelativePage = relativePage
 	}
-	return store.SaveReaderPosition(input)
+	return input
 }
 
-func (h *KomgaHandler) markUnitRead(c *gin.Context, work service.Work, unit service.WorkUnit) error {
-	userID := getUserID(c)
-	lastPage := unit.PageCount
-	if lastPage <= 0 {
-		lastPage = 1
+func completeKomgaPosition(input *store.ReadingActivityInput, unit service.WorkUnit) bool {
+	if unit.PageCount <= 0 {
+		return false
 	}
-	if err := store.UpdateReadingProgress(unit.ComicID, unit.StartPage+lastPage-1, 0, userID); err != nil {
-		return err
-	}
-	// A chapter ending partway through a ZIP must not mark the whole file finished.
+	input.CompleteUnit = true
+	input.RelativePage = unit.PageCount - 1
+	input.Page = unit.StartPage + input.RelativePage
 	if unit.InternalPath == "" {
-		if err := store.BatchSetReadingStatus(userID, []string{unit.ComicID}, "finished"); err != nil {
-			return err
-		}
+		input.TotalPages = unit.PageCount
 	}
-	if err := h.persistWorkCursor(work, unit, lastPage-1, userID); err != nil {
-		log.Printf("[komga] work cursor update failed for %s: %v", work.ID, err)
-	}
-	return nil
-}
-
-// persistWorkCursor keeps the Work-level "continue reading" cursor in sync so
-// the web/Android clients resume where the Komga client stopped.
-func (h *KomgaHandler) persistWorkCursor(work service.Work, unit service.WorkUnit, relativePage int, userID string) error {
-	if userID == "" || work.ID == "" || unit.ComicID == "" {
-		return nil
-	}
-	sessionID := fmt.Sprintf("komga-%s-%s", work.ID, unit.ComicID)
-	_, err := store.RecordReadingActivityWithWork(store.ReadingActivityInput{
-		ComicID:         unit.ComicID,
-		UserID:          userID,
-		ClientSessionID: sessionID,
-		Page:            unit.StartPage + relativePage,
-		ActiveSeconds:   0,
-		Sequence:        komgaCursorSequence(),
-		TrackProgress:   true,
-		WorkID:          work.ID,
-		UnitID:          unit.ID,
-		RelativePage:    relativePage,
-		UnitStartPage:   unit.StartPage,
-		UnitPageCount:   unit.PageCount,
-	})
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (h *KomgaHandler) clearUnitProgress(work service.Work, unit service.WorkUnit, userID string) error {
-	if unit.InternalPath != "" && work.ContinueComicID == unit.ComicID && work.ContinueUnitID != unit.ID {
-		return nil
-	}
-	if err := store.BatchSetReadingStatus(userID, []string{unit.ComicID}, ""); err != nil {
-		return err
-	}
-	cursor, err := store.GetUserWorkProgress(userID, work.ID)
-	if err != nil || cursor == nil || cursor.ComicID != unit.ComicID || cursor.UnitID != unit.ID {
-		// Missing Work-cursor tables must not fail a read-progress reset.
-		return nil
-	}
-	if err := store.ClearUserWorkProgress(userID, work.ID); err != nil {
-		log.Printf("[komga] clear work cursor failed for %s: %v", work.ID, err)
-	}
-	return nil
+	return true
 }
 
 // ------------------------------------------------------------
@@ -955,8 +939,12 @@ func (h *KomgaHandler) serveUnitCover(c *gin.Context, unit service.WorkUnit) {
 		c.Redirect(http.StatusTemporaryRedirect, unit.CoverURL)
 		return
 	}
-	start, _ := komgaUnitPageWindow(unit, 0)
-	image, err := service.GetOPDSPSEPageImage(unit.ComicID, start+unit.CoverPage, 400)
+	start, count := komgaUnitPageWindow(unit, 0)
+	cover := unit.CoverPage // WorkUnit.CoverPage is absolute, including chapter covers.
+	if cover < start || (count > 0 && cover-start >= count) {
+		cover = start
+	}
+	image, err := service.GetOPDSPSEPageImage(unit.ComicID, cover, 400)
 	if err == nil && image != nil && len(image.Data) > 0 {
 		h.renderImage(c, image.Data, "image/jpeg", 300)
 		return

@@ -12,6 +12,7 @@ import { PWARegister } from "@/app/pwa-register";
 import { useAuth } from "@/lib/auth-context";
 import { Navigate } from "react-router-dom";
 import { useSiteSettings } from "@/hooks/useSiteSettings";
+import { displaySiteName } from "@/components/Navbar";
 
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ToastProvider } from "@/components/Toast";
@@ -49,7 +50,7 @@ const BookFlipDevPage = React.lazy(() => import("@/app/dev/book-flip/page"));
 function SiteTitle() {
   const { siteName } = useSiteSettings();
   React.useEffect(() => {
-    document.title = `${siteName} - Comic Reader`;
+    document.title = `${displaySiteName(siteName)} - Comic Reader`;
   }, [siteName]);
   return null;
 }

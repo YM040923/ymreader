@@ -13,7 +13,11 @@ import (
 
 // Never trust a page offset supplied by a client; resolve both IDs in its current library scope.
 func upstreamChapter(c *gin.Context) (*service.Work, *service.WorkUnit) {
-	key := strings.TrimPrefix(c.Param("id"), upstreamUnitPrefix)
+	return upstreamChapterByID(c, c.Param("id"))
+}
+
+func upstreamChapterByID(c *gin.Context, id string) (*service.Work, *service.WorkUnit) {
+	key := strings.TrimPrefix(id, upstreamUnitPrefix)
 	wid, uid, ok := strings.Cut(key, ".")
 	if ok && strings.HasPrefix(wid, "work_") && strings.HasPrefix(uid, "unit_") {
 		catalog, err := NewWorkHandler().readCatalog(c, &store.WorkShelfQuery{WorkID: wid, Limit: 1})

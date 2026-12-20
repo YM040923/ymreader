@@ -24,12 +24,31 @@ type Snapshot = {
 };
 type Layout = LibraryRules & { snapshots: Snapshot[] };
 type PreviewRequest = LayoutChange | { snapshotId: string };
+const metadataLabels: Record<string, string> = {
+  title: "标题", sortTitle: "排序标题", author: "作者", publisher: "出版社", year: "年份",
+  description: "简介", language: "语言", genre: "题材", status: "作品状态",
+  metadataSource: "资料来源", metadataLocked: "资料锁定状态",
+  externalRating: "外部评分", externalRatingMax: "评分上限", externalRatingSource: "评分来源", externalRatingUpdatedAt: "评分更新时间",
+  coverSource: "封面来源", coverComicId: "封面文件", coverPage: "封面页", coverUrl: "封面地址",
+  coverAspectRatio: "封面宽高比", coverLocked: "封面锁定状态",
+  scrapeStatus: "刮削状态", lastScrapedAt: "上次刮削时间", scrapeError: "刮削错误", tags: "标签", categories: "分类",
+};
+type MetadataChange = {
+  workId: string;
+  rootPath: string;
+  title: string;
+  fields: string[];
+  edited: boolean;
+  metadataLocked: boolean;
+  coverLocked: boolean;
+};
 type Preview = LayoutChange & {
   token: string;
   beforeCount: number;
   afterCount: number;
   fileCount: number;
   changedFiles: number;
+  metadataChanges: MetadataChange[];
   conflicts: string[];
   examples: { path: string; before: string; after: string }[];
 };
@@ -38,7 +57,15 @@ const primary = "rounded-xl bg-accent px-4 py-2 text-white hover:bg-accent-hover
 const secondary = "rounded-xl bg-accent/10 px-3 py-2 text-accent hover:bg-accent/20 disabled:opacity-50";
 const selectStyle = "mt-2 block w-full rounded-xl border border-border bg-card px-3 py-2.5 text-foreground focus:border-accent";
 const safetyNote = "应用规则或恢复快照不会移动源文件，也不会回滚阅读记录。";
-const restoreNote = "恢复会更改书库归组和相关作品资料，不会移动原件或回滚阅读记录。";
+const restoreNote = "恢复不会移动或修改原件，阅读进度以恢复时的最新记录为准。";
+
+function validPreview(result: Preview, request: PreviewRequest) {
+  if (!result.token || !Array.isArray(result.conflicts)) return false;
+  if (!("snapshotId" in request)) return sameChange(result, request);
+  return Array.isArray(result.metadataChanges) && result.metadataChanges.every(item =>
+    item?.workId && Array.isArray(item.fields) && item.fields.length > 0 && item.fields.every(field => typeof field === "string")
+  );
+}
 
 function FolderEditor({ layout, query, folder, onSearch, onChange }: {
   layout: Layout;
@@ -90,9 +117,37 @@ function describeRule(rule: Pick<Snapshot, "depth" | "editionScope">, novel: boo
   return `${rule.depth === 0 ? "自动（原有规则）" : `第 ${rule.depth} 层`} · ${scope}`;
 }
 
-function Impact({ preview }: { preview: Preview }) {
+function MetadataImpact({ changes }: { changes: MetadataChange[] }) {
+  if (!changes.length) return <p className="text-muted">没有作品资料会被覆盖。</p>;
+  const protectedCount = changes.filter(item => item.edited || item.metadataLocked || item.coverLocked).length;
+  return (
+    <section className="space-y-3 rounded-xl bg-amber-500/10 p-3 leading-6">
+      <div className="text-amber-900 dark:text-amber-200">
+        <h4 className="flex items-center gap-2 font-semibold"><AlertTriangle className="h-4 w-4 shrink-0" />将覆盖 {changes.length} 部作品的资料</h4>
+        {protectedCount > 0 && <p className="mt-1">其中 {protectedCount} 部的资料已编辑或锁定。恢复快照也会覆盖已锁定的字段。</p>}
+      </div>
+      <ul className="space-y-3">
+        {changes.map(({ workId, title, rootPath, fields, edited, metadataLocked, coverLocked }) => {
+          const flags = [edited && "已编辑", metadataLocked && "资料已锁定", coverLocked && "封面已锁定"].filter(Boolean);
+          return (
+            <li key={workId}>
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <strong className="min-w-0 font-semibold">{title || rootPath || workId}</strong>
+                {flags.length > 0 && <span className="text-xs font-semibold text-amber-800 dark:text-amber-300">{flags.join(" · ")}</span>}
+              </div>
+              {title && rootPath && rootPath !== title && <p className="text-xs leading-5 text-muted">{rootPath}</p>}
+              <p>覆盖字段：{fields.map(field => metadataLabels[field] ?? field).join("、")}</p>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function Impact({ preview, restoring }: { preview: Preview; restoring: boolean }) {
   const { beforeCount, afterCount, fileCount, changedFiles, conflicts, examples } = preview;
-  const counts = { 原作品数: beforeCount, 新作品数: afterCount, 文件总数: fileCount, 变更文件: changedFiles };
+  const counts = { 原作品数: beforeCount, 新作品数: afterCount, 文件总数: fileCount, 文件归属变更: changedFiles };
   return (
     <div className="space-y-4">
       <dl className="grid grid-cols-2 gap-3 rounded-2xl bg-accent/5 p-4 tabular-nums sm:grid-cols-4">
@@ -111,11 +166,12 @@ function Impact({ preview }: { preview: Preview }) {
             {conflicts.map((message, i) => <li key={i}>{message}</li>)}
           </ul>
         </div>
-      ) : <p className="text-muted">未发现手动分组或合并冲突。</p>}
+      ) : !restoring && <p className="text-muted">未发现手动分组或合并冲突。</p>}
+      {restoring && <MetadataImpact changes={preview.metadataChanges} />}
       <div>
-        <h4 className="font-medium">变更明细（示例）</h4>
+        <h4 className="font-medium">文件归属变化{examples?.length ? "（示例）" : ""}</h4>
         {examples?.length ? (
-          <ul className="mt-2 divide-y divide-border rounded-xl border border-border px-3">
+          <ul className="mt-2 rounded-xl bg-accent/5 px-3">
             {examples.map(({ path, before, after }, i) => (
               <li className="space-y-1 py-3" key={i}>
                 <p className="text-xs text-muted">{path}</p>
@@ -145,7 +201,10 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
   const url = `/api/admin/libraries/${encodeURIComponent(library.id)}/layout`;
   const [layout, setLayout] = useState<Layout | null>(null);
   const [draft, setDraft] = useState<Rule | null>(null);
-  const [review, setReview] = useState<{ request: PreviewRequest; result: Preview } | null>(null);
+  const [review, setReview] = useState<{ request: PreviewRequest; result: Preview; confirmed?: boolean } | null>(null);
+  const reviewResult = review?.result;
+  const overwriteCount = review && "snapshotId" in review.request ? review.result.metadataChanges.length : 0;
+  const needsConfirmation = overwriteCount > 0 && !review?.confirmed;
   const [busy, setBusy] = useState<"loading" | "preview" | "apply" | null>("loading");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -171,7 +230,7 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
         const request = { snapshotId: restoreId };
         const result = await apiClient.post<Preview>(`${url}/preview`, request, { signal });
         if (signal.aborted) return;
-        if (!result.token || !Array.isArray(result.conflicts)) throw new Error("未能获取有效的恢复预览。");
+        if (!validPreview(result, request)) throw new Error("未能获取完整的恢复预览，请重试。");
         setReview({ request, result });
       }
       setLayout(data);
@@ -186,8 +245,8 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
 
   useEffect(() => {
     if (content.current) content.current.scrollTop = 0;
-    if (review) content.current?.focus();
-  }, [review, error, notice]);
+    if (reviewResult) content.current?.focus();
+  }, [reviewResult, error, notice]);
 
   function editRule(rule?: Rule) {
     setNotice("");
@@ -223,8 +282,8 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
         }
       }
       const result = await apiClient.post<Preview>(`${url}/preview`, request);
-      if (!result.token || !Array.isArray(result.conflicts) || (!("snapshotId" in request) && !sameChange(result, request))) {
-        throw new Error("预览与所选规则不符，请重新预览。");
+      if (!validPreview(result, request)) {
+        throw new Error("snapshotId" in request ? "未能获取完整的恢复预览，请重试。" : "预览与所选规则不符，请重新预览。");
       }
       if (refresh) setNotice("书库数据已变化，已重新预览。请核对最新结果后再次确认。");
       setReview({ request, result });
@@ -238,16 +297,19 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
   }
 
   async function apply() {
-    if (busy || !layout || !review || review.result.conflicts.length) return;
+    if (busy || !layout || !review || review.result.conflicts.length || needsConfirmation) return;
     const { request, result } = review;
     const restoring = "snapshotId" in request;
     if (!restoring && sameChange(layout, request)) return;
     const change = result.folder ? `\n${result.folder.path} → ${modeLabels[result.folder.mode]}` : "";
-    if (!window.confirm(`确认${restoring ? "恢复快照" : "应用规则"}到「${library.name}」？${change}\n作品数 ${result.beforeCount} → ${result.afterCount}，变更 ${result.changedFiles} 个文件。\n${restoring ? restoreNote : safetyNote}`)) return;
+    const warning = overwriteCount ? `\n将覆盖 ${overwriteCount} 部作品的资料。锁定不能阻止此次覆盖。` : "";
+    if (!window.confirm(`确认${restoring ? "恢复快照" : "应用规则"}到「${library.name}」？${change}\n作品数 ${result.beforeCount} → ${result.afterCount}，${result.changedFiles} 个文件的归属发生变化。${warning}\n${restoring ? restoreNote : safetyNote}`)) return;
 
     setBusy("apply");
     try {
-      const response = await apiClient.post<{ success: boolean }>(`${url}/apply`, { ...request, token: result.token });
+      const response = await apiClient.post<{ success: boolean }>(`${url}/apply`, {
+        ...request, token: result.token, ...(overwriteCount ? { confirmMetadata: true } : {}),
+      });
       if (!response.success) throw new Error("未能完成操作，请重新预览。");
     } catch (err) {
       const { status, message } = err as ApiError;
@@ -279,7 +341,7 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
       className="m-auto w-[calc(100%-1.5rem)] max-w-2xl overflow-hidden rounded-2xl border border-border bg-card p-0 text-sm text-foreground shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-sm"
     >
       <div className="flex max-h-[90dvh] flex-col">
-        <header className={`flex items-center justify-between gap-3 px-4 pt-3 sm:px-6 ${restoreId ? "" : "border-b border-border pb-3"}`}>
+        <header className="flex items-center justify-between gap-3 px-4 pt-3 sm:px-6">
           <div className="min-w-0">
             <h3 id="library-layout-title" className="flex items-center gap-2 text-base font-semibold"><Layers className="h-4 w-4 text-accent" />{restoreId ? "恢复书库快照" : novel ? "作品层级与版本" : cloud ? "文件夹归组" : "作品层级与归组"}</h3>
             <p className="mt-1 truncate text-muted" title={library.name}>{library.name}</p>
@@ -307,13 +369,20 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
                       <p className="text-xs text-muted">仅修改此处的规则，下级目录中更具体的规则仍然优先。</p>
                     </> : <p>目标规则：{describeRule(review.result, novel)}</p>}
                   </div>
-                  <Impact preview={review.result} />
-                  <div className={`flex flex-wrap items-center justify-end gap-2 ${restoreId ? "ys-actions" : "border-t border-border pt-4"}`}>
+                  <Impact preview={review.result} restoring={!!snapshotId} />
+                  {overwriteCount > 0 && !review.result.conflicts.length && (
+                    <label className="flex cursor-pointer items-start gap-2 py-2 font-medium leading-6">
+                      <input type="checkbox" className="mt-1 h-4 w-4 shrink-0 accent-accent" disabled={applying}
+                        checked={!!review.confirmed} onChange={event => setReview({ ...review, confirmed: event.target.checked })} />
+                      <span>我已核对以上变更，同意覆盖这 {overwriteCount} 部作品的当前资料。</span>
+                    </label>
+                  )}
+                  <div className={`flex flex-wrap items-center justify-end gap-2 ${restoreId ? "ys-actions" : ""}`}>
                     <button type="button" className={restoreId ? "ys-secondary" : secondary} disabled={applying} onClick={() => {
                       if (restoreId) return onClose();
                       setReview(null); setNotice("");
                     }}>{restoreId ? "取消" : "返回设置"}</button>
-                    <button type="button" className={restoreId ? "ys-primary" : primary} disabled={applying || !!review.result.conflicts.length || (!snapshotId && sameChange(layout, review.result))} onClick={apply}>
+                    <button type="button" className={restoreId ? "ys-primary" : primary} disabled={applying || needsConfirmation || !!review.result.conflicts.length || (!snapshotId && sameChange(layout, review.result))} onClick={apply}>
                       {applying ? "处理中…" : snapshotId ? "确认恢复快照" : "确认应用规则"}
                     </button>
                   </div>
@@ -349,10 +418,10 @@ export function LibraryLayoutDialog({ library, onClose, onApplied, restoreId }: 
                     {!change && (!folderView || folder) && <span className="text-xs text-muted">规则未修改</span>}
                     <button type="button" className={primary} disabled={!change} onClick={() => change && preview(change)}>预览影响</button>
                   </div>
-                  <section className="border-t border-border pt-4">
+                  <section className="pt-4">
                     <h4 className="font-semibold">最近 10 份快照</h4>
                     {!snapshots.length && <p className="mt-2 text-muted">暂无快照</p>}
-                    <ul className="divide-y divide-border">
+                    <ul>
                       {snapshots.map((s) => (
                         <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
                           <div className="min-w-0">

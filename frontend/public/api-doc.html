@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" type="image/png" href="./icons/icon-192.png">
-  <title>Nowen Reader API Documentation</title>
+  <title>YMReader API Documentation</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -481,13 +481,14 @@
 <body>
   <nav class="sidebar">
     <div class="sidebar-header">
-      <h1>Nowen Reader API</h1>
+      <h1>YMReader API</h1>
       <p data-en="REST API Documentation" data-zh="REST API 文档">REST API Documentation</p>
       <div class="lang-switch">
         <button class="active" type="button" data-lang="en">EN</button>
         <button type="button" data-lang="zh">中文</button>
       </div>
     </div>
+        <a href="#endpoints-ym" class="nav-group" data-group="ym" data-en="YMReader connections &amp; tools" data-zh="接入与书库工具">YMReader connections &amp; tools</a>
         <a href="#endpoints-health" class="nav-group" data-group="health" data-en="Health &amp; System" data-zh="健康与系统">Health & System</a>
         <a href="#endpoints-auth" class="nav-group" data-group="auth" data-en="Auth" data-zh="认证">Auth</a>
         <a href="#endpoints-comics-crud" class="nav-group" data-group="comics-crud" data-en="Comics CRUD" data-zh="漫画增删改查">Comics CRUD</a>
@@ -527,8 +528,8 @@
         <div class="value" id="total-endpoints">-</div>
       </div>
       <div class="stat-item">
-        <div class="label"><span data-en="Works" data-zh="作品数">Works</span></div>
-        <div class="value">26</div>
+        <div class="label"><span data-en="Endpoint groups" data-zh="接口分组">Endpoint groups</span></div>
+        <div class="value" id="total-groups">-</div>
       </div>
     </div>
 
@@ -575,6 +576,10 @@
       <div class="legend-note"><span data-en="Left border color indicates the highest permission level required. Multiple badges may apply." data-zh="左边框颜色表示所需的最高权限级别。可同时适用多个徽章。">Left border color indicates the highest permission level required. Multiple badges may apply.</span></div>
     </div>
 
+    <div id="endpoints-ym" class="endpoint-group">
+      <h2 class="group-title" data-en="YMReader connections &amp; tools" data-zh="接入与书库工具">YMReader connections &amp; tools</h2>
+    </div>
+
     <div id="endpoints-health" class="endpoint-group">
     <h2 class="group-title"><span data-en="1. Health &amp; System" data-zh="1. 健康与系统">1. Health & System</span> <span class="group-badge"><span data-en="2 endpoints" data-zh="2 个接口">2 endpoints</span></span></h2>
 <div class="endpoint public-endpoint" data-search="GET HEAD /api/health Health check and system runtime info" id="get-api-health">
@@ -590,6 +595,8 @@
 	    <pre class="code-block"><code>{
   "status": "ok",
   "version": "string",
+  "buildTime": "string",
+  "uptimeSeconds": 0,
   "uptime": "string",
   "runtime": {
     "go": "string",

@@ -694,10 +694,26 @@ func projectCompletedUnits(work *Work, sourceByID map[string]store.ComicListItem
 		unitCountByComic[unit.ComicID]++
 	}
 	completed := 0
+	hasChapters := false
 	for index := range work.Units {
 		unit := &work.Units[index]
 		source, ok := sourceByID[unit.ComicID]
 		if !ok {
+			continue
+		}
+		if p, found := source.ChapterProgress[unit.ID]; found && p.StartPage == unit.StartPage && p.PageCount == unit.PageCount {
+			hasChapters = true
+			unit.LastReadPage, unit.LastReadAt, unit.ReadingStatus = max(0, p.RelativePage), nil, ""
+			if p.LastReadAt.Valid {
+				at := p.LastReadAt.Time.UTC().Format(time.RFC3339Nano)
+				unit.LastReadAt = &at
+			}
+			if p.RelativePage == unit.PageCount-1 {
+				unit.ReadingStatus = "finished"
+				completed++
+			} else if p.RelativePage >= 0 {
+				unit.ReadingStatus = "reading"
+			}
 			continue
 		}
 		finished := strings.EqualFold(source.ReadingStatus, "finished")
@@ -715,6 +731,10 @@ func projectCompletedUnits(work *Work, sourceByID map[string]store.ComicListItem
 		}
 	}
 	work.CompletedItemCount = completed
+	// The physical cursor can be on the final page with unread chapters before it.
+	if hasChapters && completed < len(work.Units) && work.ReadingStatus == "finished" {
+		work.ReadingStatus = "reading"
+	}
 }
 
 func chooseRepresentativeSource(items []store.ComicListItem) *store.ComicListItem {

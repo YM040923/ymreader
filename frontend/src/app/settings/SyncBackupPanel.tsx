@@ -87,7 +87,7 @@ export default function SyncBackupPanel() {
     </section>
     <section className="ys-card" id="exports">
       <div><h3>{en ? 'Export my reading data' : '导出我的阅读数据'}</h3>
-        <p>{en ? 'JSON includes accessible comics, tags, categories, bookmarks, sessions and statistics. These exports do not include book files or site settings and cannot restore the server.' : 'JSON 包含当前账号可见的漫画清单、标签、分类、书签、阅读记录和统计。不含书籍原件或站点配置，不能用于整站还原。'}</p>
+        <p>{en ? 'JSON includes the file list, file tags and categories, comic bookmarks, sessions and statistics. It excludes novel notes, series metadata, originals and server settings. It is not a restore package.' : 'JSON 导出文件清单、文件标签与分类、漫画书签、阅读记录和统计。不含小说批注、作品级资料、原件或站点配置，不能用于整站还原。'}</p>
       </div>
       <div className="ys-actions">
         <a download href={apiPath('/api/export/json')}><Download size={16} />{dataExport.jsonFull}</a>

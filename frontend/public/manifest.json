@@ -1,7 +1,7 @@
 {
-  "name": "NowenReader",
-  "short_name": "NowenReader",
-  "description": "A modern local comic management and reading tool",
+  "name": "YMReader",
+  "short_name": "YMReader",
+  "description": "YMReader · 漫画书库与阅读器",
   "start_url": "/",
   "display": "standalone",
   "orientation": "any",

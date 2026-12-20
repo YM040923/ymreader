@@ -151,6 +151,11 @@ func BatchSetReadingStatus(userID string, comicIDs []string, status string) erro
 	defer tx.Rollback()
 
 	for _, comicID := range comicIDs {
+		if status == "" || status == "finished" {
+			if err := resetUnitPositionsTx(tx, userID, &comicID); err != nil {
+				return err
+			}
+		}
 		if status == "finished" {
 			var pageCount int
 			if err := tx.QueryRow(`SELECT "pageCount" FROM "Comic" WHERE "id" = ?`, comicID).Scan(&pageCount); err != nil {

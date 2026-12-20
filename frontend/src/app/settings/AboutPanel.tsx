@@ -26,7 +26,7 @@ function Connections({ en }: { en: boolean }) {
   const [failed, setFailed] = useState('');
   const clients = [
     { name: 'YMReader', path: '', hint: en ? 'Web and native clients · server address' : '网页和原生客户端 · 填服务器地址' },
-    { name: 'Nowen Reader', path: '/upstream', hint: en ? 'Upstream client · compatibility address' : '原版客户端 · 填兼容地址' },
+    { name: 'Nowen Reader', path: '/upstream', hint: en ? 'Original app · reading compatibility, not the legacy collection manager' : '原版客户端 · 支持阅读和续读，不支持旧版合集管理' },
     { name: 'Komga', path: '', hint: en ? 'Use the site address. Append /api/v1 only if the app asks for the API URL.' : '通常填站点地址。只有要求填写 API 地址时才加 /api/v1。' },
     { name: 'OPDS', path: '/api/opds', hint: en ? 'Catalog URL · no progress write-back' : '订阅目录 · 可读取已有进度，不回写进度' },
   ];

@@ -543,8 +543,7 @@ func ensureMigrationsTable() error {
 func getAppliedMigrations() (map[int]bool, error) {
 	rows, err := db.Query(`SELECT "version" FROM "_migrations"`)
 	if err != nil {
-		// Table might not exist yet
-		return make(map[int]bool), nil
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -561,6 +560,9 @@ func getAppliedMigrations() (map[int]bool, error) {
 
 // RunMigrations applies all pending migrations in order.
 func RunMigrations() error {
+	if err := checkSchemaFamily(db); err != nil {
+		return err
+	}
 	if err := ensureMigrationsTable(); err != nil {
 		return fmt.Errorf("failed to create migrations table: %w", err)
 	}

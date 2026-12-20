@@ -10,6 +10,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nowen-reader/nowen-reader/internal/store"
 	"github.com/nowen-reader/nowen-reader/internal/workmodel"
@@ -63,9 +64,10 @@ func LibraryFolders(id string, layout store.LibraryLayout) ([]FolderInfo, error)
 
 type LayoutRequest struct {
 	store.LibraryLayout
-	Folder     *FolderRule `json:"folder,omitempty"`
-	SnapshotID string      `json:"snapshotId"`
-	Token      string      `json:"token"`
+	Folder          *FolderRule `json:"folder,omitempty"`
+	SnapshotID      string      `json:"snapshotId"`
+	Token           string      `json:"token"`
+	ConfirmMetadata bool        `json:"confirmMetadata"`
 }
 
 type layoutExample struct {
@@ -74,16 +76,27 @@ type layoutExample struct {
 	After  string `json:"after"`
 }
 
+type LayoutMetadataChange struct {
+	WorkID         string   `json:"workId"`
+	RootPath       string   `json:"rootPath"`
+	Title          string   `json:"title"`
+	Fields         []string `json:"fields"`
+	Edited         bool     `json:"edited"`
+	MetadataLocked bool     `json:"metadataLocked"`
+	CoverLocked    bool     `json:"coverLocked"`
+}
+
 type LayoutPreview struct {
 	store.LibraryLayout
-	Folder       *FolderRule     `json:"folder,omitempty"`
-	Token        string          `json:"token"`
-	BeforeCount  int             `json:"beforeCount"`
-	AfterCount   int             `json:"afterCount"`
-	FileCount    int             `json:"fileCount"`
-	ChangedFiles int             `json:"changedFiles"`
-	Conflicts    []string        `json:"conflicts"`
-	Examples     []layoutExample `json:"examples"`
+	Folder          *FolderRule            `json:"folder,omitempty"`
+	Token           string                 `json:"token"`
+	BeforeCount     int                    `json:"beforeCount"`
+	AfterCount      int                    `json:"afterCount"`
+	FileCount       int                    `json:"fileCount"`
+	ChangedFiles    int                    `json:"changedFiles"`
+	Conflicts       []string               `json:"conflicts"`
+	Examples        []layoutExample        `json:"examples"`
+	MetadataChanges []LayoutMetadataChange `json:"metadataChanges"`
 }
 
 func ChangeLibraryLayout(id string, request LayoutRequest, apply bool) (*LayoutPreview, error) {
@@ -160,7 +173,10 @@ func ChangeLibraryLayout(id string, request LayoutRequest, apply bool) (*LayoutP
 			return nil, ErrInvalidLayout
 		}
 	}
-	preview := &LayoutPreview{LibraryLayout: request.LibraryLayout, Folder: request.Folder, Conflicts: []string{}, Examples: []layoutExample{}}
+	preview := &LayoutPreview{
+		LibraryLayout: request.LibraryLayout, Folder: request.Folder,
+		Conflicts: []string{}, Examples: []layoutExample{}, MetadataChanges: []LayoutMetadataChange{},
+	}
 	manual, err := store.GetWorkMemberships([]string{id}, true)
 	if err != nil {
 		return nil, err
@@ -180,7 +196,7 @@ func ChangeLibraryLayout(id string, request LayoutRequest, apply bool) (*LayoutP
 		return nil, err
 	}
 	change.Count = preview.BeforeCount
-	// Reading heartbeats also bump WorkRevision; only structural inputs invalidate a preview.
+	// Bind confirmation to the actual restore inputs, not WorkRevision (reading heartbeats).
 	digest := sha256.New()
 	encoder := json.NewEncoder(digest)
 	if err := encoder.Encode(change.Before); err != nil {
@@ -194,10 +210,31 @@ func ChangeLibraryLayout(id string, request LayoutRequest, apply bool) (*LayoutP
 			return nil, err
 		}
 	}
+	if request.SnapshotID != "" {
+		// A previously grouped-away work can still have an editable LogicalWork row.
+		// Check those targets too, without adding them to the active shelf's backup.
+		var ids []string
+		for target := range change.Metadata {
+			if _, active := change.Before.Works[target]; !active {
+				ids = append(ids, target)
+			}
+		}
+		extra, err := store.LoadLayoutMetadata(ids)
+		if err != nil {
+			return nil, err
+		}
+		preview.compareMetadata(&change, extra)
+		if err := encoder.Encode([]any{extra, change.Metadata, change.Owners}); err != nil {
+			return nil, err
+		}
+	}
 	preview.Token = fmt.Sprintf("%x", digest.Sum(nil))
 	if apply {
 		if request.Token != preview.Token {
 			return nil, store.ErrLayoutChanged
+		}
+		if len(preview.MetadataChanges) > 0 && !request.ConfirmMetadata {
+			return nil, fmt.Errorf("请先确认覆盖当前作品资料：%w", ErrInvalidLayout)
 		}
 		if len(preview.Conflicts) != 0 || (before.SameGrouping(request.LibraryLayout) && before.EditionScope == request.EditionScope && request.SnapshotID == "") {
 			return nil, ErrInvalidLayout
@@ -384,5 +421,105 @@ func (p *LayoutPreview) planWorks(files []store.ShelfFile, change *store.LayoutC
 		meta.Tags, meta.Categories = tags, categories
 		change.Metadata[to] = meta
 	}
+	// Match saveLayoutMetadata for both archived works and regrouping fallbacks.
+	for id, meta := range change.Metadata {
+		if cover := meta.Work.CoverComicID; cover != "" && change.Owners[cover] != id {
+			meta.Work.CoverComicID, meta.Work.CoverPage = "", nil
+			change.Metadata[id] = meta
+		}
+	}
 	return nil
+}
+
+func (p *LayoutPreview) compareMetadata(change *store.LayoutChange, extra map[string]store.LayoutMetadata) {
+	for _, seed := range change.Seeds {
+		next, writes := change.Metadata[seed.ID]
+		if !writes {
+			continue
+		}
+		current, exists := change.Before.Works[seed.ID]
+		if !exists {
+			current, exists = extra[seed.ID]
+		}
+		if !exists || current.Work.LibraryID != change.Before.LibraryID {
+			continue // No existing work in this library to overwrite.
+		}
+		fields := layoutMetadataFields(current, next)
+		if len(fields) == 0 {
+			continue
+		}
+		w := current.Work
+		edited := w.MetadataSource != "" || (strings.TrimSpace(w.Title) != seed.Title && w.Title != workTitle(w.RootPath, "")) ||
+			w.Author != "" || w.Publisher != "" || w.Year != nil || w.Description != "" || w.Language != "" || w.Genre != "" || w.Status != "" ||
+			w.CoverURL != "" || w.CoverPage != nil || (w.CoverSource != "" && w.CoverSource != "comic" && w.CoverSource != "auto") ||
+			len(current.Tags) > 0 || len(current.Categories) > 0
+		p.MetadataChanges = append(p.MetadataChanges, LayoutMetadataChange{
+			WorkID: seed.ID, RootPath: seed.RootPath, Title: w.Title, Fields: fields,
+			Edited: edited, MetadataLocked: w.MetadataLocked, CoverLocked: w.CoverLocked,
+		})
+	}
+	sort.Slice(p.MetadataChanges, func(i, j int) bool {
+		a, b := p.MetadataChanges[i], p.MetadataChanges[j]
+		riskA, riskB := a.Edited || a.MetadataLocked || a.CoverLocked, b.Edited || b.MetadataLocked || b.CoverLocked
+		if riskA != riskB {
+			return riskA
+		}
+		return naturalLess(a.RootPath, b.RootPath)
+	})
+}
+
+func sameLayoutNumber[T int | float64](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+func sameLayoutTime(a, b *time.Time) bool {
+	return a == b || (a != nil && b != nil && a.Equal(*b))
+}
+
+// saveLayoutMetadata replaces associations by name/slug, ignoring order, IDs and duplicates.
+func layoutLinkKeys[T any](items []T, key func(T) string) map[string]bool {
+	keys := make(map[string]bool, len(items))
+	for _, item := range items {
+		keys[key(item)] = true
+	}
+	return keys
+}
+
+func layoutMetadataFields(before, after store.LayoutMetadata) []string {
+	a, b := before.Work, after.Work
+	var fields []string
+	add := func(field string, changed bool) {
+		if changed {
+			fields = append(fields, field)
+		}
+	}
+	add("title", a.Title != b.Title)
+	add("sortTitle", a.SortTitle != b.SortTitle)
+	add("author", a.Author != b.Author)
+	add("publisher", a.Publisher != b.Publisher)
+	add("year", !sameLayoutNumber(a.Year, b.Year))
+	add("description", a.Description != b.Description)
+	add("language", a.Language != b.Language)
+	add("genre", a.Genre != b.Genre)
+	add("status", a.Status != b.Status)
+	add("metadataSource", a.MetadataSource != b.MetadataSource)
+	add("metadataLocked", a.MetadataLocked != b.MetadataLocked)
+	add("externalRating", !sameLayoutNumber(a.ExternalRating, b.ExternalRating))
+	add("externalRatingMax", !sameLayoutNumber(a.ExternalRatingMax, b.ExternalRatingMax))
+	add("externalRatingSource", a.ExternalRatingSource != b.ExternalRatingSource)
+	add("externalRatingUpdatedAt", !sameLayoutTime(a.ExternalRatingUpdatedAt, b.ExternalRatingUpdatedAt))
+	add("coverSource", a.CoverSource != b.CoverSource)
+	add("coverComicId", a.CoverComicID != b.CoverComicID)
+	add("coverPage", !sameLayoutNumber(a.CoverPage, b.CoverPage))
+	add("coverUrl", a.CoverURL != b.CoverURL)
+	add("coverAspectRatio", a.CoverAspectRatio != b.CoverAspectRatio)
+	add("coverLocked", a.CoverLocked != b.CoverLocked)
+	add("scrapeStatus", a.ScrapeStatus != b.ScrapeStatus)
+	add("lastScrapedAt", !sameLayoutTime(a.LastScrapedAt, b.LastScrapedAt))
+	add("scrapeError", a.ScrapeError != b.ScrapeError)
+	tagName := func(t store.Tag) string { return t.Name }
+	categorySlug := func(c store.ComicCategoryInfo) string { return c.Slug }
+	add("tags", !maps.Equal(layoutLinkKeys(before.Tags, tagName), layoutLinkKeys(after.Tags, tagName)))
+	add("categories", !maps.Equal(layoutLinkKeys(before.Categories, categorySlug), layoutLinkKeys(after.Categories, categorySlug)))
+	return fields
 }

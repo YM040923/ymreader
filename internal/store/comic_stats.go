@@ -51,6 +51,8 @@ type ReadingActivityInput struct {
 	ReplayAtMs      *int64
 	UnitStartPage   int
 	UnitPageCount   int
+	Chapters        []ChapterWindow // server-resolved siblings in one physical archive
+	CompleteUnit    bool
 }
 
 type ReadingActivityResult struct {
@@ -221,11 +223,33 @@ func RecordReadingActivityWithWork(input ReadingActivityInput) (ReadingActivityR
 
 // A standalone position update must not start a phantom reading session.
 func SaveReaderPosition(input ReadingActivityInput) error {
+	return SaveReaderPositions([]ReadingActivityInput{input})
+}
+
+// SaveReaderPositions commits a series request as one operation, in client order.
+func SaveReaderPositions(inputs []ReadingActivityInput) error {
 	tx, err := writeDB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	prepared := make(map[[2]string]bool)
+	for _, input := range inputs {
+		key := [2]string{input.UserID, input.ComicID}
+		if len(input.Chapters) > 0 && !prepared[key] {
+			if err := prepareChaptersTx(tx, input); err != nil {
+				return err
+			}
+			prepared[key] = true
+		}
+		if err := saveReaderPositionTx(tx, input); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func saveReaderPositionTx(tx *sql.Tx, input ReadingActivityInput) error {
 	if input.hasWorkContext() {
 		progress, accepted, err := UpsertUserWorkProgressTx(tx, WorkProgressUpdate{
 			UserID: input.UserID, WorkID: input.WorkID, ComicID: input.ComicID, UnitID: input.UnitID,
@@ -240,14 +264,11 @@ func SaveReaderPosition(input ReadingActivityInput) error {
 		}
 		input.Page = progress.AbsolutePage
 	}
-	if err := updateActivityPositionTx(tx, input, time.Now().UTC()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return updateActivityPositionTx(tx, input, time.Now().UTC())
 }
 
 func updateActivityPositionTx(tx *sql.Tx, input ReadingActivityInput, now time.Time) error {
-	if err := updateReadingProgressTx(tx, input.ComicID, input.UserID, input.Page, input.TotalPages, now); err != nil {
+	if err := updateReadingProgressTx(tx, input.ComicID, input.UserID, input.Page, input.TotalPages, now, input.hasWorkContext()); err != nil {
 		return err
 	}
 	if input.PositionRatio == nil || input.hasWorkContext() {
@@ -1292,6 +1313,9 @@ func DeleteReadingHistoryByComicIDs(comicIDs []string, userID string) (int, erro
 			deleted += int(n)
 		}
 		// 重置全局与该用户的阅读进度
+		if err := resetUnitPositionsTx(tx, userID, &comicID); err != nil {
+			return 0, err
+		}
 		if userID != "" {
 			_, _ = tx.Exec(`
 				INSERT INTO "UserComicState" ("userId", "comicId", "lastReadPage", "lastReadAt", "readingStatus", "totalReadTime")
@@ -1313,17 +1337,27 @@ func DeleteAllReadingHistory(userID string) (int, error) {
 	if userID == "" {
 		return 0, fmt.Errorf("userID is required")
 	}
-	res, err := writeDB.Exec(`DELETE FROM "ReadingSession" WHERE "userId" = ?`, userID)
+	tx, err := writeDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM "ReadingSession" WHERE "userId" = ?`, userID)
 	if err != nil {
 		return 0, err
 	}
 	deleted, _ := res.RowsAffected()
-	_, _ = writeDB.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE "UserComicState"
 		SET "lastReadPage" = 0, "lastReadAt" = NULL, "readingStatus" = '', "totalReadTime" = 0
 		WHERE "userId" = ?
-	`, userID)
-	return int(deleted), nil
+	`, userID); err != nil {
+		return 0, err
+	}
+	if err := resetUnitPositionsTx(tx, userID, nil); err != nil {
+		return 0, err
+	}
+	return int(deleted), tx.Commit()
 }
 
 func uniqueStrings(in []string) []string {

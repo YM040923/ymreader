@@ -285,7 +285,8 @@ func TestKomgaReadProgressRoundTrip(t *testing.T) {
 	}
 }
 
-func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
+func komgaPackedLibrary(t *testing.T) (*gin.Engine, *model.User, string, string, []map[string]any) {
+	t.Helper()
 	router := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
 		t.Fatal(err)
@@ -376,8 +377,18 @@ func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 		seen[id] = struct{}{}
 	}
 
+	return router, user, token, seriesID, booksPage.Content
+}
+
+func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
+	router, user, token, seriesID, books := komgaPackedLibrary(t)
+	const comicID = "komga-packed-comic"
 	// Page lists must be scoped to the chapter, not the whole archive.
-	firstID, _ := booksPage.Content[0]["id"].(string)
+	firstID, _ := books[0]["id"].(string)
+	thumb := komgaRequest(t, router, http.MethodGet, "/api/v1/books/"+firstID+"/pages/3/thumbnail", user.Username, token)
+	if thumb.Code != http.StatusNotFound {
+		t.Fatalf("chapter overflow thumbnail returned %d, want 404", thumb.Code)
+	}
 	firstPages := komgaRequest(t, router, http.MethodGet, "/api/v1/books/"+firstID+"/pages", user.Username, token)
 	var firstList []map[string]any
 	if err := json.Unmarshal(firstPages.Body.Bytes(), &firstList); err != nil {
@@ -387,7 +398,7 @@ func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 		t.Fatalf("chapter 1 should expose 2 pages, got %d", len(firstList))
 	}
 
-	secondID, _ := booksPage.Content[1]["id"].(string)
+	secondID, _ := books[1]["id"].(string)
 	secondPages := komgaRequest(t, router, http.MethodGet, "/api/v1/books/"+secondID+"/pages", user.Username, token)
 	var secondList []map[string]any
 	if err := json.Unmarshal(secondPages.Body.Bytes(), &secondList); err != nil {
@@ -448,6 +459,174 @@ func TestKomgaMultiChapterArchiveExposesDistinctBooks(t *testing.T) {
 	}
 	patch(`{"page":3}`, http.StatusInternalServerError)
 	checkPosition()
+}
+
+func TestKomgaChapterProgressAndRollback(t *testing.T) {
+	router, user, token, seriesID, books := komgaPackedLibrary(t)
+	const comicID = "komga-packed-comic"
+	const done = `{"completed":true}`
+	ids := []string{"", books[0]["id"].(string), books[1]["id"].(string), books[2]["id"].(string)}
+	request := func(method string, chapter int, body string, want int) []byte {
+		t.Helper()
+		path := "/api/v1/books/" + ids[chapter] + "/read-progress"
+		if chapter == 0 {
+			path = "/api/v1/series/" + seriesID + "/read-progress"
+		}
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.SetBasicAuth(user.Username, token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s %s: got %d, want %d: %s", method, path, body, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	check := func(chapter, page int, completed, dated bool) {
+		t.Helper()
+		data := request("GET", chapter, "", 200)
+		var p struct {
+			Page      int
+			Completed bool
+			ReadDate  *string
+		}
+		if err := json.Unmarshal(data, &p); err != nil || p.Page != page || p.Completed != completed || (p.ReadDate != nil) != dated {
+			t.Fatalf("chapter %d progress: %s, %v", chapter, data, err)
+		}
+	}
+	cursor := func(chapter, abs int, status string) {
+		t.Helper()
+		p, err := store.GetUserWorkProgress(user.ID, seriesID)
+		if err != nil || p == nil || p.UnitID != ids[chapter] || p.AbsolutePage != abs {
+			t.Fatalf("cursor: %+v, %v", p, err)
+		}
+		var page, global int
+		var state string
+		err = store.DB().QueryRow(`SELECT s.lastReadPage, c.lastReadPage, s.readingStatus FROM UserComicState s
+			JOIN Comic c ON c.id=s.comicId WHERE s.userId=? AND s.comicId=?`, user.ID, comicID).Scan(&page, &global, &state)
+		if err != nil || page != abs || global != abs || state != status {
+			t.Fatalf("file: %d/%d %s, %v", page, global, state, err)
+		}
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := store.DB().Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(1, 1, false, false)
+	request("PATCH", 1, done, 204)
+	cursor(1, 1, "reading")
+	request("PATCH", 2, `{"page":2}`, 204)
+	check(1, 2, true, true)
+	check(2, 2, false, true)
+	check(3, 1, false, false)
+	exec(`CREATE TRIGGER reject_work BEFORE UPDATE ON UserWorkProgress BEGIN SELECT RAISE(ABORT,'work'); END`)
+	request("PATCH", 3, done, 500)
+	cursor(2, 3, "reading")
+	check(3, 1, false, false)
+	exec(`DROP TRIGGER reject_work`)
+	request("PATCH", 3, done, 204)
+	cursor(3, 5, "reading")
+	check(1, 2, true, true)
+	check(2, 2, false, true)
+	check(3, 1, true, true)
+	request("DELETE", 1, "", 204)
+	check(1, 1, false, false)
+	check(2, 2, false, true)
+	cursor(3, 5, "reading")
+	exec(`CREATE TRIGGER reject_clear BEFORE DELETE ON UserWorkProgress BEGIN SELECT RAISE(ABORT,'clear'); END`)
+	request("DELETE", 3, "", 500)
+	check(3, 1, true, true)
+	cursor(3, 5, "reading")
+	exec(`DROP TRIGGER reject_clear`)
+	request("DELETE", 3, "", 204)
+	check(1, 1, false, false)
+	check(2, 2, false, true)
+	check(3, 1, false, false)
+	cursor(2, 3, "reading")
+	batch := `{"books":[{"bookId":"` + ids[1] + `"},{"bookId":"` + ids[3] + `"}]}`
+	request("POST", 0, strings.Replace(batch, ids[3], "unknown", 1), 400)
+	check(1, 1, false, false)
+	exec(`CREATE TRIGGER reject_last BEFORE UPDATE ON UserComicState WHEN NEW.lastReadPage=5 BEGIN SELECT RAISE(ABORT,'last'); END`)
+	request("POST", 0, batch, 500)
+	check(1, 1, false, false)
+	cursor(2, 3, "reading")
+	exec(`DROP TRIGGER reject_last`)
+	request("POST", 0, batch, 204)
+	check(1, 2, true, true)
+	check(2, 2, false, true)
+	check(3, 1, true, true)
+	var sessions int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM ReadingSession WHERE userId=?`, user.ID).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("phantom sessions: %d, %v", sessions, err)
+	}
+	request("DELETE", 1, "", 204)
+	result, err := store.RecordReadingActivityWithWork(store.ReadingActivityInput{
+		UserID: user.ID, WorkID: seriesID, ComicID: comicID, UnitID: ids[1], UnitPageCount: 2,
+		ClientSessionID: "web", Sequence: 1, TrackProgress: true,
+	})
+	if err != nil || !result.PositionAccepted {
+		t.Fatalf("web position: %+v, %v", result, err)
+	}
+	check(1, 1, false, true)
+	check(2, 2, false, true)
+	check(3, 1, true, true)
+	cursor(1, 0, "reading")
+	request("PATCH", 2, done, 204)
+	check(1, 1, false, true)
+	check(2, 3, true, true)
+	cursor(2, 4, "reading")
+	if err := store.UpdateReadingProgress(comicID, 2, 6, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1, false, true)
+	check(3, 1, true, true)
+	if err := store.SetWorkReadingStatus(user.ID, []string{comicID}, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 2, true, false)
+	check(2, 3, true, false)
+	check(3, 1, true, true)
+	request("DELETE", 1, "", 204)
+	check(1, 1, false, false)
+	check(2, 3, true, true)
+	check(3, 1, true, true)
+	request("PATCH", 2, `{"page":2}`, 204)
+	if err := store.ClearReadingProgress(comicID, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1, false, false)
+	check(2, 1, false, false)
+	check(3, 1, false, false)
+	request("PATCH", 3, done, 204)
+	check(1, 1, false, false)
+	check(2, 1, false, false)
+	request("DELETE", 3, "", 204)
+	check(3, 1, false, false)
+	if p, err := store.GetUserWorkProgress(user.ID, seriesID); err != nil || p != nil {
+		t.Fatalf("expected no remaining cursor: %+v, %v", p, err)
+	}
+	request("PATCH", 1, done, 204)
+	if err := store.UpdateReadingProgress(comicID, 3, 6, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	request("DELETE", 2, "", 204)
+	cursor(1, 1, "reading")
+	check(1, 2, true, true)
+	check(2, 1, false, false)
+}
+
+func TestKomgaBasePathAndInferredCompletion(t *testing.T) {
+	t.Setenv("BASE_PATH", "/reader/")
+	u := service.WorkUnit{ID: "one", ComicID: "comic", ReadingStatus: "finished", PageCount: 5}
+	w := service.Work{ID: "work", Units: []service.WorkUnit{u}}
+	if komgaSeriesFromWork(w, "").URL != "/reader/api/v1/series/work" || komgaBookFromUnit(w, u, "").URL != "/reader/api/v1/books/comic" {
+		t.Fatal("Komga URL missing base path")
+	}
+	if p := NewKomgaHandler().unitReadProgress(w, u, ""); p["page"] != 5 || p["completed"] != true || p["readDate"] != nil {
+		t.Fatalf("inferred completion: %v", p)
+	}
 }
 
 func TestKomgaTaxonomyEndpoints(t *testing.T) {
