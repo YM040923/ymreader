@@ -1,3 +1,19 @@
+# YMReader local builds and instance data
+/ymreader
+/ymreader-linux-*
+/ymreader-migrate
+/ymreader-storage/
+/novels/
+/.env
+/.env.*
+!/.env.example
+**/key.properties
+**/*.keystore
+**/*.jks
+*.fpk
+*.apk
+*.aab
+
 # Binary
 nowen-reader
 nowen-reader.exe

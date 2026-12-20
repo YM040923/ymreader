@@ -6,12 +6,14 @@ on:
       - main
     paths:
       - "flutter_app/**"
+      - "zhejiao_app/**"
       - ".github/workflows/flutter-ci.yml"
   pull_request:
     branches:
       - main
     paths:
       - "flutter_app/**"
+      - "zhejiao_app/**"
       - ".github/workflows/flutter-ci.yml"
   workflow_dispatch:
 
@@ -28,9 +30,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    strategy:
+      matrix:
+        app: [flutter_app, zhejiao_app]
     defaults:
       run:
-        working-directory: flutter_app
+        working-directory: ${{ matrix.app }}
 
     steps:
       - name: Checkout

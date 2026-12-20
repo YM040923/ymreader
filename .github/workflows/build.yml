@@ -27,7 +27,6 @@ concurrency:
 
 env:
   FLUTTER_VERSION: '3.47.8'
-  DOCKER_IMAGE: cropflre/nowen-reader
 
 jobs:
   metadata:
@@ -56,11 +55,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          test -n "$DOCKERHUB_USERNAME" || { echo 'Missing DOCKERHUB_USERNAME'; exit 1; }
-          test -n "$DOCKERHUB_TOKEN" || { echo 'Missing DOCKERHUB_TOKEN'; exit 1; }
+          test -f frontend/src/app/settings/AboutPanel.tsx && test -f internal/handler/routes_upstream.go || {
+            echo 'The release tag must point to YMReader server and web sources.'; exit 1;
+          }
           if gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --include > "$RUNNER_TEMP/release-check.txt" 2>/dev/null; then
             echo 'This release already exists; existing release assets will not be overwritten.'
             exit 1
@@ -136,7 +134,7 @@ jobs:
               --output "$RUNNER_TEMP/apk-certificate.txt" --expected "$expected"
             "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
             expected_code=$(python3 scripts/android-signing.py apk-version-code --build-number "$BUILD_NUMBER" --abi "$abi")
-            grep -F "name='com.nowen.reader' versionCode='$expected_code' versionName='$VERSION'" "$RUNNER_TEMP/apk-badging.txt" >/dev/null || {
+            grep -F "name='com.ymreader.zhejiao' versionCode='$expected_code' versionName='$VERSION'" "$RUNNER_TEMP/apk-badging.txt" >/dev/null || {
               echo "APK identity/version mismatch for $abi (expected versionCode=$expected_code, versionName=$VERSION)"
               grep '^package:' "$RUNNER_TEMP/apk-badging.txt"
               exit 1
@@ -144,7 +142,7 @@ jobs:
             if grep -q application-debuggable "$RUNNER_TEMP/apk-badging.txt"; then
               echo 'Debuggable APK is not a release artifact'; exit 1
             fi
-            cp "$apk" "dist/android/nowen-reader-v${VERSION}-${abi}.apk"
+            cp "$apk" "dist/android/zhejiao-v${VERSION}-${abi}.apk"
           done
           printf '%s\n' "$expected" > dist/android/android-signing-cert.sha256
           (cd dist/android && sha256sum ./*.apk android-signing-cert.sha256 > SHA256SUMS)
@@ -185,6 +183,22 @@ jobs:
             org.opencontainers.image.version=${{ needs.metadata.outputs.tag }}
           cache-from: type=gha,scope=release-container
           cache-to: type=gha,mode=max,scope=release-container
+      - name: Package the exact source revision and its license notices
+        env:
+          COMMIT: ${{ needs.metadata.outputs.commit }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          mkdir -p "$RUNNER_TEMP/source"
+          git archive --format=tar.gz --prefix="ymreader-${TAG}/" --output="$RUNNER_TEMP/source/ymreader-${TAG}-source.tar.gz" "$COMMIT"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/source/"
+          (cd "$RUNNER_TEMP/source" && sha256sum *.tar.gz LICENSE THIRD_PARTY_NOTICES.md > source-SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+          retention-days: 14
       - name: Checksum container archive
         working-directory: ${{ runner.temp }}
         run: sha256sum nowen-reader-image.tar > container-SHA256SUMS
@@ -219,10 +233,15 @@ jobs:
         with:
           name: release-metadata
           path: artifacts/android
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source
+          path: artifacts/source
       - name: Verify downloaded artifacts
         run: |
           (cd artifacts/android && sha256sum -c SHA256SUMS)
           (cd artifacts/container && sha256sum -c container-SHA256SUMS)
+          (cd artifacts/source && sha256sum -c source-SHA256SUMS)
       - name: Verify the remote tag still identifies the built commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -244,10 +263,6 @@ jobs:
           }
       - uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/login-action@v3
-        with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
@@ -255,14 +270,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y skopeo
-      - name: Publish the built multi-architecture archive to both registries
+      - name: Publish the verified archive to this repository's GHCR namespace
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
         run: |
           ghcr_image="ghcr.io/${REPOSITORY,,}"
-          skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
-            oci-archive:artifacts/container/nowen-reader-image.tar "docker://$DOCKER_IMAGE:$RELEASE_TAG"
           skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
             oci-archive:artifacts/container/nowen-reader-image.tar "docker://$ghcr_image:$RELEASE_TAG"
       - name: Create the matching GitHub Release
@@ -275,7 +288,7 @@ jobs:
         run: |
           flags=(--latest)
           if [ "$PRERELEASE" = true ]; then flags=(--prerelease --latest=false); fi
-          gh release create "$RELEASE_TAG" artifacts/android/* \
+          gh release create "$RELEASE_TAG" artifacts/android/* artifacts/source/* \
             --verify-tag --target "$COMMIT" --generate-notes "${flags[@]}"
       - uses: docker/setup-buildx-action@v3
         if: needs.metadata.outputs.prerelease == 'false'
@@ -286,5 +299,4 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           ghcr_image="ghcr.io/${REPOSITORY,,}"
-          docker buildx imagetools create --tag "$DOCKER_IMAGE:latest" "$DOCKER_IMAGE:$RELEASE_TAG"
           docker buildx imagetools create --tag "$ghcr_image:latest" "$ghcr_image:$RELEASE_TAG"

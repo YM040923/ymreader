@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end acceptance checks for the isolated unified-work container."""
+"""Historical unified-work checks for mock clients only. See docs/INSTALL.md."""
 
 from __future__ import annotations
 
-import argparse
-import getpass
 import hashlib
 import http.cookiejar
 import io
 import json
-import os
 import re
 import sys
 import time
@@ -23,7 +20,6 @@ from pathlib import Path
 from PIL import Image
 
 
-SAFE_DEFAULT_BASE_URL = "http://192.168.2.9:17680"
 PRODUCTION_PORT = 6680
 ATOM = {
     "atom": "http://www.w3.org/2005/Atom",
@@ -53,8 +49,8 @@ def validate_target_url(value: str) -> str:
         raise ValueError("base URL must be an absolute HTTP(S) URL")
     if parsed.username or parsed.password:
         raise ValueError("credentials are not allowed in the base URL")
-    if parsed.hostname != "192.168.2.9":
-        raise ValueError("acceptance checks are locked to NAS 192.168.2.9")
+    if parsed.hostname != "unified-work.invalid":
+        raise ValueError("acceptance checks are locked to NAS unified-work.invalid")
     try:
         port = parsed.port
     except ValueError as error:
@@ -69,20 +65,6 @@ def validate_target_url(value: str) -> str:
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, path, "", "")
     )
-
-
-def resolve_admin_password() -> str:
-    password = os.environ.get("YMREADER_ADMIN_PASSWORD", "")
-    if password:
-        return password
-    if not sys.stdin.isatty():
-        raise RuntimeError(
-            "YMREADER_ADMIN_PASSWORD is required when no interactive terminal is available"
-        )
-    password = getpass.getpass("YMReader test administrator password: ")
-    if not password:
-        raise RuntimeError("administrator password cannot be empty")
-    return password
 
 
 class Client:
@@ -2071,7 +2053,7 @@ class VerificationSuite:
             absolute = urllib.parse.urljoin(self.base_url + "/books", candidate)
             parsed = urllib.parse.urlsplit(absolute)
             if (
-                parsed.hostname != "192.168.2.9"
+                parsed.hostname != "unified-work.invalid"
                 or parsed.port != 17680
                 or not parsed.path.endswith(".js")
             ):
@@ -2393,46 +2375,9 @@ class VerificationSuite:
         return 0
 
 
-def load_manifest(path: Path | None) -> dict:
-    if path is None:
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", default=SAFE_DEFAULT_BASE_URL)
-    parser.add_argument("--username", default="admin")
-    parser.add_argument("--manifest", type=Path)
-    parser.add_argument(
-        "--comparison-report",
-        type=Path,
-        default=Path(".tmp/unified_work_comparison_report.json"),
-    )
-    parser.add_argument(
-        "--read-only",
-        action="store_true",
-        help="skip favorite/progress/history state checks",
-    )
-    args = parser.parse_args()
-    try:
-        suite = VerificationSuite(
-            args.base_url,
-            args.username,
-            resolve_admin_password(),
-            manifest=load_manifest(args.manifest),
-            exercise_state=not args.read_only,
-            comparison_report_path=args.comparison_report,
-        )
-    except (
-        ValueError,
-        RuntimeError,
-        OSError,
-        json.JSONDecodeError,
-    ) as error:
-        print(f"configuration error: {error}", file=sys.stderr)
-        return 2
-    return suite.run()
+    print("Remote verification retired. See docs/deployment-unified-work.md for offline checks.", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

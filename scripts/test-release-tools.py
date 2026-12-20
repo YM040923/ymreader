@@ -66,8 +66,10 @@ class ReleaseToolsTest(unittest.TestCase):
             properties = (root / "key.properties").read_text()
             self.assertIn("storePassword=fixture\\:\\=\\\\\\ value", properties)
             self.assertIn("keyPassword=fixture\\n\\u5bc6\\u7801", properties)
-            self.assertEqual((root / "key.properties").stat().st_mode & 0o777, 0o600)
-            self.assertEqual((root / "signing/release.keystore").stat().st_mode & 0o777, 0o600)
+            for path in (root / "key.properties", root / "signing/release.keystore"):
+                self.assertTrue(path.is_file())
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             for value in fixture.values():
                 self.assertNotIn(value, output.getvalue())
 
@@ -76,7 +78,7 @@ class ReleaseToolsTest(unittest.TestCase):
             root = Path(directory)
             (root / "fixture.keystore").write_bytes(b"fixture-keystore")
             properties = root / "key.properties"
-            properties.write_text(f"storeFile={root / 'fixture.keystore'}\nstorePassword=fixture-store\nkeyPassword=fixture-key\nkeyAlias=fixture-alias\n")
+            properties.write_text(f"storeFile={(root / 'fixture.keystore').as_posix()}\nstorePassword=fixture-store\nkeyPassword=fixture-key\nkeyAlias=fixture-alias\n")
             output = io.StringIO()
             with patch.object(signing.subprocess, "run") as run, redirect_stdout(output), redirect_stderr(output):
                 run.return_value.returncode = 0

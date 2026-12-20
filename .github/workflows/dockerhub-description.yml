@@ -1,35 +1,36 @@
-name: Sync Docker Hub README
+name: Check YMReader distribution references
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
-      - DOCKERHUB.md
-      - .github/workflows/dockerhub-description.yml
+      - 'DOCKERHUB.md'
+      - 'docker-compose*.yml'
+      - 'scripts/fpk/release.json'
+      - 'Makefile'
+      - 'README*.md'
+      - 'docs/*.md'
+      - 'release.sh'
+      - 'build-multiplatform.sh'
+      - '.github/workflows/*.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: dockerhub-description
-  cancel-in-progress: true
-
 jobs:
-  update-description:
-    name: Update Docker Hub Overview
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Update Docker Hub description
-        uses: peter-evans/dockerhub-description@v5
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: cropflre/nowen-reader
-          short-description: 轻量自托管漫画与小说管理阅读平台，支持 Docker 和 NAS
-          readme-filepath: ./DOCKERHUB.md
+      - uses: actions/checkout@v4
+      - name: Reject upstream image targets in fork packaging
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          files = [Path('Makefile'), Path('release.sh'), Path('build-multiplatform.sh'), Path('scripts/fpk/release.json'), *Path('.').glob('docker-compose*.yml'), *Path('.github/workflows').glob('*.yml')]
+          upstream = 'cropflre' + '/nowen-reader'
+          for path in files:
+              for line in path.read_text(encoding='utf-8').splitlines():
+                  if upstream in line and not line.lstrip().startswith('#'):
+                      raise SystemExit(f'Unexpected upstream publication target: {path}')
+          PY

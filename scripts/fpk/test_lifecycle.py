@@ -24,7 +24,7 @@ class InstallLifecycleTests(unittest.TestCase):
         self.parent = self.root / "platform appdata"
         self.parent.mkdir()
         self.parent.chmod(0o555)
-        self.pkgvar = self.parent / "nowen-reader"
+        self.pkgvar = self.parent / "ymreader"
         self.hooks = self.root / "cmd"
         shutil.copytree(HERE / "template/cmd", self.hooks)
         self.env = {**os.environ, "TRIM_PKGVAR": str(self.pkgvar)}
@@ -100,25 +100,53 @@ class PackageIdentityTests(unittest.TestCase):
         spec = importlib.util.spec_from_loader("build_fpk", loader)
         self.build = importlib.util.module_from_spec(spec)
         loader.exec_module(self.build)
-        self.release = {"version": "1.2.3", "image": "registry.example/app:v1.2.3@sha256:" + "0" * 64}
+        self.release = json.loads((HERE / "release.json").read_text(encoding="utf-8"))
+        # Synthetic input for offline parsing only; never passed to fnpack.
+        self.version = "0.0.0"
+        self.image = f"ghcr.io/ym040923/ymreader:v{self.version}@sha256:" + "ab" * 32
 
-    def test_default_identity_matches_upstream(self):
-        branding = self.build.resolve_branding(self.release)
-        self.assertEqual(branding["appname"], "nowen-reader")
-        self.assertEqual(branding["display_name"], "弄文阅读")
-        self.assertEqual(branding["desktop_app"], "nowen-reader.Application")
-        self.assertEqual(branding["service_port"], "6680")
+    def test_default_identity_is_independent(self):
+        branding = self.build.resolve_branding({})
+        self.assertEqual(branding["appname"], "ymreader")
+        self.assertEqual(branding["display_name"], "YMReader")
+        self.assertEqual(branding["desktop_app"], "ymreader.Application")
+        self.assertEqual(branding["service_port"], "6682")
+        for role in ("maintainer", "distributor"):
+            self.assertEqual(branding[role], "YM040923")
+            self.assertEqual(branding[role + "_url"], "https://github.com/YM040923/ymreader")
+        description = self.build.read_description(branding)
+        self.assertIn("https://github.com/YM040923/ymreader/issues", description)
+        self.assertIn("6682", description)
+        self.assertIn("NowenReader", description)
+        self.assertIn("GPL-3.0", description)
+
+    def test_image_requires_matching_stable_release_and_digest(self):
+        self.assertNotIn("image", self.release)
+        self.assertNotIn("version", self.release)
+        self.build.validate_image(self.version, self.image)
+        for image in (None, "", self.image.split("@")[0], self.image[:-1], self.image[:-1] + "z",
+                      self.image.replace("ym040923", "another-owner"),
+                      self.image.replace("v0.0.0", "latest"), self.image.replace("v0.0.0", "v0.0.1")):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                self.build.validate_image(self.version, image)
+        with self.assertRaises(ValueError):
+            self.build.validate_image("0.0.0-rc", self.image.replace("0.0.0", "0.0.0-rc"))
 
     def test_override_branding_for_a_fork(self):
         branding = self.build.resolve_branding(
-            self.release, appname="ymreader", display_name="YM 阅读", port=6690,
-            icon_prefix="nowen-reader-fnos-icon")
-        self.assertEqual(branding["appname"], "ymreader")
+            self.release, appname="ymreader-test", display_name="YM 阅读", port=6690,
+            icon_prefix="ymreader-test-icon")
+        self.assertEqual(branding["appname"], "ymreader-test")
+        self.assertEqual(branding["icon_prefix"], "ymreader-test-icon")
         self.assertEqual(branding["display_name"], "YM 阅读")
-        self.assertEqual(branding["desktop_app"], "ymreader.Application")
+        self.assertEqual(branding["desktop_app"], "ymreader-test.Application")
         self.assertEqual(branding["service_port"], "6690")
 
     def test_branding_rejects_invalid_values(self):
+        with self.assertRaises(ValueError):
+            self.build.resolve_branding(self.release, appname="nowen-reader")
+        with self.assertRaises(ValueError):
+            self.build.resolve_branding(self.release, port=0)
         with self.assertRaises(ValueError):
             self.build.resolve_branding(self.release, appname="Bad Name")
         with self.assertRaises(ValueError):
@@ -131,7 +159,8 @@ class PackageIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "src"
             shutil.copytree(HERE / "template", source)
-            self.build.render_templates(source, "1.2.3", self.release["image"], "desc", branding)
+            description = self.build.read_description(branding)
+            self.build.render_templates(source, self.version, self.image, description, branding)
             manifest = (source / "manifest").read_text(encoding="utf-8")
             ui = json.loads((source / "app/ui/config").read_text(encoding="utf-8"))
             compose = (source / "app/docker/docker-compose.yaml").read_text(encoding="utf-8")
@@ -140,6 +169,13 @@ class PackageIdentityTests(unittest.TestCase):
             self.assertIn("ymreader.Application", ui[".url"])
             self.assertEqual(ui[".url"]["ymreader.Application"]["port"], "6690")
             self.assertIn("DATABASE_URL: /data/ymreader.db", compose)
+            self.assertIn(f"image: {self.image}", compose)
+            self.assertIn("container_name: ymreader", compose)
+            self.assertIn("6690", description)
+            self.assertIn("TRIM_PKGVAR", compose)
+            resource = json.loads((source / "config/resource").read_text(encoding="utf-8"))
+            self.assertEqual(resource["data-share"]["shares"], [{"name": "ymreader"}])
+            self.assertEqual(resource["docker-project"]["projects"][0]["name"], "ymreader")
             self.assertNotIn("{{", manifest + compose + json.dumps(ui, ensure_ascii=False))
 
     def test_templates_are_parameterized(self):

@@ -47,7 +47,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.nowen.reader"
+        applicationId = "com.ymreader.zhejiao"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

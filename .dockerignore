@@ -1,3 +1,15 @@
+ymreader-storage/
+novels/
+.env
+.env.*
+ymreader
+ymreader-linux-*
+ymreader-migrate
+zhejiao_app/
+frontend/dist/
+**/.cache/
+**/*.db-shm
+
 # Binaries
 nowen-reader
 nowen-reader.exe
@@ -33,9 +45,8 @@ build-output.txt
 err*.txt
 git-tmp*.txt
 
-# Documentation (not needed in image)
+# Retain distribution notices and license texts in the build context.
 README.md
-LICENSE
 
 # Node modules (frontend handled in Dockerfile)
 frontend/node_modules/

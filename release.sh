@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# nowen-reader 发布脚本（两阶段：先全量构建，再统一发布）
+# YMReader 发布脚本（两阶段：先全量构建，再统一发布）
 #
 # 设计原则：
 #   ★ 任何单个产物（Docker / APK / Git Tag）构建失败 → 不发布任何东西
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 # -------------------- 配置 --------------------
-IMAGE_NAME="cropflre/nowen-reader"
+IMAGE_NAME="ghcr.io/ym040923/ymreader"
 DEFAULT_BRANCH="main"
 # 多架构平台：覆盖 x86_64 服务器 + ARM64 设备（OES / A311D / OECT / RK3566 等）
 DEFAULT_PLATFORMS="linux/amd64,linux/arm64"
@@ -457,7 +457,7 @@ if [ "$ASSUME_YES" != "1" ]; then
     if [ "$EXPLICIT_ANDROID" = "0" ] && [ "$EXPLICIT_GH_RELEASE" = "0" ]; then
         echo "  请选择发布范围套餐："
         echo "    ${C_GREEN}1)${C_RESET} 全平台一键发布  ${C_BOLD}[推荐]${C_RESET}  Docker 多架构 + Android APK + GitHub Release + Git tag"
-        echo "    2) 仅 Docker 镜像            只推 Docker Hub + Git tag（不打安卓 APK）"
+        echo "    2) 仅 Docker 镜像            只推 GHCR + Git tag（不打安卓 APK）"
         echo "    3) 仅 Android APK            只打 APK 并传 GitHub Release（跳过 Docker）"
         echo "    4) 自定义                    逐项询问每个选项"
         read -r -p "  选择 [1/2/3/4]（默认 1）: " preset_ans
@@ -684,21 +684,13 @@ OCI_LABELS=(
     --label "org.opencontainers.image.version=${VERSION_TAG}"
     --label "org.opencontainers.image.revision=${GIT_SHA}"
     --label "org.opencontainers.image.created=${BUILD_DATE}"
-    --label "org.opencontainers.image.source=https://github.com/cropflre/nowen-reader"
-    --label "org.opencontainers.image.title=nowen-reader"
-    --label "org.opencontainers.image.description=nowen-reader release image (multi-arch: ${PLATFORMS})"
+    --label "org.opencontainers.image.source=https://github.com/YM040923/ymreader"
+    --label "org.opencontainers.image.title=YMReader"
+    --label "org.opencontainers.image.description=YMReader release image (multi-arch: ${PLATFORMS})"
 )
 
-# Docker Hub 登录预检：避免最后 push 阶段才失败
 if [ "$DRY_RUN" != "1" ] && [ "$SKIP_DOCKER" != "1" ]; then
-    if ! docker system info 2>/dev/null | grep -qE '^\s*Username:'; then
-        warn "未检测到 Docker Hub 登录态（docker info 未发现 Username）"
-        warn "若推送到 ${IMAGE_NAME} 需要认证，请先执行：docker login"
-        if [ "$ASSUME_YES" != "1" ]; then
-            read -r -p "仍然继续？[y/N] " ans
-            case "$ans" in [yY]|[yY][eE][sS]) ;; *) die "已取消" ;; esac
-        fi
-    fi
+    info "镜像目标为 ${IMAGE_NAME}，推送前请确认已登录 ghcr.io 并拥有目标包的写入权限。"
 fi
 
 # ============================================================================
@@ -734,7 +726,7 @@ elif [ "$MULTIARCH" = "1" ]; then
 
     info "开始构建多架构镜像（${PLATFORMS}） → 本地 builder 缓存（暂不推送）"
     # 关键：阶段 1 不 push，使用 --output type=image,push=false 把镜像构建到 builder 缓存
-    # 这样后续的 APK / git tag 构建失败时，远端 Docker Hub 仍是干净的
+    # 这样后续的 APK / git tag 构建失败时，远端 GHCR 仍是干净的
     BUILD_CMD=(
         docker buildx build
         --platform "$PLATFORMS"
@@ -924,7 +916,7 @@ PUSH_START=$(date +%s)
 if [ "$SKIP_DOCKER" = "1" ]; then
     info "跳过 Docker 推送（套餐选择：仅 Android APK）"
 elif [ "$MULTIARCH" = "1" ]; then
-    info "推送多架构镜像到 Docker Hub（${PLATFORMS}）"
+    info "推送多架构镜像到 GHCR（${PLATFORMS}）"
     # 第二次 buildx build：直接命中阶段 1 的缓存，仅产生 push 流量
     PUSH_CMD=(
         docker buildx build
@@ -1023,7 +1015,7 @@ if [ "$DO_ANDROID" = "1" ] && [ "$DO_GH_RELEASE" = "1" ]; then
     fi
     info "目标仓库：$GITHUB_REPO"
 
-    GH_TITLE="NowenReader ${VERSION_TAG}"
+    GH_TITLE="YMReader ${VERSION_TAG}"
     GH_NOTES_FILE="$(mktemp)"
     {
         echo "Auto-released by release.sh"
@@ -1044,10 +1036,7 @@ if [ "$DO_ANDROID" = "1" ] && [ "$DO_GH_RELEASE" = "1" ]; then
         echo "  ${C_YELLOW}DRY-RUN${C_RESET} gh release create ${VERSION_TAG} -R $GITHUB_REPO -t \"$GH_TITLE\" -F <notes> ${ANDROID_OUT_FILES[*]}"
     else
         if gh release view "${VERSION_TAG}" -R "$GITHUB_REPO" >/dev/null 2>&1; then
-            info "Release ${VERSION_TAG} 已存在，使用 gh release upload --clobber 覆盖上传产物"
-            if [ "${#ANDROID_OUT_FILES[@]}" -gt 0 ]; then
-                gh release upload "${VERSION_TAG}" "${ANDROID_OUT_FILES[@]}" -R "$GITHUB_REPO" --clobber
-            fi
+            die "Release ${VERSION_TAG} 已存在；请先检查已发布的源码和产物，不自动覆盖。"
         else
             info "创建 GitHub Release ${VERSION_TAG} 并上传 ${#ANDROID_OUT_FILES[@]} 个产物"
             GH_CREATE_ARGS=(

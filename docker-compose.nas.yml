@@ -1,43 +1,22 @@
-# ============================================================
-# NowenReader - NAS 专用部署配置
-#
-# 适用于群晖(Synology)、威联通(QNAP)、铁威马(TerraMaster)等
-#
-# 使用方法:
-#   docker compose -f docker-compose.nas.yml up -d
-#
-# 请修改下面的路径为你 NAS 上的实际路径
-# ============================================================
-
+# YMReader NAS 新安装：核对卷路径，YMREADER_VERSION 填已发布稳定版 X.Y.Z（不带 v）。
+# docker compose -f docker-compose.nas.yml up -d
+# 尚无正式镜像时，在完整源码根目录调整 docker-compose.yml 的挂载后执行 docker compose up -d --build
+# 已有实例保留原配置及挂载；不要迁移、共用或合并原版数据库、缓存及书库。
+name: ymreader
 services:
-  nowen-reader:
-    image: cropflre/nowen-reader:latest
-    # 平台架构说明：
-    # - ARM 设备（树莓派、部分 NAS）: linux/arm64
-    # - x86/x64 设备（群晖 x86、威联通 x86）: linux/amd64
-    # 请根据你的 NAS 实际架构取消注释对应行：
-    # platform: linux/amd64
-    # platform: linux/arm64
-    container_name: nowen-reader
+  ymreader:
+    image: "ghcr.io/ym040923/ymreader:v${YMREADER_VERSION:?Set published stable X.Y.Z or build from source with docker-compose.yml}"
+    container_name: ymreader
     restart: unless-stopped
     ports:
-      - "6680:3000"
+      - "6682:3000"
     volumes:
-      # 数据库和配置（持久化，不要删除）
-      - /volume1/docker/nowen-reader/data:/data
-      - /volume1/docker/nowen-reader/cache:/app/.cache
-
-      # === 漫画目录 - 修改为你的实际路径 ===
-      # 群晖 Synology 示例:
-      - /volume1/comics:/app/comics
-
-      # === 电子书目录 - 修改为你的实际路径 ===
-      # - /volume1/novels:/app/novels
-
-      # 如果有多个漫画目录，全部挂载进来:
-      # - /volume1/manga:/mnt/manga
-      # - /volume2/comics:/mnt/comics2
-      # 然后在 Web 界面的"设置 → 额外漫画目录"中添加 /mnt/manga 和 /mnt/comics2
+      - /volume1/docker/ymreader/data:/data
+      - /volume1/docker/ymreader/cache:/app/.cache
+      - /volume1/docker/ymreader/comics:/app/comics
+      - /volume1/docker/ymreader/novels:/app/novels
+      # 可另挂已授权目录，在 Web 设置中添加对应容器内路径。
+      # - /volume2/ymreader/manga:/mnt/manga:ro
     environment:
       - GIN_MODE=release
       - DATABASE_URL=/data/nowen-reader.db
@@ -45,26 +24,19 @@ services:
       - NOVELS_DIR=/app/novels
       - DATA_DIR=/app/.cache
       - PORT=3000
-      # 子路径部署前缀（可选，例如：/reader）
-      # - BASE_PATH=/reader
-      # 仅在可信反向代理后启用
-      # - TRUST_PROXY_HEADERS=true
-      # 时区（改为你的时区）
       - TZ=Asia/Shanghai
-      # 文件权限映射（设置为你 NAS 文件的 UID:GID，解决 permission denied 问题）
-      # 可通过 SSH 执行 ls -ln 查看文件的 UID/GID
+      # - BASE_PATH=/reader
+      # 仅在可信反向代理后启用。
+      # - TRUST_PROXY_HEADERS=true
+      # 按 NAS 实际目录权限设置。
       # - PUID=1000
       # - PGID=1000
-      # 新建文件权限掩码。0002 表示同组用户也可写，适合 NAS/共享目录
       # - UMASK=0002
-      # 如果 NAS/SMB/NFS 无法 chown，且 PUID/PGID 仍无法写入，可开启宽松回退
+      # SMB/NFS 无法 chown 时，仅在可信目录考虑放宽权限。
       # - PERMISSION_FIX_MODE=relaxed
-      # 如果旧漫画正常、后来通过 SMB/文件管理器/下载器新增的文件 permission denied，
-      # 可临时开启 recursive，重建容器后递归修复已有文件；完成后建议切回 auto。
+      # 对新增文件修复权限后切回 auto，避免每次启动遍历书库。
       # - PERMISSION_FIX_MODE=recursive
-      # NAS/SMB/NFS 无法 chown 时使用递归宽松模式（会回退到 a+rwX）
       # - PERMISSION_FIX_MODE=recursive-relaxed
-    # 内存限制（NAS 通常内存有限）
     deploy:
       resources:
         limits:

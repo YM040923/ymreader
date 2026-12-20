@@ -1,7 +1,9 @@
-.PHONY: build run dev clean test docker docker-push frontend all migrate
+.PHONY: build build-full run dev clean test docker docker-push docker-multiarch frontend all migrate
 
-BINARY=nowen-reader
-MIGRATE_BINARY=nowen-migrate
+BINARY=ymreader
+EXE=$(BINARY)$(if $(filter Windows_NT,$(OS)),.exe)
+MIGRATE_BINARY=ymreader-migrate
+override IMAGE_REPO := ghcr.io/ym040923/ymreader
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -17,8 +19,10 @@ LDFLAGS=-ldflags "-s -w \
 
 all: build
 
-build:
-	go build $(LDFLAGS) -o $(BINARY).exe ./cmd/server
+# Keep the Go recipe after frontend even under make -j build-full.
+build-full: frontend
+build build-full:
+	go build $(LDFLAGS) -o $(EXE) ./cmd/server
 
 build-linux:
 	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY)-linux-amd64 ./cmd/server
@@ -37,7 +41,7 @@ build-static:
 # ============================================================
 
 run: build
-	./$(BINARY).exe
+	./$(EXE)
 
 dev:
 	go run ./cmd/server
@@ -51,17 +55,8 @@ dev-with-frontend:
 # ============================================================
 
 frontend:
-	@if [ -d "frontend" ]; then \
-		cd frontend && npm install && npm run build; \
-		rm -rf web/dist/*; \
-		cp -r frontend/dist/* web/dist/; \
-		echo "[OK] Frontend built and copied to web/dist/"; \
-	else \
-		echo "[SKIP] No frontend/ directory found"; \
-	fi
-
-# Build with embedded frontend
-build-full: frontend build
+	cd frontend && npm ci && npm run build:all
+	test -s web/dist/index.html
 
 # ============================================================
 # Docker targets
@@ -72,30 +67,27 @@ docker:
 		--build-arg VERSION=$(VERSION) \
 		--build-arg BUILD_TIME=$(BUILD_TIME) \
 		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
-		-t $(BINARY):$(VERSION) \
-		-t $(BINARY):latest \
+		-t ymreader:local \
 		.
 
-docker-push:
-	docker tag $(BINARY):latest cropflre/nowen-reader:latest
-	docker tag $(BINARY):$(VERSION) cropflre/nowen-reader:$(VERSION)
-	docker push cropflre/nowen-reader:latest
-	docker push cropflre/nowen-reader:$(VERSION)
+# Explicit release only. Never retag a local build or infer a release from git.
+export YMREADER_VERSION
+docker-push: docker-multiarch
 
-# Multi-platform build (amd64 + arm64, requires docker buildx)
 docker-multiarch:
+	@printf '%s\n' "$$YMREADER_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || \
+		{ echo 'Set YMREADER_VERSION=X.Y.Z for a stable release' >&2; exit 1; }
 	docker buildx build \
 		--platform linux/amd64,linux/arm64 \
-		--build-arg VERSION=$(VERSION) \
+		--build-arg VERSION="v$$YMREADER_VERSION" \
 		--build-arg BUILD_TIME=$(BUILD_TIME) \
 		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
-		-t cropflre/nowen-reader:$(VERSION) \
-		-t cropflre/nowen-reader:latest \
+		-t "$(IMAGE_REPO):v$$YMREADER_VERSION" \
 		--push \
 		.
 
 docker-up:
-	docker compose up -d
+	docker compose up -d --build
 
 docker-down:
 	docker compose down

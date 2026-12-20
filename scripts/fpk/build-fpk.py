@@ -17,16 +17,26 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 
-BRANDING_DEFAULTS = {
-    "appname": "nowen-reader",
-    "display_name": "弄文阅读",
-    "service_port": "6680",
-    "icon_prefix": "nowen-reader-fnos-icon",
-    "maintainer": "Nowen",
-    "maintainer_url": "https://github.com/cropflre/nowen-reader",
-    "distributor": "Nowen",
-    "distributor_url": "https://github.com/cropflre/nowen-reader",
-}
+BRANDING_DEFAULTS = json.loads((HERE / "release.json").read_text(encoding="utf-8"))
+IMAGE_REPO = "ghcr.io/ym040923/ymreader"
+
+
+def validate_image(version, image):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("FPK version must be X.Y.Z")
+    prefix = f"{IMAGE_REPO}:v{version}@sha256:"
+    if not image or not image.startswith(prefix) or not re.fullmatch(r"[a-f0-9]{64}", image[len(prefix):]):
+        raise ValueError(f"Pass --image {prefix}<registry digest of your published build>")
+
+
+def read_description(branding):
+    lines = (HERE / "app-description.html").read_text(encoding="utf-8").splitlines()
+    description = "".join(line.strip() for line in lines)
+    for key in ("appname", "service_port"):
+        description = description.replace("{{" + key.upper() + "}}", branding[key])
+    if "`" in description:
+        raise ValueError("Description cannot contain fnpack's backtick delimiter")
+    return description
 
 TEMPLATE_FILES = (
     "manifest",
@@ -62,11 +72,13 @@ def resolve_branding(release, appname=None, display_name=None, port=None, icon_p
         branding["appname"] = appname
     if display_name:
         branding["display_name"] = display_name
-    if port:
+    if port is not None:
         branding["service_port"] = str(port)
     if icon_prefix:
         branding["icon_prefix"] = icon_prefix
     branding["desktop_app"] = f"{branding['appname']}.Application"
+    if branding["appname"] == "nowen-reader":
+        raise ValueError("Do not reuse the upstream application identity")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", branding["appname"]):
         raise ValueError("App name must be lowercase letters, digits, or hyphens")
     if not branding["display_name"].strip() or "`" in branding["display_name"]:
@@ -115,7 +127,8 @@ def verify_package(package, version, image, description, branding, platform="all
             fields[key.strip()] = value.strip().strip("`")
     expected = {"appname": appname, "display_name": branding["display_name"], "version": version,
                 "platform": platform, "desktop_applaunchname": branding["desktop_app"],
-                "service_port": branding["service_port"]}
+                "service_port": branding["service_port"],
+                **{key: branding[key] for key in ("maintainer", "maintainer_url", "distributor", "distributor_url")}}
     for key, value in expected.items():
         if fields.get(key) != value:
             raise ValueError(f"Manifest mismatch: {key}")
@@ -128,8 +141,8 @@ def verify_package(package, version, image, description, branding, platform="all
     with tarfile.open(fileobj=io.BytesIO(files["app.tgz"][1]), mode="r:*") as app:
         app_files = archive_files(app)
     compose = app_files["docker/docker-compose.yaml"][1].decode("utf-8")
-    if f"image: {image}" not in compose or "{{IMAGE}}" in compose:
-        raise ValueError("Packaged Docker image does not match release.json")
+    if [line.strip() for line in compose.splitlines() if line.strip().startswith("image:")] != [f"image: {image}"]:
+        raise ValueError("Packaged Docker image does not match --image")
     if f"container_name: {appname}" not in compose:
         raise ValueError("Compose container name does not match the app name")
     for token in ("TRIM_PKGVAR", "TRIM_DATA_SHARE_PATHS", "TRIM_UID", "TRIM_GID"):
@@ -166,29 +179,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fnpack", default=os.environ.get("FNPACK_BIN") or shutil.which("fnpack"))
     parser.add_argument("--out", type=Path, default=ROOT / "dist/fpk")
-    parser.add_argument("--version", help="Package version; defaults to release.json")
-    parser.add_argument("--image", help="Versioned image reference with registry digest; defaults to release.json")
+    parser.add_argument("--version", required=True, help="Published stable version X.Y.Z (without v)")
+    parser.add_argument("--image", required=True, help=f"{IMAGE_REPO}:vX.Y.Z@sha256:<registry digest>")
     parser.add_argument("--appname", help="fnOS app name, e.g. ymreader")
     parser.add_argument("--display-name", help="Application center display name")
-    parser.add_argument("--port", type=int, help="Exposed service port; defaults to 6680")
-    parser.add_argument("--icon-prefix", help="Icon basename under docs/assets, without -fnos-icon-N.png")
-    parser.add_argument("--platform", choices=["x86", "arm", "all"], default="all",
+    parser.add_argument("--port", type=int, help="Exposed service port; defaults to 6682")
+    parser.add_argument("--icon-prefix", help="Icon basename under docs/assets, without -N.png")
+    parser.add_argument("--platform", choices=["x86", "arm", "all"], required=True,
                         help="fnOS platform label; declare only architectures the image actually supports")
     args = parser.parse_args()
+    version, image = args.version, args.image
+    try:
+        validate_image(version, image)
+    except ValueError as error:
+        parser.error(str(error))
     if not args.fnpack:
         parser.error("Pass --fnpack /path/to/official/fnpack or set FNPACK_BIN")
     fnpack = str(Path(args.fnpack).resolve())
-    release = json.loads((HERE / "release.json").read_text(encoding="utf-8"))
-    version = args.version or release["version"]
-    image = args.image or release["image"]
-    branding = resolve_branding(release, args.appname, args.display_name, args.port, args.icon_prefix)
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise ValueError("FPK version must be X.Y.Z")
-    if not re.fullmatch(rf"[A-Za-z0-9][A-Za-z0-9._/@:-]*:v{re.escape(version)}@sha256:[a-f0-9]{{64}}", image):
-        raise ValueError("The versioned image must include its immutable registry digest")
-    description = "".join(line.strip() for line in (HERE / "app-description.html").read_text(encoding="utf-8").splitlines())
-    if "`" in description:
-        raise ValueError("Description cannot contain fnpack's backtick delimiter")
+    branding = resolve_branding({}, args.appname, args.display_name, args.port, args.icon_prefix)
+    description = read_description(branding)
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     appname = branding["appname"]
@@ -221,7 +230,7 @@ def main():
         shutil.copyfile(package, destination)
     digest = hashlib.sha256(destination.read_bytes()).hexdigest()
     (args.out / "SHA256SUMS").write_text(f"{digest}  {destination.name}\n", encoding="utf-8", newline="\n")
-    metadata = {**release, **branding, "version": version, "image": image, "platform": args.platform,
+    metadata = {**branding, "version": version, "image": image, "platform": args.platform,
                 "package": destination.name,
                 "bytes": destination.stat().st_size,
                 "sha256": digest, "built_at": datetime.now(timezone.utc).isoformat(),

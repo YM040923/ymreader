@@ -396,7 +396,7 @@ class NowenReader(
     }
 
     companion object {
-        private const val DEFAULT_URL = "http://47.102.212.49:6680"
+        private const val DEFAULT_URL = "https://ymreader.invalid"
         private const val PAGE_SIZE = 24
         private const val POPULAR_PAGE_SIZE = 300
         private const val PREF_URL = "server_url"

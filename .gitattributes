@@ -38,3 +38,10 @@ scripts/fpk/template/manifest text eol=lf
 *.otf          binary
 *.woff         binary
 *.woff2        binary
+
+# CSS module class names include a hash of the source, including line endings.
+*.module.css text eol=lf
+frontend/public/theme-init.js text eol=lf
+
+# Preserve upstream license and copyright files byte for byte.
+licenses/**/*.txt -text
