@@ -27,7 +27,7 @@ import (
 
 // InferredTitleStructure 是 AI 对一个目录+文件名集合的结构化解析结果。
 type InferredTitleStructure struct {
-	// 作品主名（推荐用作分组名 / Series 名）
+	// Work title (recommended as the stable Work/Series title).
 	Title string `json:"title,omitempty"`
 	// 作者/作画
 	Author string `json:"author,omitempty"`

@@ -51,37 +51,12 @@ func listSiblingFilenames(dir, excludeComicID string, limit int) []string {
 	return siblings
 }
 
-// findGroupIDByComicID 查询给定漫画所属的第一个分组 ID（0 表示未分组）。
-func findGroupIDByComicID(comicID string) int {
-	dbConn := store.DB()
-	if dbConn == nil {
-		return 0
-	}
-	var gid int
-	err := dbConn.QueryRow(
-		`SELECT "groupId" FROM "ComicGroupItem" WHERE "comicId" = ? ORDER BY "sortIndex" ASC LIMIT 1`,
-		comicID,
-	).Scan(&gid)
-	if err != nil {
-		return 0
-	}
-	return gid
-}
-
-func ptrStr(s string) *string {
-	if s == "" {
-		return nil
-	}
-	return &s
-}
-
 // AIInferTitle 调用 AI 推断当前漫画所在目录的真实作品结构。
 //
 // Body:
 //
 //	{
 //	  "apply": false,           // 是否将推断结果写回 Comic（覆盖 title/author/...）
-//	  "applyToGroup": false     // 是否将推断结果同步写入所属分组（系列名/作者/状态等）
 //	}
 func (h *AIHandler) InferTitle(c *gin.Context) {
 	comicID := c.Param("id")
@@ -96,8 +71,7 @@ func (h *AIHandler) InferTitle(c *gin.Context) {
 	}
 
 	var body struct {
-		Apply        bool `json:"apply"`
-		ApplyToGroup bool `json:"applyToGroup"`
+		Apply bool `json:"apply"`
 	}
 	_ = c.ShouldBindJSON(&body)
 
@@ -196,32 +170,6 @@ func (h *AIHandler) InferTitle(c *gin.Context) {
 		updated, _ := store.GetComicByID(comicID)
 		result["comic"] = updated
 		result["applied"] = updates
-	}
-
-	// 5. 可选：将结果同步写回所属分组（系列名 / 作者 / 状态 等）
-	if body.ApplyToGroup && inferred != nil && inferred.Title != "" {
-		gid := findGroupIDByComicID(comicID)
-		if gid > 0 {
-			update := store.GroupMetadataUpdate{
-				Name:      ptrStr(inferred.Title),
-				Author:    ptrStr(inferred.Author),
-				Publisher: ptrStr(inferred.Publisher),
-				Language:  ptrStr(inferred.Language),
-				Genre:     ptrStr(inferred.Genre),
-				Status:    ptrStr(inferred.Status),
-			}
-			if inferred.Year != nil {
-				y := *inferred.Year
-				update.Year = &y
-			}
-			_ = store.UpdateGroupMetadata(gid, update)
-			result["groupUpdated"] = gin.H{
-				"id":     gid,
-				"name":   inferred.Title,
-				"author": inferred.Author,
-				"status": inferred.Status,
-			}
-		}
 	}
 
 	c.JSON(200, result)

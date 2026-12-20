@@ -41,7 +41,7 @@ function Gauge({
             stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"
             strokeDasharray={circ} strokeDashoffset={offset}
             className="gauge-animate"
-            style={{ "--gauge-circumference": circ, "--gauge-target": offset, filter: `drop-shadow(0 0 6px ${color}40)` } as React.CSSProperties}
+            style={{ "--gauge-circumference": circ, "--gauge-target": offset, filter: `drop-shadow(0 0 6px color-mix(in srgb, ${color} 25%, transparent))` } as React.CSSProperties}
           />
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -57,7 +57,7 @@ function Gauge({
 /**
  * 迷你曲线图
  */
-function MiniChart({ data, color = "#3B82F6" }: { data: number[]; color?: string }) {
+function MiniChart({ data, color = "var(--color-accent)" }: { data: number[]; color?: string }) {
   if (data.length < 2) return null;
   const max = Math.max(...data, 1);
   const h = 24;
@@ -68,12 +68,12 @@ function MiniChart({ data, color = "#3B82F6" }: { data: number[]; color?: string
   return (
     <svg viewBox={`0 0 100 ${h}`} className="w-full h-6" preserveAspectRatio="none">
       <defs>
-        <linearGradient id={`cg-${color.slice(1)}`} x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={`cg-${color.replace(/[^a-zA-Z0-9-]/g, "")}`} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={color} stopOpacity="0.25" />
           <stop offset="100%" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path d={area} fill={`url(#cg-${color.slice(1)})`} />
+      <path d={area} fill={`url(#cg-${color.replace(/[^a-zA-Z0-9-]/g, "")})`} />
       <path d={path} fill="none" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
@@ -135,8 +135,8 @@ export default function ServerActivityPanel() {
 
       {/* 圆形仪表盘组 */}
       <div className="flex items-center justify-around">
-        <Gauge value={rt.cpus} max={32} color="#3B82F6" label="CPU" unit={t.dashboard?.cores || "核心"} />
-        <Gauge value={rt.memoryMB} max={512} color="#8B5CF6" label={t.dashboard?.memory || "内存"} unit="MB" />
+        <Gauge value={rt.cpus} max={32} color="var(--color-accent)" label="CPU" unit={t.dashboard?.cores || "核心"} />
+        <Gauge value={rt.memoryMB} max={512} color="var(--ym-secondary)" label={t.dashboard?.memory || "内存"} unit="MB" />
         <Gauge value={rt.goroutines} max={100} color="#22C55E" label={t.dashboard?.goroutines || "协程"} />
       </div>
 
@@ -145,7 +145,7 @@ export default function ServerActivityPanel() {
         <div className="space-y-1">
           <span className="text-[10px] text-muted">{t.dashboard?.memory || "内存"}趋势</span>
           <div className="rounded-lg bg-background/30 px-2 py-1 border border-border/30">
-            <MiniChart data={memHistory} color="#8B5CF6" />
+            <MiniChart data={memHistory} color="var(--ym-secondary)" />
           </div>
         </div>
       )}

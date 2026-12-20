@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -9,8 +9,10 @@ import '../../utils/tts_service.dart';
 import '../../data/api/comic_api.dart';
 import '../../data/services/cache_service.dart';
 import '../../data/services/reading_activity_tracker.dart';
+import '../../data/services/reader_chapter_loader.dart';
 import 'novel_settings.dart';
 import 'novel_panels.dart';
+import 'novel_tap_zone_settings.dart';
 
 /// 小说阅读器
 class NovelReaderScreen extends ConsumerStatefulWidget {
@@ -39,6 +41,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
   bool _showOverlay = false;
   bool _showTOC = false;
   bool _showSettings = false;
+  bool _showTapSettings = false;
   bool _showSearch = false;
   final ScrollController _scrollController = ScrollController();
 
@@ -85,6 +88,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
   // 阅读会话
   late final ComicApi _api;
   late final ReadingActivityTracker _activity;
+  late final ReaderChapterLoader _chapterLoader;
+  int _chapterLoadGeneration = 0;
 
   // 搜索用：缓存章节内容
   final Map<int, String> _chapterCache = {};
@@ -94,6 +99,10 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     super.initState();
     _currentChapter = widget.initialChapter;
     _api = ref.read(comicApiProvider);
+    _chapterLoader = ReaderChapterLoader(fetch: (index) async {
+      final local = await cacheService.readCachedChapter(widget.comicId, index);
+      return local ?? await _api.getChapterContent(widget.comicId, index);
+    });
     _activity = ReadingActivityTracker(api: _api, comicId: widget.comicId);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _initTTS();
@@ -136,7 +145,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       return true;
     }
     // → / D: 下一章
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD) {
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.keyD) {
       if (_settings.pageMode == NovelPageMode.swipe) {
         _swipeNextPage();
       } else {
@@ -148,7 +158,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     if (key == LogicalKeyboardKey.arrowUp) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
-          (_scrollController.offset - 200).clamp(0.0, _scrollController.position.maxScrollExtent),
+          (_scrollController.offset - 200)
+              .clamp(0.0, _scrollController.position.maxScrollExtent),
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut,
         );
@@ -158,7 +169,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     if (key == LogicalKeyboardKey.arrowDown) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
-          (_scrollController.offset + 200).clamp(0.0, _scrollController.position.maxScrollExtent),
+          (_scrollController.offset + 200)
+              .clamp(0.0, _scrollController.position.maxScrollExtent),
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOut,
         );
@@ -189,7 +201,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 
   void _startTimeTimer() {
     _updateTime();
-    _timeTimer = Timer.periodic(const Duration(seconds: 30), (_) => _updateTime());
+    _timeTimer =
+        Timer.periodic(const Duration(seconds: 30), (_) => _updateTime());
   }
 
   void _updateTime() {
@@ -302,9 +315,13 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
   void _startAutoScrollTimer() {
     _autoScrollTimer?.cancel();
     // 速度映射：1=慢(1px/50ms), 2=中(2px/50ms), 3=快(4px/50ms)
-    final speedPx =
-        _settings.autoScrollSpeed == 1 ? 1.0 : _settings.autoScrollSpeed == 2 ? 2.0 : 4.0;
+    final speedPx = _settings.autoScrollSpeed == 1
+        ? 1.0
+        : _settings.autoScrollSpeed == 2
+            ? 2.0
+            : 4.0;
     _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (_chapterLoading) return;
       if (!_scrollController.hasClients) return;
       final maxScroll = _scrollController.position.maxScrollExtent;
       if (_scrollController.offset >= maxScroll - 2) {
@@ -330,41 +347,146 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     if (mounted) setState(() => _bookmarks = bms);
   }
 
-  bool get _isCurrentBookmarked =>
-      _bookmarks.any((b) => b.chapterIndex == _currentChapter);
-
-  void _toggleBookmark() {
-    if (_isCurrentBookmarked) {
-      _removeBookmark(_currentChapter);
-    } else {
-      _addBookmark();
+  double _currentBookmarkPositionRatio() {
+    if (_settings.pageMode == NovelPageMode.swipe) {
+      return _swipeTotalPages > 1 ? _swipePage / (_swipeTotalPages - 1) : 0;
     }
+    if (!_scrollController.hasClients) return 0;
+    final maxScroll = _scrollController.position.maxScrollExtent;
+    return maxScroll > 0
+        ? (_scrollController.offset / maxScroll).clamp(0.0, 1.0).toDouble()
+        : 0;
   }
 
-  void _addBookmark() {
-    if (_isCurrentBookmarked) return;
-    final bm = NovelBookmark(
+  Future<void> _addBookmark() async {
+    final positionRatio = _currentBookmarkPositionRatio();
+    NovelBookmark? existing;
+    for (final bookmark in _bookmarks) {
+      if (bookmark.chapterIndex == _currentChapter &&
+          (bookmark.positionRatio - positionRatio).abs() <= 0.001) {
+        existing = bookmark;
+        break;
+      }
+    }
+    if (existing != null) {
+      await _editBookmark(existing);
+      return;
+    }
+
+    final now = DateTime.now();
+    final bookmark = NovelBookmark(
+      id: 'bookmark-${now.microsecondsSinceEpoch}',
       chapterIndex: _currentChapter,
-      chapterTitle: _chapterTitle.isNotEmpty
-          ? _chapterTitle
-          : '第${_currentChapter + 1}章',
-      timestamp: DateTime.now().millisecondsSinceEpoch,
+      chapterTitle:
+          _chapterTitle.isNotEmpty ? _chapterTitle : '第${_currentChapter + 1}章',
+      positionRatio: positionRatio,
+      timestamp: now.millisecondsSinceEpoch,
+      updatedAt: now.millisecondsSinceEpoch,
     );
-    setState(() => _bookmarks.add(bm));
-    BookmarkManager.save(widget.comicId, _bookmarks);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('📑 已添加书签'),
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 1),
-        backgroundColor: _settings.isDark ? Colors.white12 : Colors.black87,
+    final draft = await _showBookmarkEditor(bookmark, isNew: true);
+    if (draft == null || !mounted) return;
+    final saved = bookmark.copyWith(
+      name: draft.name,
+      note: draft.note,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    setState(() => _bookmarks.add(saved));
+    await BookmarkManager.save(widget.comicId, _bookmarks);
+  }
+
+  Future<void> _editBookmark(NovelBookmark bookmark) async {
+    final draft = await _showBookmarkEditor(bookmark, isNew: false);
+    if (draft == null || !mounted) return;
+    final updated = bookmark.copyWith(
+      name: draft.name,
+      note: draft.note,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    setState(() {
+      _bookmarks = _bookmarks
+          .map((item) => item.id == updated.id ? updated : item)
+          .toList();
+    });
+    await BookmarkManager.save(widget.comicId, _bookmarks);
+  }
+
+  Future<({String name, String note})?> _showBookmarkEditor(
+    NovelBookmark bookmark, {
+    required bool isNew,
+  }) async {
+    var name = bookmark.name;
+    var note = bookmark.note;
+    return showDialog<({String name, String note})>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.bookmark, color: Colors.amber, size: 20),
+            const SizedBox(width: 8),
+            Text(isNew ? '添加书签' : '编辑书签'),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  bookmark.chapterTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(dialogContext).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  initialValue: name,
+                  autofocus: true,
+                  maxLength: 80,
+                  onChanged: (value) => name = value,
+                  decoration: const InputDecoration(
+                    labelText: '名称',
+                    hintText: '例如：战斗场面',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  initialValue: note,
+                  maxLength: 500,
+                  maxLines: 4,
+                  onChanged: (value) => note = value,
+                  decoration: const InputDecoration(
+                    labelText: '备注',
+                    hintText: '记录此处的重要内容',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop((
+              name: name.trim(),
+              note: note.trim(),
+            )),
+            child: const Text('保存'),
+          ),
+        ],
       ),
     );
   }
 
-  void _removeBookmark(int chapterIndex) {
+  void _removeBookmark(String bookmarkID) {
     setState(() {
-      _bookmarks.removeWhere((b) => b.chapterIndex == chapterIndex);
+      _bookmarks.removeWhere((b) => b.id == bookmarkID);
     });
     BookmarkManager.save(widget.comicId, _bookmarks);
   }
@@ -421,21 +543,14 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 
   Future<void> _loadChapter(int index) async {
     if (index < 0 || index >= _totalChapters) return;
+    final generation = ++_chapterLoadGeneration;
     setState(() {
       _chapterLoading = true;
       _currentChapter = index;
     });
     try {
-      // 1. 优先读取本地离线缓存
-      Map<String, dynamic>? data;
-      final cachedData = await cacheService.readCachedChapter(widget.comicId, index);
-      if (cachedData != null) {
-        data = cachedData;
-      } else {
-        // 2. 从网络加载
-        data = await _api.getChapterContent(widget.comicId, index);
-      }
-      if (!mounted) return;
+      final data = await _chapterLoader.load(index);
+      if (!mounted || generation != _chapterLoadGeneration) return;
       final content = data['content'] ?? '';
       final chapterTitle = data['title'] ?? '第${index + 1}章';
       final chapterMimeType = data['mimeType'];
@@ -458,13 +573,27 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       // 延迟计算swipe总页数
       _computeSwipePages();
       _activity.updatePage(index, _totalChapters);
+      unawaited(_prefetchChapters(index));
     } catch (e) {
-      if (mounted) {
+      if (mounted && generation == _chapterLoadGeneration) {
         setState(() {
           _chapterContent = '';
           _chapterLoading = false;
           _loadError = '章节加载失败：$e';
         });
+      }
+    }
+  }
+
+  Future<void> _prefetchChapters(int index) async {
+    // Fetch one at a time, prioritizing the next chapter on slow connections.
+    for (final next in [index + 1, index - 1]) {
+      if (!mounted || _currentChapter != index) return;
+      if (next < 0 || next >= _totalChapters) continue;
+      try {
+        await _chapterLoader.load(next);
+      } catch (_) {
+        // Foreground navigation will retry a failed read-ahead request.
       }
     }
   }
@@ -479,7 +608,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       if (!mounted) return;
       final screenSize = MediaQuery.of(context).size;
       final headerH = MediaQuery.of(context).padding.top + 4 + 16 + 4; // 顶部栏高度
-      final statusBarH = MediaQuery.of(context).padding.bottom + 2 + 14 + 2; // 底部状态栏高度
+      final statusBarH =
+          MediaQuery.of(context).padding.bottom + 2 + 14 + 2; // 底部状态栏高度
       final viewH = screenSize.height - headerH - statusBarH;
       final viewW = screenSize.width - _settings.horizontalPadding * 2;
       if (viewH <= 0 || viewW <= 0) {
@@ -489,7 +619,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 
       final isHtml = _chapterMimeType == 'text/html' ||
           _chapterContent.trimLeft().startsWith('<');
-      final displayText = isHtml ? _stripHtml(_chapterContent) : _chapterContent;
+      final displayText =
+          isHtml ? _stripHtml(_chapterContent) : _chapterContent;
       final paragraphs = displayText
           .split('\n')
           .where((line) => line.trim().isNotEmpty)
@@ -619,11 +750,115 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     }
   }
 
+  // ============================================================
+  // 点击区域翻页
+  // ============================================================
+
+  void _handleContentTap(TapUpDetails details) {
+    // 旧用户在上下滚动模式下保持原行为：点击任意位置切换菜单。
+    if (_settings.pageMode == NovelPageMode.scroll &&
+        !_settings.tapZonesInScrollMode) {
+      _toggleOverlay();
+      return;
+    }
+
+    final width = MediaQuery.of(context).size.width;
+    if (width <= 0) return;
+    final zone = resolveNovelTapZone(details.localPosition.dx / width);
+    switch (zone) {
+      case NovelTapZone.left:
+        _executeTapAction(_settings.leftTapAction);
+        break;
+      case NovelTapZone.center:
+        _executeTapAction(_settings.centerTapAction);
+        break;
+      case NovelTapZone.right:
+        _executeTapAction(_settings.rightTapAction);
+        break;
+    }
+  }
+
+  void _executeTapAction(NovelTapAction action) {
+    switch (action) {
+      case NovelTapAction.previousPage:
+        _previousReadingPage();
+        break;
+      case NovelTapAction.menu:
+        _toggleOverlay();
+        break;
+      case NovelTapAction.nextPage:
+        _nextReadingPage();
+        break;
+      case NovelTapAction.none:
+        break;
+    }
+  }
+
+  void _previousReadingPage() {
+    if (_settings.pageMode == NovelPageMode.swipe) {
+      _swipePrevPage();
+    } else {
+      _scrollReadingPage(forward: false);
+    }
+  }
+
+  void _nextReadingPage() {
+    if (_settings.pageMode == NovelPageMode.swipe) {
+      _swipeNextPage();
+    } else {
+      _scrollReadingPage(forward: true);
+    }
+  }
+
+  void _scrollReadingPage({required bool forward}) {
+    if (!_scrollController.hasClients) {
+      if (forward) {
+        _nextChapter();
+      } else {
+        _prevChapter();
+      }
+      return;
+    }
+
+    final position = _scrollController.position;
+    final step = position.viewportDimension * 0.85;
+    if (forward) {
+      if (position.pixels < position.maxScrollExtent - 2) {
+        _scrollController.animateTo(
+          min(position.maxScrollExtent, position.pixels + step),
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOut,
+        );
+      } else {
+        _nextChapter();
+      }
+      return;
+    }
+
+    if (position.pixels > position.minScrollExtent + 2) {
+      _scrollController.animateTo(
+        max(position.minScrollExtent, position.pixels - step),
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOut,
+      );
+      return;
+    }
+
+    if (_currentChapter > 0) {
+      _loadChapter(_currentChapter - 1).then((_) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scrollController.hasClients) return;
+          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+        });
+      });
+    }
+  }
+
   /// 搜索用：获取章节纯文本内容
   Future<String> _getChapterText(int index) async {
     if (_chapterCache.containsKey(index)) return _chapterCache[index]!;
     try {
-      final data = await _api.getChapterContent(widget.comicId, index);
+      final data = await _chapterLoader.load(index);
       final content = data['content'] ?? '';
       final text = _stripHtml(content);
       _chapterCache[index] = text;
@@ -650,6 +885,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       if (!_showOverlay) {
         _showTOC = false;
         _showSettings = false;
+        _showTapSettings = false;
         _showSearch = false;
       }
     });
@@ -659,11 +895,47 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     setState(() {
       _showTOC = false;
       _showSearch = false;
+      _showSettings = false;
+      _showTapSettings = false;
       _showOverlay = false;
     });
     // 章节切换时停止 TTS
     if (_ttsPlaying) _stopTTS();
     _loadChapter(index);
+  }
+
+  Future<void> _goToBookmark(NovelBookmark bookmark) async {
+    setState(() {
+      _showTOC = false;
+      _showSearch = false;
+      _showSettings = false;
+      _showOverlay = false;
+    });
+    if (_ttsPlaying) _stopTTS();
+    await _loadChapter(bookmark.chapterIndex);
+    _restoreBookmarkPosition(bookmark.positionRatio);
+  }
+
+  void _restoreBookmarkPosition(double rawRatio) {
+    final ratio = rawRatio.clamp(0.0, 1.0).toDouble();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_settings.pageMode == NovelPageMode.swipe) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final target = (ratio * max(0, _swipeTotalPages - 1)).round();
+          setState(() => _swipePage = target);
+          if (_swipePageController.hasClients) {
+            _swipePageController.jumpToPage(target);
+          }
+        });
+        return;
+      }
+      if (_scrollController.hasClients) {
+        final target = ratio * _scrollController.position.maxScrollExtent;
+        _scrollController.jumpTo(target);
+      }
+    });
   }
 
   void _prevChapter() {
@@ -708,8 +980,10 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 
   /// 简单的 HTML 标签剥离
   String _stripHtml(String html) {
-    var text = html.replaceAll(RegExp(r'<style[^>]*>[\s\S]*?</style>', caseSensitive: false), '');
-    text = text.replaceAll(RegExp(r'<script[^>]*>[\s\S]*?</script>', caseSensitive: false), '');
+    var text = html.replaceAll(
+        RegExp(r'<style[^>]*>[\s\S]*?</style>', caseSensitive: false), '');
+    text = text.replaceAll(
+        RegExp(r'<script[^>]*>[\s\S]*?</script>', caseSensitive: false), '');
     text = text.replaceAll(RegExp(r'<br\s*/?>'), '\n');
     text = text.replaceAll(RegExp(r'</p>'), '\n\n');
     text = text.replaceAll(RegExp(r'</div>'), '\n');
@@ -754,11 +1028,13 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.error_outline, size: 48, color: _settings.secondaryTextColor),
+              Icon(Icons.error_outline,
+                  size: 48, color: _settings.secondaryTextColor),
               const SizedBox(height: 16),
               Text(
                 _loadError!,
-                style: TextStyle(color: _settings.secondaryTextColor, fontSize: 14),
+                style: TextStyle(
+                    color: _settings.secondaryTextColor, fontSize: 14),
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 24),
@@ -776,7 +1052,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               const SizedBox(height: 12),
               TextButton(
                 onPressed: () => Navigator.of(context).pop(),
-                child: Text('返回', style: TextStyle(color: _settings.secondaryTextColor)),
+                child: Text('返回',
+                    style: TextStyle(color: _settings.secondaryTextColor)),
               ),
             ],
           ),
@@ -802,7 +1079,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 // 文本内容
                 Expanded(
                   child: GestureDetector(
-                    onTap: _toggleOverlay,
+                    behavior: HitTestBehavior.translucent,
+                    onTapUp: _handleContentTap,
                     child: _buildContentView(),
                   ),
                 ),
@@ -833,10 +1111,11 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                   chapters: _chapters,
                   currentChapter: _currentChapter,
                   bookmarks: _bookmarks,
-                  isCurrentBookmarked: _isCurrentBookmarked,
                   onGoToChapter: _goToChapter,
+                  onGoToBookmark: _goToBookmark,
                   onClose: () => setState(() => _showTOC = false),
-                  onToggleBookmark: _toggleBookmark,
+                  onAddBookmark: _addBookmark,
+                  onEditBookmark: _editBookmark,
                   onRemoveBookmark: _removeBookmark,
                   initialTabIndex: _tocInitialTab,
                 ),
@@ -866,7 +1145,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               ),
             ],
 
-            // 设置面板（底部弹出）
+            // 排版设置面板（底部弹出）
             if (_showSettings) ...[
               GestureDetector(
                 onTap: () => setState(() => _showSettings = false),
@@ -880,6 +1159,24 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                   settings: _settings,
                   onChanged: _updateSettings,
                   onClose: () => setState(() => _showSettings = false),
+                ),
+              ),
+            ],
+
+            // 点击区域设置面板（底部弹出）
+            if (_showTapSettings) ...[
+              GestureDetector(
+                onTap: () => setState(() => _showTapSettings = false),
+                child: Container(color: Colors.transparent),
+              ),
+              Positioned(
+                bottom: 0,
+                left: 0,
+                right: 0,
+                child: NovelTapZoneSettingsPanel(
+                  settings: _settings,
+                  onChanged: _updateSettings,
+                  onClose: () => setState(() => _showTapSettings = false),
                 ),
               ),
             ],
@@ -911,22 +1208,23 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 child: GestureDetector(
                   onTap: () => setState(() => _showTtsPanel = true),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.primary.withAlpha(220),
+                      color:
+                          Theme.of(context).colorScheme.primary.withAlpha(220),
                       borderRadius: BorderRadius.circular(20),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black26, blurRadius: 8),
-                      ],
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(Icons.volume_up, size: 14, color: Colors.white),
+                        const Icon(Icons.volume_up,
+                            size: 14, color: Colors.white),
                         const SizedBox(width: 4),
                         Text(
                           _ttsPaused ? '已暂停' : '朗读中...',
-                          style: const TextStyle(fontSize: 11, color: Colors.white),
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white),
                         ),
                       ],
                     ),
@@ -942,7 +1240,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 right: 0,
                 child: Center(
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                     decoration: BoxDecoration(
                       color: _settings.isDark
                           ? Colors.green.withAlpha(25)
@@ -974,7 +1273,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                         const SizedBox(width: 6),
                         GestureDetector(
                           onTap: _toggleAutoScroll,
-                          child: Icon(Icons.close, size: 14,
+                          child: Icon(Icons.close,
+                              size: 14,
                               color: _settings.isDark
                                   ? Colors.green[400]
                                   : Colors.green[600]),
@@ -1008,7 +1308,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               _showTOC = true;
               _showOverlay = false;
             }),
-            child: Icon(Icons.list, size: 16, color: _settings.secondaryTextColor),
+            child:
+                Icon(Icons.list, size: 16, color: _settings.secondaryTextColor),
           ),
           const SizedBox(width: 8),
           // 章节标题
@@ -1033,17 +1334,15 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               _showSearch = true;
               _showOverlay = false;
             }),
-            child: Icon(Icons.search, size: 16, color: _settings.secondaryTextColor),
+            child: Icon(Icons.search,
+                size: 16, color: _settings.secondaryTextColor),
           ),
           const SizedBox(width: 8),
           // 书签按钮
           GestureDetector(
-            onTap: _toggleBookmark,
-            child: Icon(
-              _isCurrentBookmarked ? Icons.bookmark : Icons.bookmark_border,
-              size: 16,
-              color: _isCurrentBookmarked ? Colors.amber : _settings.secondaryTextColor,
-            ),
+            onTap: _addBookmark,
+            child: Icon(Icons.bookmark_add_outlined,
+                size: 16, color: _settings.secondaryTextColor),
           ),
           const SizedBox(width: 8),
           // 排版设置
@@ -1052,7 +1351,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               _showSettings = true;
               _showOverlay = false;
             }),
-            child: Icon(Icons.text_fields, size: 16, color: _settings.secondaryTextColor),
+            child: Icon(Icons.text_fields,
+                size: 16, color: _settings.secondaryTextColor),
           ),
         ],
       ),
@@ -1061,7 +1361,9 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 
   /// 底部状态栏（沉浸式微弱显示）
   Widget _buildStatusBar() {
-    if (_showTOC || _showSettings || _showSearch) return const SizedBox.shrink();
+    if (_showTOC || _showSettings || _showTapSettings || _showSearch) {
+      return const SizedBox.shrink();
+    }
     final progress = _totalChapters > 0
         ? ((_currentChapter + 1) / _totalChapters * 100).round()
         : 0;
@@ -1081,20 +1383,23 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 ? _chapterTitle
                 : '第${_currentChapter + 1}章',
             style: TextStyle(
-                color: _settings.secondaryTextColor.withAlpha(120), fontSize: 10),
+                color: _settings.secondaryTextColor.withAlpha(120),
+                fontSize: 10),
           ),
           Row(
             children: [
               Text(
                 '$progress%',
                 style: TextStyle(
-                    color: _settings.secondaryTextColor.withAlpha(120), fontSize: 10),
+                    color: _settings.secondaryTextColor.withAlpha(120),
+                    fontSize: 10),
               ),
               const SizedBox(width: 12),
               Text(
                 _currentTime,
                 style: TextStyle(
-                    color: _settings.secondaryTextColor.withAlpha(120), fontSize: 10),
+                    color: _settings.secondaryTextColor.withAlpha(120),
+                    fontSize: 10),
               ),
             ],
           ),
@@ -1119,11 +1424,13 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.error_outline, size: 40, color: _settings.secondaryTextColor),
+            Icon(Icons.error_outline,
+                size: 40, color: _settings.secondaryTextColor),
             const SizedBox(height: 12),
             Text(
               _loadError!,
-              style: TextStyle(color: _settings.secondaryTextColor, fontSize: 13),
+              style:
+                  TextStyle(color: _settings.secondaryTextColor, fontSize: 13),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 16),
@@ -1189,7 +1496,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
           if (_currentChapter > 0)
             TextButton.icon(
               onPressed: _prevChapter,
-              icon: Icon(Icons.chevron_left, color: _settings.secondaryTextColor),
+              icon:
+                  Icon(Icons.chevron_left, color: _settings.secondaryTextColor),
               label: Text('上一章',
                   style: TextStyle(color: _settings.secondaryTextColor)),
             ),
@@ -1200,7 +1508,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
           if (_currentChapter < _totalChapters - 1)
             TextButton.icon(
               onPressed: _nextChapter,
-              icon: Icon(Icons.chevron_right, color: _settings.secondaryTextColor),
+              icon: Icon(Icons.chevron_right,
+                  color: _settings.secondaryTextColor),
               label: Text('下一章',
                   style: TextStyle(color: _settings.secondaryTextColor)),
             ),
@@ -1218,48 +1527,18 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
             itemCount: _swipeTotalPages,
             onPageChanged: (page) {
               setState(() => _swipePage = page);
-              // 最后一页再右滑 → 下一章（通过 PageView 自带边界判断）
             },
             itemBuilder: (context, pageIndex) {
-              // 构建每页独立的内容
-              return GestureDetector(
-                onTap: _toggleOverlay,
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    _settings.horizontalPadding,
-                    16,
-                    _settings.horizontalPadding,
-                    40,
-                  ),
-                  child: _buildSwipePageContent(pageIndex, paragraphs),
+              return Padding(
+                padding: EdgeInsets.fromLTRB(
+                  _settings.horizontalPadding,
+                  16,
+                  _settings.horizontalPadding,
+                  40,
                 ),
+                child: _buildSwipePageContent(pageIndex, paragraphs),
               );
             },
-          ),
-          // 左右边缘翻页手势检测区（覆盖 PageView 的点击）
-          // 左侧 → 上一页/上一章
-          Positioned(
-            left: 0,
-            top: 0,
-            bottom: 40,
-            width: 60,
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: _swipePrevPage,
-              child: const SizedBox.expand(),
-            ),
-          ),
-          // 右侧 → 下一页/下一章
-          Positioned(
-            right: 0,
-            top: 0,
-            bottom: 40,
-            width: 60,
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: _swipeNextPage,
-              child: const SizedBox.expand(),
-            ),
           ),
           // swipe 页码指示器
           if (_swipeTotalPages > 1)
@@ -1269,7 +1548,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               right: 0,
               child: Center(
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
                     color: _settings.isDark
                         ? Colors.white.withAlpha(20)
@@ -1310,13 +1590,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       left: 0,
       right: 0,
       child: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Colors.black87, Colors.transparent],
-          ),
-        ),
+        decoration: const BoxDecoration(color: Color(0xE60E0E10)),
         child: SafeArea(
           bottom: false,
           child: Row(
@@ -1329,17 +1603,16 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 child: Text(
                   _title,
                   style: const TextStyle(
-                      color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500),
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.center,
                 ),
               ),
-              // 信息按钮
-              IconButton(
-                icon: const Icon(Icons.info_outline, color: Colors.white, size: 20),
-                onPressed: () {}, // TODO: 书籍信息
-              ),
+              // 右侧留同宽空位，保证标题在整行里仍然居中。
+              const SizedBox(width: 48),
             ],
           ),
         ),
@@ -1354,13 +1627,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
       left: 0,
       right: 0,
       child: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [Colors.black87, Colors.transparent],
-          ),
-        ),
+        decoration: const BoxDecoration(color: Color(0xF20E0E10)),
         child: SafeArea(
           top: false,
           child: Column(
@@ -1372,25 +1639,33 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                 child: Row(
                   children: [
                     IconButton(
-                      icon: const Icon(Icons.chevron_left, color: Colors.white70, size: 22),
+                      icon: const Icon(Icons.chevron_left,
+                          color: Colors.white70, size: 22),
                       onPressed: _currentChapter > 0 ? _prevChapter : null,
                     ),
                     Expanded(
                       child: Slider(
                         value: _currentChapter.toDouble(),
                         min: 0,
-                        max: (_totalChapters - 1).toDouble().clamp(0, double.infinity),
+                        max: (_totalChapters - 1)
+                            .toDouble()
+                            .clamp(0, double.infinity),
                         onChanged: (v) => _goToChapter(v.toInt()),
                       ),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.chevron_right, color: Colors.white70, size: 22),
-                      onPressed:
-                          _currentChapter < _totalChapters - 1 ? _nextChapter : null,
+                      icon: const Icon(Icons.chevron_right,
+                          color: Colors.white70, size: 22),
+                      onPressed: _currentChapter < _totalChapters - 1
+                          ? _nextChapter
+                          : null,
                     ),
                     Text(
                       '${_currentChapter + 1}/$_totalChapters',
-                      style: const TextStyle(color: Colors.white70, fontSize: 11, fontFamily: 'monospace'),
+                      style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          fontFamily: 'monospace'),
                     ),
                   ],
                 ),
@@ -1420,6 +1695,14 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                               label: '排版',
                               onTap: () => setState(() {
                                 _showSettings = true;
+                                _showOverlay = false;
+                              }),
+                            ),
+                            _ToolButton(
+                              icon: Icons.touch_app_outlined,
+                              label: '点击',
+                              onTap: () => setState(() {
+                                _showTapSettings = true;
                                 _showOverlay = false;
                               }),
                             ),
@@ -1477,7 +1760,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                     ].map((t) {
                       final isActive = _settings.theme == t.$1;
                       return GestureDetector(
-                        onTap: () => _updateSettings(_settings.copyWith(theme: t.$1)),
+                        onTap: () =>
+                            _updateSettings(_settings.copyWith(theme: t.$1)),
                         child: Container(
                           width: 22,
                           height: 22,
@@ -1491,17 +1775,6 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
                                   : Colors.white24,
                               width: isActive ? 2 : 1,
                             ),
-                            boxShadow: isActive
-                                ? [
-                                    BoxShadow(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primary
-                                          .withAlpha(60),
-                                      blurRadius: 4,
-                                    )
-                                  ]
-                                : null,
                           ),
                         ),
                       );
@@ -1556,7 +1829,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
     }
 
     final info = _swipePageInfos[pageIndex];
-    final useParagraphs = _cachedParagraphs.isNotEmpty ? _cachedParagraphs : paragraphs;
+    final useParagraphs =
+        _cachedParagraphs.isNotEmpty ? _cachedParagraphs : paragraphs;
     final isLastPage = pageIndex == _swipeTotalPages - 1;
 
     return Column(
@@ -1569,7 +1843,9 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
             child: SizedBox(
               width: double.infinity,
               child: Text(
-                _cachedChapterTitle.isNotEmpty ? _cachedChapterTitle : _chapterTitle,
+                _cachedChapterTitle.isNotEmpty
+                    ? _cachedChapterTitle
+                    : _chapterTitle,
                 style: TextStyle(
                   color: _settings.textColor,
                   fontSize: _settings.fontSize + 4,
@@ -1583,7 +1859,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
           ),
         // 该页对应的段落
         ...List.generate(
-          (info.endParagraph - info.startParagraph).clamp(0, useParagraphs.length),
+          (info.endParagraph - info.startParagraph)
+              .clamp(0, useParagraphs.length),
           (i) {
             final idx = info.startParagraph + i;
             if (idx >= useParagraphs.length) return const SizedBox.shrink();
@@ -1612,18 +1889,21 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
               if (_currentChapter > 0)
                 TextButton.icon(
                   onPressed: _prevChapter,
-                  icon: Icon(Icons.chevron_left, color: _settings.secondaryTextColor),
+                  icon: Icon(Icons.chevron_left,
+                      color: _settings.secondaryTextColor),
                   label: Text('上一章',
                       style: TextStyle(color: _settings.secondaryTextColor)),
                 ),
               Text(
                 '${_currentChapter + 1} / $_totalChapters',
-                style: TextStyle(fontSize: 12, color: _settings.secondaryTextColor),
+                style: TextStyle(
+                    fontSize: 12, color: _settings.secondaryTextColor),
               ),
               if (_currentChapter < _totalChapters - 1)
                 TextButton.icon(
                   onPressed: _nextChapter,
-                  icon: Icon(Icons.chevron_right, color: _settings.secondaryTextColor),
+                  icon: Icon(Icons.chevron_right,
+                      color: _settings.secondaryTextColor),
                   label: Text('下一章',
                       style: TextStyle(color: _settings.secondaryTextColor)),
                 ),
@@ -1639,8 +1919,8 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen> {
 /// Swipe 模式每页的分页信息
 class _SwipePageInfo {
   final int startParagraph; // 起始段落索引（包含）
-  final int endParagraph;   // 结束段落索引（不包含）
-  final bool hasTitle;      // 该页是否包含章节标题
+  final int endParagraph; // 结束段落索引（不包含）
+  final bool hasTitle; // 该页是否包含章节标题
 
   const _SwipePageInfo({
     required this.startParagraph,
@@ -1666,9 +1946,8 @@ class _ToolButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onTap != null;
-    final activeColor = isActive
-        ? Theme.of(context).colorScheme.primary
-        : Colors.white;
+    final activeColor =
+        isActive ? Theme.of(context).colorScheme.primary : Colors.white;
     return GestureDetector(
       onTap: onTap,
       child: Padding(
@@ -1676,8 +1955,7 @@ class _ToolButton extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon,
-                color: enabled ? activeColor : Colors.white30, size: 22),
+            Icon(icon, color: enabled ? activeColor : Colors.white30, size: 22),
             const SizedBox(height: 3),
             Text(
               label,

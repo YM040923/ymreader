@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nwaples/rardecode/v2"
@@ -166,25 +169,81 @@ func DetectType(fp string) ArchiveType {
 	}
 }
 
+type zipKindEntry struct {
+	size, modified int64
+	epub           bool
+}
+
+var zipKinds = struct {
+	sync.Mutex
+	items map[string]zipKindEntry
+	epoch uint64
+}{items: make(map[string]zipKindEntry)}
+
+func ClearZipKindCache(fp string) {
+	zipKinds.Lock()
+	defer zipKinds.Unlock()
+	zipKinds.epoch++
+	if fp == "" {
+		clear(zipKinds.items)
+	} else {
+		delete(zipKinds.items, filepath.Clean(fp))
+	}
+}
+
 func isEpubZip(fp string) bool {
+	fp = filepath.Clean(fp)
+	info, err := os.Stat(fp)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	zipKinds.Lock()
+	kind, found := zipKinds.items[fp]
+	epoch := zipKinds.epoch
+	zipKinds.Unlock()
+	if found && info.Size() == kind.size && info.ModTime().UnixNano() == kind.modified {
+		return kind.epub
+	}
 	rc, err := zip.OpenReader(fp)
 	if err != nil {
 		return false
 	}
-	defer rc.Close()
+	epub, valid := inspectEpubZip(rc)
+	rc.Close()
+	after, err := os.Stat(fp)
+	if !valid || err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) || !os.SameFile(info, after) {
+		return epub
+	}
+	zipKinds.Lock()
+	defer zipKinds.Unlock()
+	if epoch == zipKinds.epoch {
+		if len(zipKinds.items) >= 4096 {
+			for key := range zipKinds.items {
+				delete(zipKinds.items, key)
+				break
+			}
+		}
+		zipKinds.items[fp] = zipKindEntry{info.Size(), info.ModTime().UnixNano(), epub}
+	}
+	return epub
+}
 
-	hasContainer := false
+func inspectEpubZip(rc *zip.ReadCloser) (bool, bool) {
+	hasContainer, valid := false, true
 	for _, f := range rc.File {
 		name := strings.TrimPrefix(f.Name, "/")
 		if name == "mimetype" {
 			r, err := f.Open()
 			if err != nil {
+				valid = false
 				continue
 			}
 			data, err := io.ReadAll(io.LimitReader(r, 128))
 			r.Close()
-			if err == nil && strings.TrimSpace(string(data)) == "application/epub+zip" {
-				return true
+			if err != nil {
+				valid = false
+			} else if strings.TrimSpace(string(data)) == "application/epub+zip" {
+				return true, true
 			}
 			continue
 		}
@@ -192,7 +251,7 @@ func isEpubZip(fp string) bool {
 			hasContainer = true
 		}
 	}
-	return hasContainer
+	return hasContainer, valid
 }
 
 // IsNovelType returns true if the archive type is a novel/text format.
@@ -265,14 +324,20 @@ func GetImageEntries(r Reader) []string {
 			images = append(images, e.Name)
 		}
 	}
+	// Absolute reading positions refer to the original ZIP order, not translated names.
+	z, _ := r.(*zipReader)
 	sort.Slice(images, func(i, j int) bool {
-		return naturalLess(images[i], images[j])
+		a, b := images[i], images[j]
+		if z != nil {
+			a, b = z.entryMap[a].Name, z.entryMap[b].Name
+		}
+		return ImageNameLess(a, b)
 	})
 	return images
 }
 
-// naturalLess compares strings in natural sort order (numeric-aware).
-func naturalLess(a, b string) bool {
+// ImageNameLess keeps image folders and archives in the same numeric order.
+func ImageNameLess(a, b string) bool {
 	return naturalSortKey(a) < naturalSortKey(b)
 }
 
@@ -288,7 +353,7 @@ func naturalSortKey(s string) string {
 			}
 			// Pad number to 20 digits for consistent sorting
 			num := s[i:j]
-			buf.WriteString(strings.Repeat("0", 20-len(num)))
+			buf.WriteString(strings.Repeat("0", max(0, 20-len(num))))
 			buf.WriteString(num)
 			i = j
 		} else {
@@ -341,16 +406,84 @@ func newZipReader(filepath string) (*zipReader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open zip %s: %w", filepath, err)
 	}
-	entries := make([]Entry, 0, len(rc.File))
-	entryMap := make(map[string]*zip.File, len(rc.File))
-	for _, f := range rc.File {
+	return indexZipFiles(rc.File, rc), nil
+}
+
+func OpenZipAt(source io.ReaderAt, size int64) (Reader, error) {
+	r, err := zip.NewReader(source, size)
+	if err != nil {
+		return nil, err
+	}
+	return indexZipFiles(r.File, nil), nil
+}
+
+func zipEntryName(f *zip.File) string {
+	if !f.NonUTF8 && utf8.ValidString(f.Name) && f.Flags&0x800 != 0 {
+		return f.Name
+	}
+	// Info-ZIP Unicode Path is authoritative only for its matching original name.
+	for extra := f.Extra; len(extra) >= 4; {
+		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+		extra = extra[4:]
+		if n > len(extra) {
+			break
+		}
+		if id == 0x7075 && n > 5 && extra[0] == 1 && binary.LittleEndian.Uint32(extra[1:]) == crc32.ChecksumIEEE([]byte(f.Name)) {
+			if name := string(extra[5:n]); utf8.ValidString(name) && !strings.ContainsRune(name, 0) {
+				return name
+			}
+		}
+		extra = extra[n:]
+	}
+	if utf8.ValidString(f.Name) {
+		return f.Name
+	}
+	parts := strings.Split(f.Name, "/")
+	for i, part := range parts {
+		if utf8.ValidString(part) {
+			continue
+		}
+		decoded := decodeGBK([]byte(part))
+		if strings.ContainsRune(decoded, utf8.RuneError) {
+			decoded = strings.ToValidUTF8(part, "_")
+		}
+		parts[i] = decoded
+	}
+	return strings.Join(parts, "/")
+}
+
+func indexZipFiles(files []*zip.File, rc *zip.ReadCloser) *zipReader {
+	entries := make([]Entry, 0, len(files))
+	entryMap := make(map[string]*zip.File, len(files))
+	for _, f := range files {
+		name := zipEntryName(f)
+		if _, exists := entryMap[name]; exists {
+			ext := path.Ext(name)
+			name = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), len(entries)+1, ext)
+			for entryMap[name] != nil {
+				name = "_" + name
+			}
+		}
 		entries = append(entries, Entry{
-			Name:        f.Name,
+			Name:        name,
 			IsDirectory: f.FileInfo().IsDir(),
 		})
-		entryMap[f.Name] = f
+		entryMap[name] = f
 	}
-	return &zipReader{rc: rc, entries: entries, entryMap: entryMap}, nil
+	return &zipReader{rc: rc, entries: entries, entryMap: entryMap}
+}
+
+// Include variable-length fields even when the entry count is small.
+func ZipDirectoryBytes(r Reader) int64 {
+	z, ok := r.(*zipReader)
+	if !ok || z.rc != nil {
+		return 0
+	}
+	var bytes int64
+	for name, f := range z.entryMap {
+		bytes += 448 + int64(len(name)+len(f.Name)+len(f.Extra)+len(f.Comment))
+	}
+	return bytes
 }
 
 func (z *zipReader) ListEntries() []Entry {
@@ -368,6 +501,20 @@ func (z *zipReader) ExtractEntry(entryName string) ([]byte, error) {
 		return nil, err
 	}
 	defer rc.Close()
+	if z.rc == nil {
+		const maxPage = 64 << 20
+		if f.UncompressedSize64 > maxPage {
+			return nil, fmt.Errorf("archive page too large")
+		}
+		// Read through EOF so archive/zip verifies the checksum and data descriptor.
+		var data bytes.Buffer
+		data.Grow(min(int(f.UncompressedSize64)+bytes.MinRead, 4<<20))
+		_, err := data.ReadFrom(io.LimitReader(rc, maxPage+1))
+		if data.Len() > maxPage {
+			return nil, fmt.Errorf("archive page too large")
+		}
+		return data.Bytes(), err
+	}
 	return io.ReadAll(rc)
 }
 

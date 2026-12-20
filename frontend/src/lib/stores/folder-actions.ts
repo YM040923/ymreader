@@ -17,10 +17,6 @@ export function setViewMode(mode: ViewMode) {
   if (mode === "folder" && !state.folderTree && !state.folderTreeLoading) {
     loadFolderTree();
   }
-  if (mode === "group" && state.scraperGroups.length === 0 && !state.scraperGroupsLoading) {
-    // 延迟导入避免循环依赖
-    import("./group-scraper-actions").then(m => m.loadScraperGroups());
-  }
   notify();
 }
 
@@ -60,7 +56,6 @@ export async function startFolderScrape(folderPath: string, scope: "missing" | "
   state.folderScrapeProgress = null;
   state.folderScrapeDone = null;
   state.completedItems = [];
-  state.showResults = true;
   notify();
 
   const abort = new AbortController();

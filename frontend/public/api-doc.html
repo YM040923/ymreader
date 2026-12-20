@@ -506,9 +506,9 @@
         <a href="#endpoints-export" class="nav-group" data-group="export" data-en="Export" data-zh="导出">Export</a>
         <a href="#endpoints-logs" class="nav-group" data-group="logs" data-en="Logs" data-zh="日志">Logs</a>
         <a href="#endpoints-sync" class="nav-group" data-group="sync" data-en="Sync" data-zh="同步">Sync</a>
-        <a href="#endpoints-scan-rules" class="nav-group" data-group="scan-rules" data-en="Scan Rules" data-zh="扫描规则">Scan Rules</a>
+        <a href="#endpoints-scan-rules" class="nav-group" data-group="scan-rules" data-en="Scan Rules &amp; Exclusions" data-zh="扫描规则与排除">Scan Rules &amp; Exclusions</a>
         <a href="#endpoints-thumbnails" class="nav-group" data-group="thumbnails" data-en="Thumbnails" data-zh="缩略图">Thumbnails</a>
-        <a href="#endpoints-groups" class="nav-group" data-group="groups" data-en="Groups" data-zh="分组">Groups</a>
+        <a href="#endpoints-works" class="nav-group" data-group="works" data-en="Works" data-zh="统一作品">Works</a>
         <a href="#endpoints-metadata" class="nav-group" data-group="metadata" data-en="Metadata" data-zh="元数据">Metadata</a>
         <a href="#endpoints-ai" class="nav-group" data-group="ai" data-en="AI" data-zh="AI">AI</a>
         <a href="#endpoints-opds" class="nav-group" data-group="opds" data-en="OPDS" data-zh="OPDS">OPDS</a>
@@ -527,7 +527,7 @@
         <div class="value" id="total-endpoints">-</div>
       </div>
       <div class="stat-item">
-        <div class="label"><span data-en="Groups" data-zh="分组数">Groups</span></div>
+        <div class="label"><span data-en="Works" data-zh="作品数">Works</span></div>
         <div class="value">26</div>
       </div>
     </div>
@@ -995,11 +995,11 @@
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="GET /api/catalog/items collection picker logical catalog series comics pagination 合集选择 逻辑作品 分页" id="get-api-catalog-items">
+<div class="endpoint auth-required" data-search="GET /api/catalog/items compatibility logical catalog series comics pagination" id="get-api-catalog-items">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/catalog/items</span>
-    <span class="summary"><span data-en="List logical items for collection pickers" data-zh="获取合集选择器的逻辑作品列表">List logical items for collection pickers</span></span>
+    <span class="summary"><span data-en="List compatibility logical catalog items" data-zh="获取兼容逻辑作品列表">List compatibility logical catalog items</span></span>
   </div>
   <div class="endpoint-body">
     <p class="description"><span data-en="Builds a logical catalog in the database and paginates it before returning data. A directory series with at least two valid comic members is one kind=series item; its members are not repeated as standalone comics. Novels and comics outside a valid series use kind=comic. Results are restricted to libraries visible to the current user." data-zh="在数据库中生成逻辑作品后再分页。至少有两个有效漫画成员的目录作品返回一条 kind=series 记录，其成员不再重复作为散本返回；小说及未进入有效目录作品的漫画返回 kind=comic。结果始终限制在当前用户可查看的书库内。">Builds a logical catalog in the database and paginates it before returning data. A directory series with at least two valid comic members is one kind=series item; its members are not repeated as standalone comics. Novels and comics outside a valid series use kind=comic. Results are restricted to libraries visible to the current user.</span></p>
@@ -1031,7 +1031,7 @@
   &quot;total&quot;: 1,
   &quot;totalPages&quot;: 1
 }</code></pre>
-    <p class="description"><span data-en="IDs are real entity IDs. Submit kind=comic IDs as comicIds and kind=series IDs as seriesIds; do not add or parse a synthetic prefix." data-zh="id 是对应实体的真实 ID。创建合集时，将 kind=comic 的 ID 放入 comicIds，将 kind=series 的 ID 放入 seriesIds；不要添加或解析虚拟前缀。">IDs are real entity IDs. Submit kind=comic IDs as comicIds and kind=series IDs as seriesIds; do not add or parse a synthetic prefix.</span></p>
+    <p class="description"><span data-en="IDs are real entity IDs. Do not add or parse a synthetic prefix. New clients should prefer /api/works." data-zh="id 是对应实体的真实 ID，不要添加或解析虚拟前缀；新客户端应优先使用 /api/works。">IDs are real entity IDs. Do not add or parse a synthetic prefix. New clients should prefer /api/works.</span></p>
     <div class="badges"><span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span></div>
   </div>
 </div>
@@ -1898,29 +1898,47 @@
   </div>
 </div>
 
-<div class="endpoint public-endpoint" data-search="GET /api/comics/:id/page/:pageIndex Get a single page image" id="get-api-comics-id-page-pageindex">
+<div class="endpoint auth-required" data-search="GET /api/comics/:id/page/:pageIndex Get a single page image 获取单个页面图片 ETag 304 Range 206 cache 缓存" id="get-api-comics-id-page-pageindex">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/comics/:id/page/:pageIndex</span>
     <span class="summary"><span data-en="Get a single page image" data-zh="获取单个页面图片">Get a single page image</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Returns binary image data for a specific page. Supports ETag and 304 Not Modified responses for caching." data-zh="返回特定页面的二进制图片数据。支持ETag和304 Not Modified缓存响应。">Returns binary image data for a specific page. Supports ETag and 304 Not Modified responses for caching.</span></p>
+    <p class="description"><span data-en="Serves the original page image directly from a cached file after authentication and access checks. The cache uses a page index and atomic writes; source path, size and nanosecond modification time determine its version. Replacing the source invalidates the old version." data-zh="认证及权限校验后，直接从缓存文件响应页面原图。缓存使用页面索引和原子写入，按源文件路径、大小及纳秒修改时间区分版本；替换源文件后旧版本失效。">Serves the original page image directly from a cached file after authentication and access checks. The cache uses a page index and atomic writes; source path, size and nanosecond modification time determine its version. Replacing the source invalidates the old version.</span></p>
 
     <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
     <table class="params-table">
       <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
       <tbody>
-        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
-        <tr><td>pageIndex</td><td>int</td><td>Yes</td><td>0-based page index</td></tr>
+        <tr><td>id</td><td>string</td><td><span data-en="Yes" data-zh="是">Yes</span></td><td><span data-en="Comic ID" data-zh="漫画 ID">Comic ID</span></td></tr>
+        <tr><td>pageIndex</td><td>integer</td><td><span data-en="Yes" data-zh="是">Yes</span></td><td><span data-en="0-based page index" data-zh="页面索引，从 0 开始">0-based page index</span></td></tr>
       </tbody>
     </table>
 
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <p class="description"><span data-en="Binary image data with ETag/304 support" data-zh="支持ETag/304的二进制图片数据">Binary image data with ETag/304 support</span></p>
+    <h4><span data-en="Request Headers" data-zh="请求头">Request Headers</span></h4>
+    <table class="params-table">
+      <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
+      <tbody>
+        <tr><td>If-None-Match</td><td>string</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="Previously returned ETag; a match returns 304 without an image body." data-zh="上次响应的 ETag；匹配时返回 304，不传输图片正文。">Previously returned ETag; a match returns 304 without an image body.</span></td></tr>
+        <tr><td>If-Modified-Since</td><td>HTTP date</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="Conditional request using Last-Modified. If-None-Match takes precedence." data-zh="使用 Last-Modified 发起条件请求，If-None-Match 优先。">Conditional request using Last-Modified. If-None-Match takes precedence.</span></td></tr>
+        <tr><td>Range</td><td>string</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="Optional byte range, for example bytes=0-1023." data-zh="可选字节范围，例如 bytes=0-1023。">Optional byte range, for example bytes=0-1023.</span></td></tr>
+      </tbody>
+    </table>
+
+    <h4><span data-en="Response Headers" data-zh="响应头">Response Headers</span></h4>
+    <pre class="code-block"><code>Content-Type: image/png
+Cache-Control: private, no-cache
+ETag: W/&quot;metadata-version&quot;
+Last-Modified: Thu, 08 Oct 2026 12:00:00 GMT
+Accept-Ranges: bytes</code></pre>
+    <p class="description"><span data-en="Content-Type follows the image format. ETag uses file metadata, avoiding a full image read and MD5 hash on a cache hit. Clients may store the response privately and must revalidate before reuse." data-zh="Content-Type 按图片格式返回。ETag 根据文件元数据生成，缓存命中时无需读取整张图片并计算 MD5。客户端可私有缓存，但再次使用前必须重新验证。">Content-Type follows the image format. ETag uses file metadata, avoiding a full image read and MD5 hash on a cache hit. Clients may store the response privately and must revalidate before reuse.</span></p>
+
+    <h4><span data-en="Responses" data-zh="响应状态">Responses</span></h4>
+    <p class="description"><span data-en="200: full binary image; 206: requested byte range; 304: unchanged, no body; 416: unsatisfiable range. Authentication and access checks also apply to cached pages and conditional requests." data-zh="200：完整图片；206：指定字节范围；304：内容未变，无正文；416：字节范围无法满足。缓存页面及条件请求同样执行认证和权限检查。">200: full binary image; 206: requested byte range; 304: unchanged, no body; 416: unsatisfiable range. Authentication and access checks also apply to cached pages and conditional requests.</span></p>
 
     <div class="badges">
-      <span class="badge badge-public"><span data-en="Public" data-zh="公开">Public</span></span>
+      <span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span>
     </div>
   </div>
 </div>
@@ -2106,37 +2124,57 @@
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup Warm up comic page cache" id="post-api-comics-id-warmup">
+<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup Warm up pages and renew reading session 预热页面并续期阅读会话 sessionId heartbeat 120 TTL 超时 心跳" id="post-api-comics-id-warmup">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
     <span class="path">/api/comics/:id/warmup</span>
-    <span class="summary"><span data-en="Warm up comic page cache" data-zh="预热漫画页面缓存">Warm up comic page cache</span></span>
+    <span class="summary"><span data-en="Warm up pages and renew reading session" data-zh="预热页面并续期阅读会话">Warm up pages and renew reading session</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description">Pre-generates cached page images starting from <code>startPage</code>. The <code>count</code> parameter has a max of 30 and defaults to 10.</p>
+    <p class="description"><span data-en="Pre-generates page images and renews a reading session. Overlapping requests share work. RAR/7z pages are extracted in batches; background extraction concurrency is bounded to leave capacity for foreground reading." data-zh="预热页面图片并续期阅读会话。重叠请求合并处理，RAR/7z 使用批量解压；后台解压并发受限，为当前阅读保留处理容量。">Pre-generates page images and renews a reading session. Overlapping requests share work. RAR/7z pages are extracted in batches; background extraction concurrency is bounded to leave capacity for foreground reading.</span></p>
 
     <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
     <table class="params-table">
       <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
       <tbody>
-        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
+        <tr><td>id</td><td>string</td><td><span data-en="Yes" data-zh="是">Yes</span></td><td><span data-en="Comic ID; requires canView on its library." data-zh="漫画 ID；要求所属书库的 canView 权限。">Comic ID; requires canView on its library.</span></td></tr>
       </tbody>
     </table>
 
     <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
+    <table class="params-table">
+      <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
+      <tbody>
+        <tr><td>sessionId</td><td>string</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="Use a new ID for each reading session (max 128 bytes). Omitted or empty IDs use a legacy session scoped to the user and comic." data-zh="每次进入阅读生成新的会话 ID，最多 128 字节；省略或为空时使用按用户和漫画隔离的兼容会话。">Use a new ID for each reading session (max 128 bytes). Omitted or empty IDs use a legacy session scoped to the user and comic.</span></td></tr>
+        <tr><td>startPage</td><td>integer</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="0-based starting page, default 0; must be non-negative." data-zh="预热起始页，从 0 开始，默认 0，不能为负数。">0-based starting page, default 0; must be non-negative.</span></td></tr>
+        <tr><td>count</td><td>integer</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="Default 8 when omitted or 0; values above 30 are capped at 30. Use -1 for a heartbeat without extraction. Other negative values are invalid." data-zh="省略或为 0 时默认 8 页；超过 30 时限制为 30 页。-1 表示仅续期，不解压；其他负数无效。">Default 8 when omitted or 0; values above 30 are capped at 30. Use -1 for a heartbeat without extraction. Other negative values are invalid.</span></td></tr>
+      </tbody>
+    </table>
     <pre class="code-block"><code>{
-  "startPage": 0,
-  "count": 10
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: 8
+}</code></pre>
+
+    <h4><span data-en="Heartbeat and expiry" data-zh="心跳与超时回收">Heartbeat and expiry</span></h4>
+    <p class="description"><span data-en="Renew every 30 seconds while reading. The lease expires 120 seconds after the last renewal and no longer pauses background scanning. Repeated warmups renew the same lease instead of incrementing a global lock. Sessions are isolated by user, comic and sessionId. On exit or backgrounding, call warmup-done; resume with a new ID." data-zh="阅读期间每 30 秒续期。最后一次续期满 120 秒后会话自动失效，不再阻止后台扫描。重复预热只续期同一会话，不会累加全局锁。会话按用户、漫画及 sessionId 隔离；退出或进入后台时调用 warmup-done，恢复阅读使用新的 ID。">Renew every 30 seconds while reading. The lease expires 120 seconds after the last renewal and no longer pauses background scanning. Repeated warmups renew the same lease instead of incrementing a global lock. Sessions are isolated by user, comic and sessionId. On exit or backgrounding, call warmup-done; resume with a new ID.</span></p>
+    <pre class="code-block"><code>{
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: -1
 }</code></pre>
 
     <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{
-  "success": true,
-  "comicId": "string",
-  "startPage": 0,
-  "count": 10,
-  "message": "string"
+  &quot;success&quot;: true,
+  &quot;comicId&quot;: &quot;comic-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: 8,
+  &quot;sessionActive&quot;: true,
+  &quot;sessionTtlSeconds&quot;: 120,
+  &quot;message&quot;: &quot;Warmup started in background&quot;
 }</code></pre>
+    <p class="description"><span data-en="sessionActive is false if the session has already ended and its end marker has not yet expired; no warmup is queued in that case. Invalid JSON, a negative startPage, count below -1, or an oversized sessionId returns 400." data-zh="已结束会话的结束标记尚未回收时，sessionActive 为 false，此时不会排入预热任务。JSON 无效、startPage 为负数、count 小于 -1 或 sessionId 超长时返回 400。">sessionActive is false if the session has already ended and its end marker has not yet expired; no warmup is queued in that case. Invalid JSON, a negative startPage, count below -1, or an oversized sessionId returns 400.</span></p>
 
     <div class="badges">
       <span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span>
@@ -2144,26 +2182,37 @@
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup-done Mark warmup as complete" id="post-api-comics-id-warmup-done">
+<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup-done End reading session 结束阅读会话 sessionId release 释放 心跳" id="post-api-comics-id-warmup-done">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
     <span class="path">/api/comics/:id/warmup-done</span>
-    <span class="summary"><span data-en="Mark warmup as complete" data-zh="标记预热完成">Mark warmup as complete</span></span>
+    <span class="summary"><span data-en="End reading session" data-zh="结束阅读会话">End reading session</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Signals that the warmup process for the comic has finished." data-zh="通知漫画预热过程已完成。">Signals that the warmup process for the comic has finished.</span></p>
+    <p class="description"><span data-en="Ends the current user&#x27;s reading session for this comic. Call when leaving the reader or entering the background. Repeated calls are safe and do not release other reading sessions. Late heartbeats for the same ID are ignored while its end marker is retained (120 seconds). Use a fresh ID when resuming." data-zh="结束当前用户在这本漫画上的阅读会话，应在退出阅读或进入后台时调用。重复调用安全，不会释放其他会话。结束标记保留 120 秒，期间同一 ID 的迟到心跳会被忽略；恢复阅读时使用新的 ID。">Ends the current user&#x27;s reading session for this comic. Call when leaving the reader or entering the background. Repeated calls are safe and do not release other reading sessions. Late heartbeats for the same ID are ignored while its end marker is retained (120 seconds). Use a fresh ID when resuming.</span></p>
 
     <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
     <table class="params-table">
       <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
       <tbody>
-        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
+        <tr><td>id</td><td>string</td><td><span data-en="Yes" data-zh="是">Yes</span></td><td><span data-en="Comic ID; requires canView on its library." data-zh="漫画 ID；要求所属书库的 canView 权限。">Comic ID; requires canView on its library.</span></td></tr>
       </tbody>
     </table>
 
+    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
+    <table class="params-table">
+      <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
+      <tbody>
+        <tr><td>sessionId</td><td>string</td><td><span data-en="No" data-zh="否">No</span></td><td><span data-en="The same ID used for warmup (max 128 bytes). Omit only to end the legacy user/comic session." data-zh="与 warmup 使用同一 ID，最多 128 字节；省略时只结束当前用户和漫画的兼容会话。">The same ID used for warmup (max 128 bytes). Omit only to end the legacy user/comic session.</span></td></tr>
+      </tbody>
+    </table>
+    <pre class="code-block"><code>{
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;
+}</code></pre>
+
     <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{
-  "success": true
+  &quot;success&quot;: true
 }</code></pre>
 
     <div class="badges">
@@ -3363,7 +3412,7 @@
     <span class="summary"><span data-en="Reconcile ownership" data-zh="修复书库归属">Reconcile ownership</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Merge duplicate database rows transactionally and move records to the deepest matching library. Reading state, sessions, tags, categories, groups, metadata logs, and cached covers are preserved. Source files are untouched." data-zh="在事务中合并重复记录并归入匹配最深的书库。保留阅读状态、阅读会话、标签、分类、分组、元数据日志和缓存封面，不修改源文件。">Merge duplicate database rows transactionally and move records to the deepest matching library. Reading state, sessions, tags, categories, groups, metadata logs, and cached covers are preserved. Source files are untouched.</span></p>
+    <p class="description"><span data-en="Merge duplicate database rows transactionally and move records to the deepest matching library. Reading state, sessions, tags, categories, metadata logs, and cached covers are preserved. Source files are untouched." data-zh="在事务中合并重复记录并归入匹配最深的书库。保留阅读状态、阅读会话、标签、分类、元数据日志和缓存封面，不修改源文件。">Merge duplicate database rows transactionally and move records to the deepest matching library. Reading state, sessions, tags, categories, metadata logs, and cached covers are preserved. Source files are untouched.</span></p>
     <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
     <pre class="code-block"><code>{
   "confirm": true,
@@ -4065,7 +4114,7 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
     </div>
 
     <div id="endpoints-scan-rules" class="endpoint-group">
-    <h2 class="group-title"><span data-en="19. Scan Rules" data-zh="19. 扫描规则">19. Scan Rules</span> <span class="group-badge"><span data-en="7 endpoints" data-zh="7 个接口">7 endpoints</span></span></h2>
+    <h2 class="group-title"><span data-en="19. Scan Rules &amp; Exclusions" data-zh="19. 扫描规则与排除">19. Scan Rules &amp; Exclusions</span> <span class="group-badge"><span data-en="11 endpoints" data-zh="11 个接口">11 endpoints</span></span></h2>
 <div class="endpoint admin-only" data-search="GET /api/scan-rules List all scan rules configuration and running status" id="get-api-scan-rules">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
@@ -4245,6 +4294,76 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
     </div>
   </div>
 </div>
+
+<div class="endpoint admin-only" data-search="GET /api/scan-exclusions Get scanner exclusion pattern" id="get-api-scan-exclusions">
+  <div class="endpoint-header">
+    <span class="method method-GET">GET</span>
+    <span class="path">/api/scan-exclusions</span>
+    <span class="summary"><span data-en="Get scanner exclusion pattern" data-zh="获取扫描入库排除规则">Get scanner exclusion pattern</span></span>
+  </div>
+  <div class="endpoint-body">
+    <p class="description"><span data-en="Returns the regex applied to library-relative paths before files enter the catalog. Independent from post-import scan rules." data-zh="返回入库前用于匹配书库相对路径的正则；独立于入库后的自动化规则。">Returns the regex applied to library-relative paths before files enter the catalog. Independent from post-import scan rules.</span></p>
+    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
+    <pre class="code-block"><code>{ "excludePathRegex": "..." }</code></pre>
+    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
+  </div>
+</div>
+
+<div class="endpoint admin-only" data-search="PUT /api/scan-exclusions Save scanner exclusion pattern" id="put-api-scan-exclusions">
+  <div class="endpoint-header">
+    <span class="method method-PUT">PUT</span>
+    <span class="path">/api/scan-exclusions</span>
+    <span class="summary"><span data-en="Save scanner exclusion pattern" data-zh="保存扫描入库排除规则">Save scanner exclusion pattern</span></span>
+  </div>
+  <div class="endpoint-body">
+    <p class="description"><span data-en="Validates and saves a Go regular expression. A matching directory and its descendants are skipped by periodic, forced and single-library scans. Existing catalog records are retained. Empty pattern disables exclusion. Invalid regex returns 400." data-zh="校验并保存 Go 正则表达式。定时、立即和单书库扫描会跳过匹配目录及其子内容；已有书库记录保留。空字符串表示关闭排除。无效正则返回 400。">Validates and saves a Go regular expression. A matching directory and its descendants are skipped by periodic, forced and single-library scans. Existing catalog records are retained. Empty pattern disables exclusion. Invalid regex returns 400.</span></p>
+    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
+    <pre class="code-block"><code>{ "excludePathRegex": "(?i)(^|/)(\\.[^/]*|thumbs?)(/|$)" }</code></pre>
+    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
+    <pre class="code-block"><code>{ "excludePathRegex": "..." }</code></pre>
+    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
+  </div>
+</div>
+
+<div class="endpoint admin-only" data-search="POST /api/scan-exclusions/preview Preview scanner exclusion matches" id="post-api-scan-exclusions-preview">
+  <div class="endpoint-header">
+    <span class="method method-POST">POST</span>
+    <span class="path">/api/scan-exclusions/preview</span>
+    <span class="summary"><span data-en="Preview scanner exclusion matches" data-zh="预览扫描排除匹配项">Preview scanner exclusion matches</span></span>
+  </div>
+  <div class="endpoint-body">
+    <p class="description"><span data-en="Previews an unsaved or saved regex. Counts existing catalog records and matching disk entries; a matching directory counts once. Sample arrays contain up to 50 entries. Unavailable roots are reported separately." data-zh="预览已保存或未保存的正则，分别统计已入库记录和磁盘匹配路径；匹配目录按一项计算。样例各最多 50 项，不可访问的根目录单独列出。">Previews an unsaved or saved regex. Counts existing catalog records and matching disk entries; a matching directory counts once. Sample arrays contain up to 50 entries. Unavailable roots are reported separately.</span></p>
+    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
+    <pre class="code-block"><code>{ "excludePathRegex": "(?i)thumbs?" }</code></pre>
+    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
+    <pre class="code-block"><code>{
+  "pattern": "(?i)thumbs?",
+  "existingCount": 1,
+  "existingSamples": [{ "libraryId": "lib_1", "libraryName": "漫画", "relativePath": "thumbs/a.cbz", "title": "a" }],
+  "diskMatchCount": 1,
+  "diskSamples": [{ "libraryId": "lib_1", "libraryName": "漫画", "relativePath": "thumbs", "kind": "directory" }],
+  "unavailableRoots": [],
+  "matchHash": "sha256-hex"
+}</code></pre>
+    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
+  </div>
+</div>
+
+<div class="endpoint admin-only" data-search="POST /api/scan-exclusions/cleanup Remove already-indexed exclusion matches" id="post-api-scan-exclusions-cleanup">
+  <div class="endpoint-header">
+    <span class="method method-POST">POST</span>
+    <span class="path">/api/scan-exclusions/cleanup</span>
+    <span class="summary"><span data-en="Remove already-indexed exclusion matches" data-zh="移出已入库的匹配作品">Remove already-indexed exclusion matches</span></span>
+  </div>
+  <div class="endpoint-body">
+    <p class="description"><span data-en="Requires the matchHash from a preview of the currently saved regex and explicit confirmation. Removes matching catalog records, metadata relations and reading history, but leaves disk files untouched. Returns 409 if the match set changed or a scan is running." data-zh="须提供当前已保存规则的预览 matchHash 并明确确认。会删除匹配作品的书库记录、元数据关联及阅读记录，但保留磁盘文件。匹配集变化或扫描进行中返回 409。">Requires the matchHash from a preview of the currently saved regex and explicit confirmation. Removes matching catalog records, metadata relations and reading history, but leaves disk files untouched. Returns 409 if the match set changed or a scan is running.</span></p>
+    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
+    <pre class="code-block"><code>{ "matchHash": "sha256-hex", "confirm": true }</code></pre>
+    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
+    <pre class="code-block"><code>{ "removed": 1 }</code></pre>
+    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
+  </div>
+</div>
     </div>
 
     <div id="endpoints-thumbnails" class="endpoint-group">
@@ -4286,789 +4405,21 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
 </div>
     </div>
 
-    <div id="endpoints-groups" class="endpoint-group">
-    <h2 class="group-title"><span data-en="21. Groups" data-zh="21. 分组">21. Groups</span> <span class="group-badge"><span data-en="37 endpoints" data-zh="37 个接口">37 endpoints</span></span></h2>
-<div class="endpoint auth-required" data-search="GET /api/groups List groups" id="get-api-groups">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups</span>
-    <span class="summary"><span data-en="List groups" data-zh="列出分组">List groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Returns groups filtered by content type, category, tags, favorites, or library. Directory-series members participate in filters and comicCount. Non-admin users are limited to accessible libraries." data-zh="返回可按内容类型、分类、标签、收藏或书库筛选的合集。目录作品成员参与筛选与 comicCount 统计；普通用户仅能看到可访问书库中的内容。">Returns groups filtered by content type, category, tags, favorites, or library. Directory-series members participate in filters and comicCount. Non-admin users are limited to accessible libraries.</span></p>
-    <h4><span data-en="Query Parameters" data-zh="查询参数">Query Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>contentType</td><td>string</td><td>No</td><td>"comic" or "novel"</td></tr>
-      <tr><td>category</td><td>string</td><td>No</td><td>Category slug</td></tr>
-      <tr><td>tags</td><td>string</td><td>No</td><td>Comma-separated tag names</td></tr>
-      <tr><td>favoritesOnly</td><td>string</td><td>No</td><td>"true" to filter</td></tr>
-      <tr><td>libraryIds</td><td>string</td><td>No</td><td>Comma-separated library IDs. For non-admin users, intersected with accessible libraries.</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"groups": [GroupObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span></div>
-  </div>
+    <div id="endpoints-works" class="endpoint-group">
+    <h2 class="group-title"><span data-en="Works" data-zh="统一作品">Works</span> <span class="group-badge"><span data-en="3 endpoints" data-zh="3 endpoints">3 endpoints</span></span></h2>
+<div class="endpoint auth-required" data-search="GET /api/works List unified works" id="get-api-works">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works</span><span class="summary">List unified works</span></div>
+  <div class="endpoint-body"><p class="description"><span data-en="Returns one card per manga Work after unifying folders, archives, internal chapters, PDFs, and mixed layouts." data-zh="按 Work 聚合后的漫画作品列表，一部作品只返回一条记录。">Returns one card per manga Work after unifying folders, archives, internal chapters, PDFs, and mixed layouts.</span></p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint auth-required" data-search="GET /api/groups/comic-map Get comic-to-group mapping" id="get-api-groups-comic-map">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/comic-map</span>
-    <span class="summary"><span data-en="Get comic-to-group mapping" data-zh="获取漫画到分组的映射">Get comic-to-group mapping</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Returns a map of comic IDs to their parent group IDs." data-zh="返回漫画ID到其父分组ID的映射。">Returns a map of comic IDs to their parent group IDs.</span></p>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"map": {"comicId": groupId, ...}}</code></pre>
-    <div class="badges"><span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span></div>
-  </div>
+<div class="endpoint auth-required" data-search="GET /api/works/:id Get unified work detail" id="get-api-works-id">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works/:id</span><span class="summary">Get unified work detail</span></div>
+  <div class="endpoint-body"><p class="description"><span data-en="Returns Work metadata and naturally ordered volume, chapter, and internal-archive Units." data-zh="返回 Work 详情及自然排序的卷、话和内部章节。">Returns Work metadata and naturally ordered volume, chapter, and internal-archive Units.</span></p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint auth-required" data-search="GET /api/groups/:id Get group detail" id="get-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary"><span data-en="Get group detail" data-zh="获取分组详情">Get group detail</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Returns direct comics in comics and directory works in seriesList. Each seriesList item includes its visible member comics. Non-admin responses are restricted to accessible libraries; requests with no visible members return 403." data-zh="返回合集详情：散本位于 comics，目录作品位于 seriesList，每个目录作品包含当前用户可见的成员作品。普通用户按可访问书库过滤；没有任何可见阅读单元时返回 403。">Returns direct comics in comics and directory works in seriesList. Each seriesList item includes its visible member comics. Non-admin responses are restricted to accessible libraries; requests with no visible members return 403.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Query Parameters" data-zh="查询参数">Query Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>contentType</td><td>string</td><td>No</td><td>"comic" or "novel"</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{
-  "id": 1,
-  "name": "Group name",
-  "comicCount": 3,
-  "seriesList": [{
-    "id": "ser_xxx",
-    "title": "Directory work",
-    "rootRelativePath": "Directory work",
-    "coverComicId": "comic_001",
-    "coverUrl": "/api/comics/comic_001/thumbnail",
-    "sortIndex": 0,
-    "comics": [GroupComicItem]
-  }],
-  "comics": [GroupComicItem]
-}</code></pre>
-    <p class="description"><span data-en="comicCount is the number of distinct visible reading units across direct comics and directory works. An inaccessible group returns 403; a missing group returns 404 to administrators." data-zh="comicCount 是散本与目录作品中当前用户可见阅读单元去重后的总数。无权访问合集时返回 403；管理员请求不存在的合集时返回 404。">comicCount is the number of distinct visible reading units across direct comics and directory works. An inaccessible group returns 403; a missing group returns 404 to administrators.</span></p>
-    <div class="badges"><span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span></div>
-  </div>
+<div class="endpoint auth-required" data-search="GET /api/works/:id/units List work units" id="get-api-works-id-units">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works/:id/units</span><span class="summary">List work units</span></div>
+  <div class="endpoint-body"><p class="description"><span data-en="Returns the Work directory. Every Unit identifies its physical comic plus startPage and pageCount window." data-zh="返回 Work 的 Unit 目录；每个 Unit 包含物理漫画 ID、起始页和页数。">Returns the Work directory. Every Unit identifies its physical comic plus startPage and pageCount window.</span></p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups Create group" id="post-api-groups">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups</span>
-    <span class="summary"><span data-en="Create group" data-zh="创建分组">Create group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Atomically creates a group with optional direct comic IDs and directory-series IDs. Invalid memberships roll back the entire creation." data-zh="以事务方式创建合集，可同时传入散本 ID 和目录作品 ID；任何无效关联都会回滚整个创建过程。">Atomically creates a group with optional direct comic IDs and directory-series IDs. Invalid memberships roll back the entire creation.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "name": "string (required)",
-  "comicIds": ["string"],
-  "seriesIds": ["string"]
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "id": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id Update group" id="put-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary"><span data-en="Update group" data-zh="更新分组">Update group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Updates group name, cover URL, author, description, tags, year, publisher, language, genre, and status." data-zh="更新分组名称、封面URL、作者、描述、标签、年份、出版社、语言、类型和状态。">Updates group name, cover URL, author, description, tags, year, publisher, language, genre, and status.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "name": "string",
-  "coverUrl": "string",
-  "author": "string",
-  "description": "string",
-  "tags": "string",
-  "year": 2024,
-  "publisher": "string",
-  "language": "string",
-  "genre": "string",
-  "status": "string"
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="DELETE /api/groups/:id Delete group" id="delete-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-DELETE">DELETE</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary"><span data-en="Delete group" data-zh="删除分组">Delete group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Deletes a group by ID." data-zh="根据ID删除分组。">Deletes a group by ID.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/comics Add comics to group" id="post-api-groups-id-comics">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/comics</span>
-    <span class="summary"><span data-en="Add comics to group" data-zh="添加漫画到分组">Add comics to group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Adds one or more comics to a group." data-zh="将一个或多个漫画添加到分组。">Adds one or more comics to a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"comicIds": ["string"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="DELETE /api/groups/:id/comics/:comicId Remove comic from group" id="delete-api-groups-id-comics-comicid">
-  <div class="endpoint-header">
-    <span class="method method-DELETE">DELETE</span>
-    <span class="path">/api/groups/:id/comics/:comicId</span>
-    <span class="summary"><span data-en="Remove comic from group" data-zh="从分组移除漫画">Remove comic from group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Removes a specific comic from a group." data-zh="从分组中移除特定漫画。">Removes a specific comic from a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-      <tr><td>comicId</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/series Add directory series to group" id="post-api-groups-id-series">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/series</span>
-    <span class="summary"><span data-en="Add directory works to group" data-zh="添加目录作品到合集">Add directory works to group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Adds one or more directory-series relationships to a group." data-zh="将一个或多个目录作品关联到合集。">Adds one or more directory-series relationships to a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"seriesIds": ["ser_xxx"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="DELETE /api/groups/:id/series/:seriesId Remove directory series from group" id="delete-api-groups-id-series-seriesid">
-  <div class="endpoint-header">
-    <span class="method method-DELETE">DELETE</span>
-    <span class="path">/api/groups/:id/series/:seriesId</span>
-    <span class="summary"><span data-en="Remove directory work from group" data-zh="从合集移除目录作品">Remove directory work from group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Removes a directory-series relationship. If the group has no direct comics or directory works afterward, the empty group is deleted." data-zh="移除指定目录作品关联；如果移除后合集既无散本也无目录作品，空合集将被删除。">Removes a directory-series relationship. If the group has no direct comics or directory works afterward, the empty group is deleted.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-      <tr><td>seriesId</td><td>string</td><td>Yes</td><td>Directory series ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/series/reorder Reorder directory works in group" id="put-api-groups-id-series-reorder">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/series/reorder</span>
-    <span class="summary"><span data-en="Reorder directory works in group" data-zh="重新排序合集中的目录作品">Reorder directory works in group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Sets the display order of directory works. The request must contain every directory work currently in the group, without duplicates or foreign IDs." data-zh="设置合集内目录作品的显示顺序。请求必须完整包含合集当前的全部目录作品，不能重复或包含其他合集的 ID。">Sets the display order of directory works. The request must contain every directory work currently in the group, without duplicates or foreign IDs.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"seriesIds": ["ser_first", "ser_second"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <p class="description"><span data-en="Returns 400 when the list is incomplete, duplicated, or contains an ID outside the group. The stored order remains unchanged." data-zh="列表缺失、重复或包含非本合集 ID 时返回 400，数据库中的原顺序保持不变。">Returns 400 when the list is incomplete, duplicated, or contains an ID outside the group. The stored order remains unchanged.</span></p>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/reorder Reorder comics in group" id="put-api-groups-id-reorder">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/reorder</span>
-    <span class="summary"><span data-en="Reorder comics in group" data-zh="重新排序分组中的漫画">Reorder comics in group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Sets the display order of comics within a group." data-zh="设置分组内漫画的显示顺序。">Sets the display order of comics within a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"comicIds": ["string"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/metadata Update group metadata" id="put-api-groups-id-metadata">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/metadata</span>
-    <span class="summary"><span data-en="Update group metadata" data-zh="更新分组元数据">Update group metadata</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Updates group metadata fields. All fields are optional pointers." data-zh="更新分组元数据字段。所有字段为可选指针。">Updates group metadata fields. All fields are optional pointers.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "name": "string",
-  "coverUrl": "string",
-  "author": "string",
-  "description": "string",
-  "tags": "string",
-  "year": 2024,
-  "publisher": "string",
-  "language": "string",
-  "genre": "string",
-  "status": "string"
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/inherit-metadata Inherit group metadata from a directory series or direct item" id="post-api-groups-id-inherit-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/inherit-metadata</span>
-    <span class="summary"><span data-en="Inherit group metadata" data-zh="继承合集元数据">Inherit group metadata</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="For a group containing only one directory series, fills empty group fields, rating, and tags from that series while preserving the group name and existing values. Otherwise inherits from the first direct item. Groups without a direct item and with a directory-series count other than one return 400." data-zh="合集仅包含一个目录作品且没有直属阅读单元时，用目录作品填充合集的空白字段、评分和标签，并保留合集名称及已有值；其他包含直属阅读单元的合集从首个直属阅读单元继承。没有直属阅读单元且目录作品数量不为 1 时返回 400。">For a group containing only one directory series, fills empty group fields, rating, and tags from that series while preserving the group name and existing values. Otherwise inherits from the first direct item. Groups without a direct item and with a directory-series count other than one return 400.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{
-  "success": true,
-  "inheritance": {
-    "sourceType": "series",
-    "sourceId": "ser_xxx",
-    "updatedFields": ["author", "description"],
-    "tagsCopied": 2
-  }
-}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/preview-inherit Preview metadata inheritance" id="post-api-groups-id-preview-inherit">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/preview-inherit</span>
-    <span class="summary"><span data-en="Preview metadata inheritance" data-zh="预览元数据继承">Preview metadata inheritance</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Previews what metadata would be inherited from the first volume without applying changes." data-zh="预览将从第一卷继承的元数据，不实际应用更改。">Previews what metadata would be inherited from the first volume without applying changes.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>Preview inherit result object</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/inherit-to-volumes Push group metadata to volumes" id="post-api-groups-id-inherit-to-volumes">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/inherit-to-volumes</span>
-    <span class="summary"><span data-en="Push group metadata to volumes" data-zh="推送分组元数据到各卷">Push group metadata to volumes</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Pushes group-level metadata down to all volumes in the group." data-zh="将分组级别的元数据推送到分组中的所有卷。">Pushes group-level metadata down to all volumes in the group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="GET /api/groups/:id/tags Get group tags" id="get-api-groups-id-tags">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id/tags</span>
-    <span class="summary"><span data-en="Get group tags" data-zh="获取分组标签">Get group tags</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Returns the tags assigned to a group." data-zh="返回分配给分组的标签。">Returns the tags assigned to a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"tags": [TagObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/tags Update group tags" id="put-api-groups-id-tags">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/tags</span>
-    <span class="summary"><span data-en="Update group tags" data-zh="更新分组标签">Update group tags</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Sets the tags for a group." data-zh="设置分组的标签。">Sets the tags for a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"tags": ["string"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/sync-tags Sync tags to volumes" id="post-api-groups-id-sync-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/sync-tags</span>
-    <span class="summary"><span data-en="Sync tags to volumes" data-zh="同步标签到各卷">Sync tags to volumes</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Synchronizes group tags to all volumes in the group." data-zh="将分组标签同步到分组中的所有卷。">Synchronizes group tags to all volumes in the group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0, "tagsAdded": 0, "tagsRemoved": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/override-tags Override volume tags from group" id="post-api-groups-id-override-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/override-tags</span>
-    <span class="summary"><span data-en="Override volume tags from group" data-zh="用分组标签覆盖卷标签">Override volume tags from group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Overrides all volume tags with the group tags." data-zh="用分组标签覆盖所有卷标签。">Overrides all volume tags with the group tags.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0, "tagsSet": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-suggest-tags AI suggest tags for group" id="post-api-groups-id-ai-suggest-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-suggest-tags</span>
-    <span class="summary"><span data-en="AI suggest tags for group" data-zh="AI为分组推荐标签">AI suggest tags for group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Uses AI to suggest tags for a group based on its content." data-zh="使用AI根据分组内容为其推荐标签。">Uses AI to suggest tags for a group based on its content.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestedTags": ["string"]}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-ai"><span data-en="AI Required" data-zh="需要AI">AI Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="GET /api/groups/:id/categories Get group categories" id="get-api-groups-id-categories">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id/categories</span>
-    <span class="summary"><span data-en="Get group categories" data-zh="获取分组分类">Get group categories</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Returns the categories assigned to a group." data-zh="返回分配给分组的分类。">Returns the categories assigned to a group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"categories": [CategoryObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/categories Update group categories" id="put-api-groups-id-categories">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/categories</span>
-    <span class="summary"><span data-en="Update group categories" data-zh="更新分组分类">Update group categories</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Sets the categories for a group, optionally syncing to volumes." data-zh="设置分组的分类，可选同步到各卷。">Sets the categories for a group, optionally syncing to volumes.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"categorySlugs": ["string"], "autoSync": false}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "syncedTo": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/sync-categories Sync categories to volumes" id="post-api-groups-id-sync-categories">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/sync-categories</span>
-    <span class="summary"><span data-en="Sync categories to volumes" data-zh="同步分类到各卷">Sync categories to volumes</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Synchronizes group categories to all volumes in the group." data-zh="将分组分类同步到分组中的所有卷。">Synchronizes group categories to all volumes in the group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-suggest-categories AI suggest categories for group" id="post-api-groups-id-ai-suggest-categories">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-suggest-categories</span>
-    <span class="summary"><span data-en="AI suggest categories for group" data-zh="AI为分组推荐分类">AI suggest categories for group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Uses AI to suggest categories for a group based on its content." data-zh="使用AI根据分组内容为其推荐分类。">Uses AI to suggest categories for a group based on its content.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestedCategories": ["string"]}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-ai"><span data-en="AI Required" data-zh="需要AI">AI Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/scrape-metadata Scrape group metadata" id="post-api-groups-id-scrape-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/scrape-metadata</span>
-    <span class="summary"><span data-en="Scrape group metadata" data-zh="抓取分组元数据">Scrape group metadata</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Searches online sources for metadata matching the group." data-zh="在线搜索匹配分组的元数据。">Searches online sources for metadata matching the group.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "query": "string",
-  "sources": ["string"],
-  "lang": "string (default: zh)",
-  "contentType": "string"
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"results": [ComicMetadata, ...], "detectedContentType": "string"}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-scraper"><span data-en="Scraper Required" data-zh="需要爬虫">Scraper Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/apply-metadata Apply scraped metadata to group" id="post-api-groups-id-apply-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/apply-metadata</span>
-    <span class="summary"><span data-en="Apply scraped metadata to group" data-zh="将抓取的元数据应用到分组">Apply scraped metadata to group</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Applies scraped metadata to the group. For groups made entirely of direct items, tags and metadata may also be synced to those items. If the group contains any directory series, syncTags and syncToVolumes are ignored so directory-series metadata and members are not overwritten." data-zh="将抓取的元数据应用到合集。纯直属阅读单元合集可同时向成员同步标签和元数据；只要合集包含目录作品，syncTags 和 syncToVolumes 就会被忽略，避免覆盖目录作品及其成员。">Applies scraped metadata to the group. For groups made entirely of direct items, tags and metadata may also be synced to those items. If the group contains any directory series, syncTags and syncToVolumes are ignored so directory-series metadata and members are not overwritten.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "metadata": ComicMetadata,
-  "fields": ["string"],
-  "overwrite": false,
-  "syncTags": false,
-  "syncToVolumes": false
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{
-  "success": true,
-  "group": GroupDetailObject,
-  "memberSyncAllowed": false,
-  "memberSyncSkipped": true
-}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-scraper"><span data-en="Scraper Required" data-zh="需要爬虫">Scraper Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-recognize AI recognize group metadata" id="post-api-groups-id-ai-recognize">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-recognize</span>
-    <span class="summary"><span data-en="AI recognize group metadata" data-zh="AI识别分组元数据">AI recognize group metadata</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Uses AI to recognize group metadata. It prefers the first direct-item cover, then falls back to the first member cover of a directory series. Applying the result still updates only the group when a directory series is present." data-zh="使用 AI 识别合集元数据。优先使用首个直属阅读单元封面，没有直属阅读单元时回退到目录作品的首个成员封面；合集包含目录作品时，应用结果仍只更新合集自身。">Uses AI to recognize group metadata. It prefers the first direct-item cover, then falls back to the first member cover of a directory series. Applying the result still updates only the group when a directory series is present.</span></p>
-    <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
-    <table class="params-table"><thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"lang": "string", "targetLang": "string", "autoApply": false}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "recognized": RecognitionResult, "metadata": ComicMetadata}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-scraper"><span data-en="Scraper Required" data-zh="需要爬虫">Scraper Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/auto-group-by-dir Auto-group comics by directory" id="post-api-groups-auto-group-by-dir">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/auto-group-by-dir</span>
-    <span class="summary"><span data-en="Auto-group comics by directory" data-zh="按目录自动分组漫画">Auto-group comics by directory</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Automatically creates groups based on comic directory structure." data-zh="根据漫画目录结构自动创建分组。">Automatically creates groups based on comic directory structure.</span></p>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "created": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/auto-detect Auto-detect group suggestions" id="post-api-groups-auto-detect">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/auto-detect</span>
-    <span class="summary"><span data-en="Auto-detect group suggestions" data-zh="自动检测分组建议">Auto-detect group suggestions</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Detects comics that could be grouped together based on naming patterns." data-zh="根据命名模式检测可分组在一起的漫画。">Detects comics that could be grouped together based on naming patterns.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"contentType": "string"}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"suggestions": [AutoDetectGroup, ...], "total": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-create Batch create groups" id="post-api-groups-batch-create">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-create</span>
-    <span class="summary"><span data-en="Batch create groups" data-zh="批量创建分组">Batch create groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Creates multiple groups from auto-detect suggestions, optionally inheriting metadata." data-zh="从自动检测建议创建多个分组，可选继承元数据。">Creates multiple groups from auto-detect suggestions, optionally inheriting metadata.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "groups": [AutoDetectGroup, ...],
-  "autoInherit": false
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "created": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-delete Batch delete groups" id="post-api-groups-batch-delete">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-delete</span>
-    <span class="summary"><span data-en="Batch delete groups" data-zh="批量删除分组">Batch delete groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Deletes multiple groups by ID." data-zh="根据ID批量删除分组。">Deletes multiple groups by ID.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "deleted": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-scrape Batch scrape group metadata" id="post-api-groups-batch-scrape">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-scrape</span>
-    <span class="summary"><span data-en="Batch scrape group metadata" data-zh="批量抓取分组元数据">Batch scrape group metadata</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Scrapes and optionally applies metadata to multiple groups. Max 100 groups per request. Member sync is supported only for groups made entirely of direct items; results where sync was requested but skipped include memberSyncSkipped: true." data-zh="抓取并可选将元数据应用到多个合集。每次请求最多 100 个合集。成员同步仅适用于纯直属阅读单元合集；请求同步但因包含目录作品而跳过时，结果包含 memberSyncSkipped: true。">Scrapes and optionally applies metadata to multiple groups. Max 100 groups per request. Member sync is supported only for groups made entirely of direct items; results where sync was requested but skipped include memberSyncSkipped: true.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{
-  "groupIds": [0],
-  "sources": ["string"],
-  "lang": "string (default: zh)",
-  "fields": ["string"],
-  "overwrite": false,
-  "syncTags": false,
-  "syncToVolumes": false,
-  "autoApply": false,
-  "dryRun": false,
-  "contentType": "string"
-}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{
-  "results": [{
-    "groupId": 1,
-    "success": true,
-    "applied": true,
-    "memberSyncSkipped": true
-  }],
-  "total": 0,
-  "success": 0,
-  "failed": 0,
-  "applied": 0
-}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span><span class="badge badge-scraper"><span data-en="Scraper Required" data-zh="需要爬虫">Scraper Required</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/merge Merge groups" id="post-api-groups-merge">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/merge</span>
-    <span class="summary"><span data-en="Merge groups" data-zh="合并分组">Merge groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Merges multiple groups into one. Minimum 2 groups required." data-zh="将多个分组合并为一个。至少需要2个分组。">Merges multiple groups into one. Minimum 2 groups required.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...], "newName": "string"}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "newGroupId": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/export Export groups" id="post-api-groups-export">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/export</span>
-    <span class="summary"><span data-en="Export groups" data-zh="导出分组">Export groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Exports group data for the specified group IDs." data-zh="导出指定分组ID的分组数据。">Exports group data for the specified group IDs.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"groups": [GroupExportData, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/detect-dirty Detect dirty group issues" id="post-api-groups-detect-dirty">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/detect-dirty</span>
-    <span class="summary"><span data-en="Detect dirty group issues" data-zh="检测脏分组问题">Detect dirty group issues</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Detects issues such as empty groups, orphan links, and dirty names." data-zh="检测空分组、孤立链接和脏名称等问题。">Detects issues such as empty groups, orphan links, and dirty names.</span></p>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"issues": [GroupDirtyIssue], "stats": {"empty_group": 0, ...}, "total": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/cleanup Cleanup groups" id="post-api-groups-cleanup">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/cleanup</span>
-    <span class="summary"><span data-en="Cleanup groups" data-zh="清理分组">Cleanup groups</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Performs cleanup actions on groups: empty groups, orphan links, dirty names, or full cleanup." data-zh="对分组执行清理操作：空分组、孤立链接、脏名称或完全清理。">Performs cleanup actions on groups: empty groups, orphan links, dirty names, or full cleanup.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"actions": ["empty_groups|orphan_links|dirty_names|full"]}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "result": GroupCleanupResult}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/fix-name Fix group name" id="post-api-groups-fix-name">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/fix-name</span>
-    <span class="summary"><span data-en="Fix group name" data-zh="修复分组名称">Fix group name</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Renames a specific group." data-zh="重命名特定分组。">Renames a specific group.</span></p>
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"groupId": 0, "newName": "string"}</code></pre>
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin"><span data-en="Admin Only" data-zh="仅管理员">Admin Only</span></span></div>
-  </div>
-</div>
-
+<p class="description">ComicGroup collections and <code>/api/groups</code> have been removed. ComicSeries remains part of the Work model; UserGroup permission APIs are unchanged.</p>
     </div>
 
     <div id="endpoints-metadata" class="endpoint-group">
@@ -5884,28 +5235,6 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
   </div>
 </div>
 
-<div class="endpoint ai-required" data-search="POST /api/ai/enhance-group-detect AI enhance group detection" id="post-api-ai-enhance-group-detect">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/ai/enhance-group-detect</span>
-    <span class="summary"><span data-en="AI-enhanced group detection" data-zh="AI增强分组检测">AI-enhanced group detection</span></span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description"><span data-en="Use AI to enhance automatic group detection suggestions." data-zh="使用AI增强自动分组检测建议。">Use AI to enhance automatic group detection suggestions.</span></p>
-
-    <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-
-    <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestions": [{name, comicIds, titles, reason, source}]}</code></pre>
-
-    <div class="badges">
-      <span class="badge badge-auth"><span data-en="Auth Required" data-zh="需要认证">Auth Required</span></span>
-      <span class="badge badge-ai"><span data-en="AI Required" data-zh="需要AI">AI Required</span></span>
-    </div>
-  </div>
-</div>
-
 <div class="endpoint ai-required" data-search="POST /api/ai/suggest-category AI suggest category" id="post-api-ai-suggest-category">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
@@ -6102,7 +5431,7 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
     </table>
 
     <h4><span data-en="Request Body" data-zh="请求体">Request Body</span></h4>
-    <pre class="code-block"><code>{"apply": false, "applyToGroup": false}</code></pre>
+    <pre class="code-block"><code>{"apply": false}</code></pre>
 
     <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{
@@ -6382,7 +5711,7 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
     <span class="summary"><span data-en="OPDS catalog root" data-zh="OPDS目录根">OPDS catalog root</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Returns the OPDS 1.2 navigation root and links to all comics, series, recently added comics, favorites, and the OpenSearch description." data-zh="返回 OPDS 1.2 导航根目录，并链接到全部漫画、合集、最近添加、收藏和 OpenSearch 搜索描述。">Returns the OPDS 1.2 navigation root and links to all comics, series, recently added comics, favorites, and the OpenSearch description.</span></p>
+    <p class="description"><span data-en="Returns the OPDS 1.2 navigation root and links to all comics, series, recently added comics, favorites, and the OpenSearch description." data-zh="返回 OPDS 1.2 导航根目录，并链接到全部漫画、统一作品、最近添加、收藏和 OpenSearch 搜索描述。">Returns the OPDS 1.2 navigation root and links to all comics, series, recently added comics, favorites, and the OpenSearch description.</span></p>
 
     <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>
     <pre class="code-block"><code>Content-Type: application/atom+xml;profile=opds-catalog;kind=navigation
@@ -6504,14 +5833,14 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="GET /api/opds/series OPDS series navigation feed 合集" id="get-api-opds-series">
+<div class="endpoint auth-required" data-search="GET /api/opds/series OPDS Work navigation compatibility alias" id="get-api-opds-series">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/opds/series</span>
-    <span class="summary"><span data-en="OPDS series navigation feed" data-zh="OPDS 合集导航">OPDS series navigation feed</span></span>
+    <span class="summary"><span data-en="OPDS Work navigation compatibility alias" data-zh="OPDS Work 导航兼容别名">OPDS Work navigation compatibility alias</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Returns a paginated navigation feed of series containing at least two downloadable supported publications from comic libraries after permission and format filtering. EPUB, MOBI, and AZW3 members in comic libraries count toward the series. Each entry links to the series acquisition feed and cover." data-zh="返回分页的合集导航 Feed。合集经过下载权限和格式过滤后，必须仍包含至少两本来自漫画书库的受支持内容；漫画书库中的 EPUB、MOBI 和 AZW3 成员会计入合集。每个条目链接到合集获取 Feed 和合集封面。">Returns a paginated navigation feed of series containing at least two downloadable supported publications from comic libraries after permission and format filtering. EPUB, MOBI, and AZW3 members in comic libraries count toward the series. Each entry links to the series acquisition feed and cover.</span></p>
+    <p class="description"><span data-en="Compatibility alias for the unified Work navigation feed. Entries and metadata are identical to the Work catalog." data-zh="统一 Work 导航 Feed 的兼容别名，条目和元数据与 Work 目录完全一致。">Compatibility alias for the unified Work navigation feed. Entries and metadata are identical to the Work catalog.</span></p>
     <h4><span data-en="Query Parameters" data-zh="查询参数">Query Parameters</span></h4>
     <table class="params-table">
       <thead><tr><th><span data-en="Name" data-zh="名称">Name</span></th><th><span data-en="Type" data-zh="类型">Type</span></th><th><span data-en="Required" data-zh="必填">Required</span></th><th><span data-en="Description" data-zh="说明">Description</span></th></tr></thead>
@@ -6526,14 +5855,14 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="GET /api/opds/series/:id OPDS series acquisition feed 合集详情" id="get-api-opds-series-id">
+<div class="endpoint auth-required" data-search="GET /api/opds/series/:id OPDS Work unit feed compatibility alias" id="get-api-opds-series-id">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/opds/series/:id</span>
-    <span class="summary"><span data-en="OPDS series acquisition feed" data-zh="OPDS 合集漫画列表">OPDS series acquisition feed</span></span>
+    <span class="summary"><span data-en="OPDS Work unit feed compatibility alias" data-zh="OPDS Work Unit 列表兼容别名">OPDS Work unit feed compatibility alias</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Returns downloadable supported publications from a comic-library series in series order. Sections are flattened and their names prefix item titles. Every entry includes a standard collection relation back to this feed. Inaccessible, missing, or filtered-to-single-item series return 404." data-zh="按合集顺序返回漫画书库合集中的可下载受支持内容。篇章会被扁平化，并作为条目标题前缀；每个条目都包含指回该 Feed 的标准 collection 关系。无权限、不存在或过滤后不足两本的合集返回 404。">Returns downloadable supported publications from a comic-library series in series order. Sections are flattened and their names prefix item titles. Every entry includes a standard collection relation back to this feed. Inaccessible, missing, or filtered-to-single-item series return 404.</span></p>
+    <p class="description"><span data-en="Compatibility alias for the Work Unit feed. Physical units use acquisition links; internal archive units use page-window PSE links." data-zh="作为 Work Unit Feed 的兼容别名返回自然排序的阅读单元。物理单元使用 acquisition 下载链接；压缩包内部单元使用带页面窗口的 OPDS-PSE 链接。">Compatibility alias for the Work Unit feed. Physical units use acquisition links; internal archive units use page-window PSE links.</span></p>
     <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
     <table class="params-table"><tbody><tr><td>id</td><td>string</td><td>Yes</td><td>Series ID</td></tr></tbody></table>
     <h4><span data-en="Query Parameters" data-zh="查询参数">Query Parameters</span></h4>
@@ -6547,14 +5876,14 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="GET /api/opds/series/:id/cover OPDS series cover 合集封面" id="get-api-opds-series-id-cover">
+<div class="endpoint auth-required" data-search="GET /api/opds/series/:id/cover OPDS Work cover compatibility alias" id="get-api-opds-series-id-cover">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/opds/series/:id/cover</span>
-    <span class="summary"><span data-en="OPDS series cover" data-zh="OPDS 合集封面">OPDS series cover</span></span>
+    <span class="summary"><span data-en="OPDS Work cover compatibility alias" data-zh="OPDS Work 封面兼容别名">OPDS Work cover compatibility alias</span></span>
   </div>
   <div class="endpoint-body">
-    <p class="description"><span data-en="Returns the configured cover comic thumbnail, falling back to an eligible series member. The series and cover member must both remain downloadable to the current user; otherwise the endpoint returns 404." data-zh="返回配置的合集封面漫画缩略图；若该成员不再符合发布条件，则回退到可用成员。合集和封面成员都必须仍可由当前用户下载，否则返回 404。">Returns the configured cover comic thumbnail, falling back to an eligible series member. The series and cover member must both remain downloadable to the current user; otherwise the endpoint returns 404.</span></p>
+    <p class="description"><span data-en="Compatibility alias for the authenticated Work cover endpoint." data-zh="作为需要认证的 Work 封面接口兼容别名，返回当前用户可下载的统一作品封面。">Compatibility alias for the authenticated Work cover endpoint.</span></p>
     <h4><span data-en="Path Parameters" data-zh="路径参数">Path Parameters</span></h4>
     <table class="params-table"><tbody><tr><td>id</td><td>string</td><td>Yes</td><td>Series ID</td></tr></tbody></table>
     <h4><span data-en="Response" data-zh="响应">Response</span> <span class="status-code">200</span></h4>

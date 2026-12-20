@@ -77,24 +77,3 @@ func TestIsVolumePartName(t *testing.T) {
 		}
 	}
 }
-
-// TestBuildGroupNameFromPath 验证分卷词父级拼接 + 格式标签降级。
-func TestBuildGroupNameFromPath(t *testing.T) {
-	cases := []struct {
-		path string
-		want string
-	}{
-		{"海贼王", "海贼王"},
-		{"乌龙院/乌龙院前篇", "乌龙院前篇"}, // 最后一级不是分卷词，保持原行为
-		// 【...】 PDF 形式：方括号外只剩"PDF"格式标签，会降级使用方括号内的内容
-		{"【郑健和 - 封神纪（武庚纪）】 PDF/第三部", "郑健和 - 封神纪（武庚纪） / 第三部"},
-		{"封神纪/第一部", "封神纪 / 第一部"},
-		{"作品/Vol.1", "作品 / Vol.1"},
-	}
-	for _, tc := range cases {
-		got := buildGroupNameFromPath(tc.path)
-		if got != tc.want {
-			t.Errorf("buildGroupNameFromPath(%q) = %q, want %q", tc.path, got, tc.want)
-		}
-	}
-}

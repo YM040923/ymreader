@@ -1,148 +1,64 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { ArrowRight, Eye, EyeOff } from "lucide-react";
+import LanguageSwitcher from "@/components/LanguageSwitcher";
+import { displaySiteName, SiteMark, ThemeSwitcher } from "@/components/Navbar";
 import { useAuth } from "@/lib/auth-context";
-import { useTranslation } from "@/lib/i18n";
+import { useLocale, useTranslation } from "@/lib/i18n";
 import { useSiteSettings } from "@/hooks/useSiteSettings";
-import { apiPath } from "@/lib/base-path";
-import { User, Lock, Eye, EyeOff, LogIn, UserPlus, BookMarked } from "lucide-react";
 
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { user, loading, needsSetup } = useAuth();
+  const { siteName, siteIcon } = useSiteSettings();
+  const t = useTranslation();
+  const brand = displaySiteName(siteName);
+
+  useEffect(() => {
+    // 路由中的 SiteTitle 使用的是接口原值。仅在默认站名下补上产品显示名。
+    if (!loading && !needsSetup && user && siteName !== brand) {
+      document.title = `${brand} - Comic Reader`;
+    }
+    const appTitle = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-title"]');
+    if (appTitle) appTitle.content = brand;
+  }, [user, loading, needsSetup, siteName, brand]);
 
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <div className="text-muted">Loading...</div>
+        <div role="status" className="text-muted">{t.common.loading}</div>
       </div>
     );
   }
-
-  if (needsSetup) {
-    return <SetupPage />;
+  if (needsSetup || !user) {
+    return <AccessPage key={needsSetup ? "setup" : "login"} setup={needsSetup} brand={brand} siteIcon={siteIcon} />;
   }
-
-  if (!user) {
-    return <LoginPage />;
-  }
-
   return <>{children}</>;
 }
 
-function SetupPage() {
-  const { register } = useAuth();
-  const t = useTranslation();
-  const { siteName, siteIcon } = useSiteSettings();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [nickname, setNickname] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError("");
-    setSubmitting(true);
-    try {
-      await register(username, password, nickname || undefined);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Registration failed");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
+/* 扉页上的双色小版画，不在登录前请求书库封面。 */
+function BookshopPrint() {
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background p-4">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          {siteIcon ? (
-            <img src={apiPath("/api/site-settings/icon")} alt="Site Icon" className="mx-auto mb-4 h-16 w-16 rounded-xl object-contain" />
-          ) : (
-            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-xl bg-accent">
-              <BookMarked className="h-8 w-8 text-white" />
-            </div>
-          )}
-          <h1 className="text-3xl font-bold text-foreground mb-2">
-            {siteName}
-          </h1>
-          <p className="text-muted">{t.auth?.setupTitle || "Create Admin Account"}</p>
-          <p className="text-sm text-muted/70 mt-1">
-            {t.auth?.setupDesc || "Set up the first administrator account to get started"}
-          </p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="relative">
-            <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-            <input
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder={t.auth?.username || "Username"}
-              className="w-full pl-10 pr-4 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
-              required
-              minLength={3}
-              maxLength={32}
-            />
-          </div>
-
-          <div className="relative">
-            <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-            <input
-              type="text"
-              value={nickname}
-              onChange={(e) => setNickname(e.target.value)}
-              placeholder={t.auth?.nickname || "Nickname (optional)"}
-              className="w-full pl-10 pr-4 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
-            />
-          </div>
-
-          <div className="relative">
-            <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-            <input
-              type={showPassword ? "text" : "password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t.auth?.password || "Password"}
-              className="w-full pl-10 pr-10 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
-              required
-              minLength={6}
-            />
-            <button
-              type="button"
-              onClick={() => setShowPassword(!showPassword)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
-            >
-              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-            </button>
-          </div>
-
-          {error && (
-            <div className="text-red-400 text-sm text-center">{error}</div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full py-3 bg-accent text-white rounded-lg font-medium hover:bg-accent-hover disabled:opacity-50 flex items-center justify-center gap-2"
-          >
-            <UserPlus className="w-4 h-4" />
-            {submitting ? (t.common.loading) : (t.auth?.createAccount || "Create Account")}
-          </button>
-        </form>
-      </div>
-    </div>
+    <svg className="auth-print" aria-hidden="true" viewBox="0 0 340 246" fill="currentColor">
+      <path d="M322 178H70C39 178 39 222 70 222H322V215H71C51 215 51 185 71 185H322Z" />
+      <path d="M43 135H284C313 135 313 174 284 174H43V168H281C301 168 301 141 281 141H43Z" />
+      <path fill="var(--color-accent)" d="M232 195H258V244L245 234 232 244Z" />
+      <path d="M58 131C35 140 31 163 40 188 44 201 29 208 21 196 2 162 14 126 52 109 53 62 90 27 145 32 175 34 197 48 213 68L215 17 249 49Q260 47 272 51L301 27 294 81C309 107 293 131 269 131H176Q151 121 132 131Z" />
+      <path fill="var(--theme-background)" d="M220 89Q231 97 243 89 233 105 220 89ZM263 89Q273 97 284 89 274 105 263 89ZM247 103H257L252 109ZM213 68C193 95 201 124 232 133H221C192 117 190 88 213 68ZM122 132Q163 92 196 132H186Q163 105 133 132Z" />
+    </svg>
   );
 }
 
-function LoginPage() {
+function AccessPage({ setup, brand, siteIcon }: { setup: boolean; brand: string; siteIcon: string }) {
   const { login, register, registrationMode } = useAuth();
   const t = useTranslation();
-  const { siteName, siteIcon } = useSiteSettings();
-  const canRegister = registrationMode === "open";
-  const [isRegister, setIsRegister] = useState(false);
+  const { locale } = useLocale();
+  const en = locale === "en";
+  const canRegister = !setup && registrationMode === "open";
+  const [registering, setRegistering] = useState(false);
+  const isRegister = setup || (canRegister && registering);
+  const title = setup ? t.auth.setupTitle : isRegister ? t.auth.registerTitle : t.auth.loginTitle;
+  const submitLabel = setup ? t.auth.createAccount : isRegister ? t.auth.register : t.auth.login;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [nickname, setNickname] = useState("");
@@ -150,8 +66,13 @@ function LoginPage() {
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    document.title = `${title} · ${brand}`;
+  }, [title, brand]);
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (submitting) return;
     setError("");
     setSubmitting(true);
     try {
@@ -161,122 +82,112 @@ function LoginPage() {
         await login(username, password);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Operation failed");
+      setError(err instanceof Error ? err.message : (en ? "Operation failed" : "操作失败"));
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background p-4">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          {siteIcon ? (
-            <img src={apiPath("/api/site-settings/icon")} alt="Site Icon" className="mx-auto mb-4 h-16 w-16 rounded-xl object-contain" />
-          ) : (
-            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-xl bg-accent">
-              <BookMarked className="h-8 w-8 text-white" />
-            </div>
-          )}
-          <h1 className="text-3xl font-bold text-foreground mb-2">
-            {siteName}
-          </h1>
-          <p className="text-muted">
-            {isRegister
-              ? (t.auth?.registerTitle || "Create Account")
-              : (t.auth?.loginTitle || "Sign In")}
-          </p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="relative">
-            <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-            <input
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder={t.auth?.username || "Username"}
-              className="w-full pl-10 pr-4 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
-              required
-              minLength={3}
-            />
+    <main className="auth-page">
+      <div className="auth-tools">
+        <ThemeSwitcher />
+        <LanguageSwitcher />
+      </div>
+      <div className="auth-layout">
+        <div className="auth-imprint">
+          <div className="auth-brand">
+            <SiteMark icon={siteIcon} />
+            <span className="site-wordmark">{brand}</span>
           </div>
-
-          {isRegister && (
-            <div className="relative">
-              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
+          <BookshopPrint />
+        </div>
+        <section className="auth-access" aria-labelledby="auth-title">
+          <h1 id="auth-title">{title}</h1>
+          {setup && <p className="mt-2 text-sm text-muted">{t.auth.setupDesc}</p>}
+          <form onSubmit={handleSubmit} aria-busy={submitting}>
+            <div>
+              <label htmlFor="auth-username">{t.auth.username}</label>
               <input
+                id="auth-username"
                 type="text"
-                value={nickname}
-                onChange={(e) => setNickname(e.target.value)}
-                placeholder={t.auth?.nickname || "Nickname"}
-                className="w-full pl-10 pr-4 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
+                name="username"
+                autoComplete="username"
+                spellCheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
+                enterKeyHint="next"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                required
+                minLength={3}
+                maxLength={setup ? 32 : undefined}
               />
             </div>
-          )}
-
-          <div className="relative">
-            <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
-            <input
-              type={showPassword ? "text" : "password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t.auth?.password || "Password"}
-              className="w-full pl-10 pr-10 py-3 bg-card border border-border rounded-lg text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
-              required
-              minLength={6}
-            />
-            <button
-              type="button"
-              onClick={() => setShowPassword(!showPassword)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
-            >
-              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            {isRegister && (
+              <div>
+                <label htmlFor="auth-nickname">{t.auth.nickname}</label>
+                <input
+                  id="auth-nickname"
+                  type="text"
+                  name="nickname"
+                  autoComplete="nickname"
+                  enterKeyHint="next"
+                  value={nickname}
+                  onChange={(event) => setNickname(event.target.value)}
+                />
+              </div>
+            )}
+            <div>
+              <label htmlFor="auth-password">{t.auth.password}</label>
+              <div className="auth-password">
+                <input
+                  id="auth-password"
+                  type={showPassword ? "text" : "password"}
+                  name="password"
+                  autoComplete={isRegister ? "new-password" : "current-password"}
+                  enterKeyHint="done"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  required
+                  minLength={6}
+                />
+                <button
+                  type="button"
+                  className="shell-icon-button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  aria-label={en ? "Show password" : "显示密码"}
+                  aria-pressed={showPassword}
+                  aria-controls="auth-password"
+                >
+                  {showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+            {error && <p role="alert" className="text-sm text-accent">{error}</p>}
+            <button type="submit" disabled={submitting} className="auth-submit bg-accent text-white hover:bg-accent-hover">
+              {submitting ? t.common.loading : submitLabel}
+              {!submitting && <ArrowRight size={18} aria-hidden="true" />}
             </button>
-          </div>
-
-          {error && (
-            <div className="text-red-400 text-sm text-center">{error}</div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full py-3 bg-accent text-white rounded-lg font-medium hover:bg-accent-hover disabled:opacity-50 flex items-center justify-center gap-2"
-          >
-            {isRegister ? <UserPlus className="w-4 h-4" /> : <LogIn className="w-4 h-4" />}
-            {submitting
-              ? t.common.loading
-              : isRegister
-                ? (t.auth?.register || "Register")
-                : (t.auth?.login || "Login")}
-          </button>
-        </form>
-
-        <div className="text-center mt-4">
+          </form>
           {canRegister ? (
             <button
-              onClick={() => {
-                setIsRegister(!isRegister);
-                setError("");
-              }}
-              className="text-sm text-accent hover:underline"
+              type="button"
+              disabled={submitting}
+              onClick={() => { setRegistering(!registering); setError(""); }}
+              className="mt-2 min-h-11 text-sm text-accent hover:underline"
             >
-              {isRegister
-                ? (t.auth?.hasAccount || "Already have an account? Sign in")
-                : (t.auth?.noAccount || "Don't have an account? Register")}
+              {isRegister ? t.auth.hasAccount : t.auth.noAccount}
             </button>
-          ) : (
-            !isRegister && (
-              <p className="text-xs text-muted/60">
-                {registrationMode === "invite"
-                  ? "请联系管理员获取账号"
-                  : "注册已关闭"}
-              </p>
-            )
+          ) : !setup && (
+            <p className="mt-5 text-sm text-muted">
+              {registrationMode === "invite"
+                ? (en ? "Contact an administrator for an account." : "请联系管理员获取账号")
+                : (en ? "Registration is closed." : "注册已关闭")}
+            </p>
           )}
-        </div>
+        </section>
       </div>
-    </div>
+    </main>
   );
 }

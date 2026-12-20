@@ -20,27 +20,16 @@ import {
 } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
 import { calculateStoredReadingProgress, getReadingPageNumber, isStoredReadingFinished } from "@/lib/progress";
+import { fetchAllWorks } from "@/api/works";
+import { apiComicToComic, mergeNovelAndWorkItems, workToComic } from "@/lib/work-model";
+import { fetchAllComics } from "@/api/catalogContent";
+import type { Comic } from "@/types/comic";
 
-interface ApiComic {
-  id: string;
-  title: string;
-  filename: string;
-  pageCount: number;
-  fileSize: number;
-  lastReadPage: number;
-  lastReadAt: string | null;
-  totalReadTime: number;
-  coverUrl: string;
-  coverAspectRatio: number;
-  readingStatus?: string;
-  type: string;
-  author: string;
-}
 
-interface ComicGroup {
+interface HistoryGroup {
   label: string;
   key: string;
-  items: ApiComic[];
+  items: Comic[];
 }
 
 type FilterKey = "all" | "comic" | "novel" | "reading" | "finished";
@@ -108,21 +97,27 @@ const GROUP_ORDER = ["今天", "昨天", "近 7 天", "更早"];
 export default function HistoryPage() {
   const router = useRouter();
   const t = useTranslation();
-  const [comics, setComics] = useState<ApiComic[]>([]);
+  const [comics, setComics] = useState<Comic[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState<FilterKey>("all");
   const [activeSort, setActiveSort] = useState<SortKey>("recent");
+  const [deleting, setDeleting] = useState(false);
 
   const fetchHistory = useCallback(async () => {
     try {
-      const res = await fetch(
-        apiPath("/api/comics?sortBy=lastReadAt&sortOrder=desc&pageSize=200&page=1"),
-        { credentials: "include" }
+      const [works, novels] = await Promise.all([
+        fetchAllWorks({ sortBy: "lastReadAt", sortOrder: "desc" }),
+        fetchAllComics({ contentType: "novel", sortBy: "lastReadAt", sortOrder: "desc" }),
+      ]);
+      setComics(
+        mergeNovelAndWorkItems(
+          novels.filter((novel) => Boolean(novel.lastReadAt)).map(apiComicToComic),
+          works.filter((work) => Boolean(work.lastReadAt)).map(workToComic),
+        ).sort((left, right) =>
+          new Date(right.lastReadAt || 0).getTime()
+          - new Date(left.lastReadAt || 0).getTime(),
+        ),
       );
-      if (!res.ok) return;
-      const data = await res.json();
-      const all: ApiComic[] = data.comics || [];
-      setComics(all.filter((c) => !!c.lastReadAt));
     } catch {
       // silent
     } finally {
@@ -132,30 +127,59 @@ export default function HistoryPage() {
 
   useEffect(() => { fetchHistory(); }, [fetchHistory]);
 
+  const deleteHistory = useCallback(async (items: Comic[], all = false) => {
+    if (!confirm(all ? "确定要彻底删除全部阅读历史吗？此操作不可撤销。" : "确定要从阅读历史中彻底删除选中的作品吗？此操作不可撤销。")) {
+      return;
+    }
+    setDeleting(true);
+    try {
+      const workIds = items
+        .filter((item) => item.detailHref?.startsWith("/work/"))
+        .map((item) => item.id);
+      const comicIds = items
+        .filter((item) => !item.detailHref?.startsWith("/work/"))
+        .map((item) => item.id);
+      const response = await fetch(apiPath("/api/history"), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(all ? { all: true } : { comicIds, workIds }),
+      });
+      if (!response.ok) {
+        throw new Error("删除阅读历史失败");
+      }
+      await fetchHistory();
+    } catch {
+      // silent
+    } finally {
+      setDeleting(false);
+    }
+  }, [fetchHistory]);
+
+
   const filtered = useMemo(() => {
     let items = [...comics];
     if (activeFilter === "comic") items = items.filter((c) => c.type !== "novel");
     else if (activeFilter === "novel") items = items.filter((c) => c.type === "novel");
-    else if (activeFilter === "reading") items = items.filter((c) => !isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus));
-    else if (activeFilter === "finished") items = items.filter((c) => isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus));
+    else if (activeFilter === "reading") items = items.filter((c) => !isStoredReadingFinished(c.lastReadPage || 0, c.pageCount || 0, c.lastReadAt || null, c.readingStatus));
+    else if (activeFilter === "finished") items = items.filter((c) => isStoredReadingFinished(c.lastReadPage || 0, c.pageCount || 0, c.lastReadAt || null, c.readingStatus));
 
     if (activeSort === "recent") {
       items.sort((a, b) => new Date(b.lastReadAt!).getTime() - new Date(a.lastReadAt!).getTime());
     } else if (activeSort === "duration") {
       items.sort((a, b) => (b.totalReadTime || 0) - (a.totalReadTime || 0));
     } else if (activeSort === "progress") {
-      items.sort((a, b) => calculateStoredReadingProgress(b.lastReadPage, b.pageCount, b.lastReadAt, b.readingStatus) - calculateStoredReadingProgress(a.lastReadPage, a.pageCount, a.lastReadAt, a.readingStatus));
+      items.sort((a, b) => calculateStoredReadingProgress(b.lastReadPage || 0, b.pageCount || 0, b.lastReadAt || null, b.readingStatus) - calculateStoredReadingProgress(a.lastReadPage || 0, a.pageCount || 0, a.lastReadAt || null, a.readingStatus));
     }
     return items;
   }, [comics, activeFilter, activeSort]);
 
-  const grouped = useMemo<ComicGroup[]>(() => {
+  const grouped = useMemo<HistoryGroup[]>(() => {
     if (activeSort !== "recent") {
       return [{ label: "全部", key: "all", items: filtered }];
     }
-    const map = new Map<string, ApiComic[]>();
+    const map = new Map<string, Comic[]>();
     for (const c of filtered) {
-      const g = getDateGroup(c.lastReadAt);
+      const g = getDateGroup(c.lastReadAt || null);
       if (!map.has(g)) map.set(g, []);
       map.get(g)!.push(c);
     }
@@ -164,8 +188,8 @@ export default function HistoryPage() {
 
   const summary = useMemo(() => {
     const totalTime = comics.reduce((s, c) => s + (c.totalReadTime || 0), 0);
-    const readingCount = comics.filter((c) => !isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus)).length;
-    const finishedCount = comics.filter((c) => isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus)).length;
+    const readingCount = comics.filter((c) => !isStoredReadingFinished(c.lastReadPage || 0, c.pageCount || 0, c.lastReadAt || null, c.readingStatus)).length;
+    const finishedCount = comics.filter((c) => isStoredReadingFinished(c.lastReadPage || 0, c.pageCount || 0, c.lastReadAt || null, c.readingStatus)).length;
     return { total: comics.length, totalTime, readingCount, finishedCount };
   }, [comics]);
 
@@ -204,6 +228,13 @@ export default function HistoryPage() {
                 ? `共 ${summary.total} 部作品，累计阅读 ${formatDuration(summary.totalTime)}`
                 : "开始阅读一本作品后，它会出现在这里。"}
             </p>
+            <button
+                onClick={() => deleteHistory([], true)}
+              disabled={deleting}
+              className="shrink-0 rounded-lg px-3 py-2 text-xs font-medium text-red-400 border border-red-500/30 hover:bg-red-500/10 transition-all disabled:opacity-50"
+            >
+              {deleting ? "删除中..." : "清空全部"}
+            </button>
           </div>
         </div>
       </div>
@@ -276,7 +307,7 @@ export default function HistoryPage() {
                 )}
                 <div className="space-y-2">
                   {group.items.map((comic) => (
-                    <HistoryCard key={comic.id} comic={comic} />
+                    <HistoryCard key={comic.id} comic={comic} onDelete={(item) => deleteHistory([item])} deleting={deleting} />
                   ))}
                 </div>
               </div>
@@ -288,11 +319,11 @@ export default function HistoryPage() {
   );
 }
 
-function HistoryCard({ comic }: { comic: ApiComic }) {
-  const progress = calculateStoredReadingProgress(comic.lastReadPage, comic.pageCount, comic.lastReadAt, comic.readingStatus);
-  const finished = isStoredReadingFinished(comic.lastReadPage, comic.pageCount, comic.lastReadAt, comic.readingStatus);
+function HistoryCard({ comic, onDelete, deleting }: { comic: Comic; onDelete: (comic: Comic) => void; deleting: boolean }) {
+  const progress = calculateStoredReadingProgress(comic.lastReadPage || 0, comic.pageCount || 0, comic.lastReadAt || null, comic.readingStatus);
+  const finished = isStoredReadingFinished(comic.lastReadPage || 0, comic.pageCount || 0, comic.lastReadAt || null, comic.readingStatus);
   // 判断是否已开始阅读（不依赖 progress > 0，避免小数进度被四舍五入为 0）
-  const hasStarted = !!comic.lastReadAt || comic.lastReadPage > 0;
+  const hasStarted = !!comic.lastReadAt || (comic.lastReadPage || 0) > 0;
 
   // 状态标签逻辑
   let statusText: string;
@@ -319,7 +350,7 @@ function HistoryCard({ comic }: { comic: ApiComic }) {
     <div className="group flex gap-3 sm:gap-4 rounded-2xl border border-border/30 bg-card/60 backdrop-blur-sm p-3 sm:p-4 transition-all hover:border-border/60 hover:bg-card/80">
       {/* Cover */}
       <Link
-        href={`/comic/${comic.id}`}
+        href={comic.detailHref || `/work/${comic.id}`}
         className="relative h-20 w-14 sm:h-24 sm:w-[68px] flex-shrink-0 overflow-hidden rounded-xl bg-muted/10"
       >
         {comic.coverUrl ? (
@@ -341,7 +372,7 @@ function HistoryCard({ comic }: { comic: ApiComic }) {
       <div className="flex min-w-0 flex-1 flex-col justify-between">
         <div>
           <div className="flex items-center gap-2 flex-wrap">
-            <Link href={`/comic/${comic.id}`} className="text-sm font-semibold text-foreground hover:text-accent transition-colors truncate">
+            <Link href={comic.detailHref || `/work/${comic.id}`} className="text-sm font-semibold text-foreground hover:text-accent transition-colors truncate">
               {comic.title || comic.filename}
             </Link>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${statusColor}`}>
@@ -362,7 +393,7 @@ function HistoryCard({ comic }: { comic: ApiComic }) {
 
         <div className="flex items-center gap-3 mt-2">
           {/* Progress bar */}
-          {comic.pageCount > 0 && (
+          {(comic.pageCount || 0) > 0 && (
             <div className="flex items-center gap-2 flex-1 min-w-0">
               <div className="h-1.5 flex-1 rounded-full bg-muted/20 overflow-hidden">
                 <div
@@ -371,34 +402,42 @@ function HistoryCard({ comic }: { comic: ApiComic }) {
                 />
               </div>
               <span className="text-[10px] text-muted shrink-0">
-                {getReadingPageNumber(comic.lastReadPage, comic.pageCount)}/{comic.pageCount} 页
+                {getReadingPageNumber(comic.lastReadPage || 0, comic.pageCount || 0)}/{comic.pageCount || 0} 页
               </span>
             </div>
           )}
 
-          {comic.totalReadTime > 0 && (
+          {(comic.totalReadTime || 0) > 0 && (
             <span className="text-[10px] text-muted flex items-center gap-1 shrink-0">
               <Timer className="h-3 w-3" />
-              {formatDuration(comic.totalReadTime)}
+              {formatDuration(comic.totalReadTime || 0)}
             </span>
           )}
 
           {/* Actions */}
           <div className="flex items-center gap-1.5 ml-auto shrink-0">
             <Link
-              href={`/comic/${comic.id}`}
+              href={comic.detailHref || `/work/${comic.id}`}
               className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-muted border border-border/30 hover:text-foreground hover:border-border/60 transition-all"
             >
               详情
             </Link>
-            {!finished && comic.pageCount > 0 && (
+            {!finished && (comic.pageCount || 0) > 0 && (
               <Link
-                href={comic.type === "novel" ? `/novel/${comic.id}` : `/reader/${comic.id}`}
+                state={comic.readState} href={comic.readHref || comic.detailHref || `/work/${comic.id}`}
                 className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium bg-accent/10 text-accent hover:bg-accent/20 transition-all"
               >
                 继续阅读
               </Link>
             )}
+            <button
+              onClick={() => onDelete(comic)}
+              disabled={deleting}
+              title="彻底删除阅读历史"
+              className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-red-400 border border-red-500/30 hover:bg-red-500/10 transition-all disabled:opacity-50"
+            >
+              删除
+            </button>
           </div>
         </div>
       </div>

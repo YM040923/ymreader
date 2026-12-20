@@ -10,8 +10,10 @@ import { isNSFW } from "@/lib/nsfw";
 import { useTranslation } from "@/lib/i18n";
 import { calculateStoredReadingProgress, getReadingPageNumber, isStoredReadingFinished } from "@/lib/progress";
 import { LIBRARY_ACCESS_CHANGED_EVENT } from "@/hooks/useComics";
-import type { ApiComic } from "@/hooks/useComics";
-import { apiPath } from "@/lib/base-path";
+import type { Comic } from "@/types/comic";
+import { fetchAllWorks } from "@/api/works";
+import { apiComicToComic, mergeNovelAndWorkItems, workToComic } from "@/lib/work-model";
+import { fetchAllComics } from "@/api/catalogContent";
 
 const STORAGE_KEY = "continue-reading-collapsed";
 
@@ -47,7 +49,7 @@ function ReadingProgressRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke="#3B82F6"
+          stroke="var(--ym-accent-on-ink)"
           strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeDasharray={circumference}
@@ -56,7 +58,7 @@ function ReadingProgressRing({
           style={{
             "--circumference": circumference,
             "--target-offset": offset,
-            filter: "drop-shadow(0 0 4px rgba(59,130,246,0.5))",
+            filter: "drop-shadow(0 1px 3px rgb(0 0 0 / 40%))",
           } as React.CSSProperties}
         />
       </svg>
@@ -76,7 +78,7 @@ function ReadingProgressRing({
 export function ContinueReading({ contentType, showTitle = true }: { contentType?: string; showTitle?: boolean }) {
   const t = useTranslation();
   const { enabled: privacyEnabled, blurNSFW } = usePrivacyMode();
-  const [recentComics, setRecentComics] = useState<ApiComic[]>([]);
+  const [recentComics, setRecentComics] = useState<Comic[]>([]);
   const [loading, setLoading] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -106,23 +108,21 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
 
   const fetchRecent = useCallback(async () => {
     try {
-      const params = new URLSearchParams({
-        sortBy: "lastReadAt",
-        sortOrder: "desc",
-        pageSize: "20",
-        page: "1",
-      });
-      if (contentType) params.set("contentType", contentType);
-      const res = await fetch(apiPath(`/api/comics?${params.toString()}`), { credentials: "include", cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      const all: ApiComic[] = data.comics || [];
-      const comics = all.filter(
-        (c: ApiComic) =>
-          !!c.lastReadAt &&
-          !isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus)
-      );
-      setRecentComics(comics.slice(0, 8));
+      const [workResponse, novels] = await Promise.all([
+        contentType === "novel"
+          ? Promise.resolve([])
+          : fetchAllWorks({ sortBy: "lastReadAt", sortOrder: "desc" }),
+        contentType === "comic"
+          ? Promise.resolve([])
+          : fetchAllComics({ contentType: "novel", sortBy: "lastReadAt", sortOrder: "desc" }),
+      ]);
+      const items = mergeNovelAndWorkItems(
+        novels.filter((novel) => Boolean(novel.lastReadAt) && novel.readingStatus !== "finished").map(apiComicToComic),
+        workResponse.filter((work) => Boolean(work.lastReadAt) && work.readingStatus !== "finished").map(workToComic),
+      )
+        .sort((left, right) => new Date(right.lastReadAt || 0).getTime() - new Date(left.lastReadAt || 0).getTime())
+        .slice(0, 8);
+      setRecentComics(items);
     } catch {
       // ignore
     } finally {
@@ -170,10 +170,10 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
 
   const isNovelByFilename = (filename: string) =>
     /\.(txt|epub|mobi|azw3|html|htm)$/i.test(filename || "");
-  const isNovel = (comic: ApiComic) => {
+  const isNovel = (comic: Comic) => {
     if (comic.type === "comic") return false;
     if (comic.type === "novel") return true;
-    return isNovelByFilename(comic.filename);
+    return isNovelByFilename(comic.filename || "");
   };
 
   const formatTime = (dateStr: string) => {
@@ -284,13 +284,16 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
                   return (
                     <Link
                       key={`l${offset}-${comic.id}`}
-                      href={isNovel(comic) ? `/novel/${comic.id}` : `/reader/${comic.id}`}
+                      state={comic.readState} href={comic.readHref || comic.detailHref || `/work/${comic.id}`}
                       onClick={() => setActiveIndex(index)}
                       className="group cursor-pointer"
                       style={{ opacity: op, transform: `perspective(600px) rotateY(8deg)` }}
                     >
                       <div style={{ width: w }} className="relative">
-                        <div className="relative aspect-[5/7] w-full overflow-hidden rounded-xl bg-card shadow-md transition-all duration-300 group-hover:scale-105 group-hover:opacity-100">
+                        <div
+                          className="relative w-full overflow-hidden rounded-xl bg-card shadow-md transition-all duration-300 group-hover:scale-105 group-hover:opacity-100"
+                          style={{ aspectRatio: comic.coverAspectRatio && comic.coverAspectRatio > 0 ? String(comic.coverAspectRatio) : "5 / 7" }}
+                        >
                           <NSFWCoverGuard
                             src={comic.coverUrl}
                             alt={comic.title}
@@ -313,21 +316,20 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
                 const n = recentComics.length;
                 if (n === 0) return null;
                 const comic = recentComics[activeIndex];
-                const progress = comic.pageCount > 0
-                  ? calculateStoredReadingProgress(comic.lastReadPage, comic.pageCount, comic.lastReadAt, comic.readingStatus)
+                const progress = (comic.pageCount || 0) > 0
+                  ? calculateStoredReadingProgress(comic.lastReadPage || 0, comic.pageCount || 0, comic.lastReadAt || null, comic.readingStatus)
                   : 0;
-                const href = isNovel(comic) ? `/novel/${comic.id}` : `/reader/${comic.id}`;
+                const href = comic.readHref || comic.detailHref || `/work/${comic.id}`;
 
                 return (
-                  <Link key={`active-${comic.id}`} href={href} className="group cursor-pointer relative z-10">
+                  <Link key={`active-${comic.id}`} state={comic.readState} href={href} className="group cursor-pointer relative z-10">
                     <div style={{ width: 230 }} className="relative">
                       <div
-                        className="relative aspect-[5/7] w-full overflow-hidden rounded-2xl bg-card"
+                        className="relative w-full overflow-hidden rounded-2xl bg-card"
                         style={{
+                          aspectRatio: comic.coverAspectRatio && comic.coverAspectRatio > 0 ? String(comic.coverAspectRatio) : "5 / 7",
                           boxShadow: [
-                            "0 0 0 1px rgba(96,165,250,0.25)",
-                            "0 18px 50px rgba(37,99,235,0.28)",
-                            "0 0 42px rgba(59,130,246,0.22)",
+                            "0 18px 50px color-mix(in srgb, var(--ym-action) 20%, transparent)",
                             "0 8px 20px rgba(0,0,0,0.35)",
                           ].join(", "),
                         }}
@@ -356,8 +358,8 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
                           <div className="mt-1.5 flex items-center gap-2 text-[11px] text-white/60">
                             <Clock className="h-3 w-3" />
                             <span>{formatTime(comic.lastReadAt!)}</span>
-                            {comic.pageCount > 0 && (
-                              <span className="ml-auto">{getReadingPageNumber(comic.lastReadPage, comic.pageCount)}/{comic.pageCount} {t.dashboard?.pages || "页"}</span>
+                            {(comic.pageCount || 0) > 0 && (
+                              <span className="ml-auto">{getReadingPageNumber(comic.lastReadPage || 0, comic.pageCount || 0)}/{comic.pageCount || 0} {t.dashboard?.pages || "页"}</span>
                             )}
                           </div>
                           <div className="mt-3 flex items-center gap-2 text-xs font-medium text-accent">
@@ -366,17 +368,7 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
                           </div>
                         </div>
 
-                        {/* 双层边框 — 内蓝主边 + 白色高光 + 外轮廓 */}
-                        <div
-                          className="pointer-events-none absolute inset-0 z-40 rounded-2xl"
-                          style={{
-                            boxShadow: [
-                              "inset 0 0 0 2px rgba(96,165,250,0.95)",
-                              "inset 0 0 0 3px rgba(255,255,255,0.16)",
-                              "0 0 0 1px rgba(96,165,250,0.35)",
-                            ].join(", "),
-                          }}
-                        />
+                        <div className="pointer-events-none absolute inset-0 z-40 rounded-2xl ring-2 ring-inset ring-accent" />
                       </div>
                     </div>
                   </Link>
@@ -396,13 +388,16 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
                   return (
                     <Link
                       key={`r${offset}-${comic.id}`}
-                      href={isNovel(comic) ? `/novel/${comic.id}` : `/reader/${comic.id}`}
+                      state={comic.readState} href={comic.readHref || comic.detailHref || `/work/${comic.id}`}
                       onClick={() => setActiveIndex(index)}
                       className="group cursor-pointer"
                       style={{ opacity: op, transform: `perspective(600px) rotateY(-8deg)` }}
                     >
                       <div style={{ width: w }} className="relative">
-                        <div className="relative aspect-[5/7] w-full overflow-hidden rounded-xl bg-card shadow-md transition-all duration-300 group-hover:scale-105 group-hover:opacity-100">
+                        <div
+                          className="relative w-full overflow-hidden rounded-xl bg-card shadow-md transition-all duration-300 group-hover:scale-105 group-hover:opacity-100"
+                          style={{ aspectRatio: comic.coverAspectRatio && comic.coverAspectRatio > 0 ? String(comic.coverAspectRatio) : "5 / 7" }}
+                        >
                           <NSFWCoverGuard
                             src={comic.coverUrl}
                             alt={comic.title}
@@ -444,16 +439,18 @@ export function ContinueReading({ contentType, showTitle = true }: { contentType
             <div className="flex gap-3 overflow-x-auto pb-2 scrollbar-hide snap-x snap-mandatory" style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}>
               {recentComics.map((comic) => {
                 const progress =
-                  comic.pageCount > 0
-                    ? calculateStoredReadingProgress(comic.lastReadPage, comic.pageCount, comic.lastReadAt, comic.readingStatus)
+                  (comic.pageCount || 0) > 0
+                    ? calculateStoredReadingProgress(comic.lastReadPage || 0, comic.pageCount || 0, comic.lastReadAt || null, comic.readingStatus)
                     : 0;
-                const novel = isNovel(comic);
-                const href = novel ? `/novel/${comic.id}` : `/reader/${comic.id}`;
+                const href = comic.readHref || comic.detailHref || (isNovel(comic) ? `/novel/${comic.id}` : `/work/${comic.id}`);
 
                 return (
-                  <Link key={comic.id} href={href} className="group shrink-0 snap-center">
+                  <Link key={comic.id} state={comic.readState} href={href} className="group shrink-0 snap-center">
                     <div className="w-[140px] space-y-2">
-                      <div className="relative aspect-[5/7] w-full overflow-hidden rounded-2xl bg-card/60 backdrop-blur-sm border border-border/30 cover-glow">
+                      <div
+                        className="relative w-full overflow-hidden rounded-2xl bg-card/60 backdrop-blur-sm border border-border/30 cover-glow"
+                        style={{ aspectRatio: comic.coverAspectRatio && comic.coverAspectRatio > 0 ? String(comic.coverAspectRatio) : "5 / 7" }}
+                      >
                         <NSFWCoverGuard
                           src={comic.coverUrl}
                           alt={comic.title}

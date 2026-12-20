@@ -9,26 +9,23 @@ import {
   Tag,
   Layers,
   CheckSquare,
-  FolderPlus,
-  FolderInput,
   Sparkles,
   Loader2,
   Eraser,
   BookOpen,
 } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
+import { useDialogA11y } from "@/lib/dialog-a11y";
 import { useCategories, ApiCategory } from "@/hooks/useComics";
 
 interface BatchToolbarProps {
   selectedCount: number;
   onCancel: () => void;
-  onDelete?: (deleteFiles?: boolean) => void;
+  onDelete?: (deleteFiles?: boolean, confirmExpandedDelete?: boolean) => void;
   onFavorite?: () => void;
   onUnfavorite?: () => void;
   onAddTags?: (tags: string[]) => void;
   onSetCategory?: (categorySlugs: string[]) => void;
-  onMergeGroup?: () => void;
-  onAddToGroup?: () => void;
   onAISuggestTags?: () => void;
   aiTagsLoading?: boolean;
   onAISuggestCategory?: () => void;
@@ -36,6 +33,9 @@ interface BatchToolbarProps {
   isAdmin?: boolean;
   onRemoveTags?: (tags: string[]) => void;
   onSetReadingStatus?: (status: string) => void;
+  deleteFileCount?: number;
+  deleteDirectoryCount?: number;
+  deleteSpansDirectories?: boolean;
 }
 
 export default function BatchToolbar({
@@ -46,8 +46,6 @@ export default function BatchToolbar({
   onUnfavorite,
   onAddTags,
   onSetCategory,
-  onMergeGroup,
-  onAddToGroup,
   onAISuggestTags,
   aiTagsLoading,
   onAISuggestCategory,
@@ -55,17 +53,27 @@ export default function BatchToolbar({
   isAdmin = true,
   onRemoveTags,
   onSetReadingStatus,
+  deleteFileCount,
+  deleteDirectoryCount,
+  deleteSpansDirectories = false,
 }: BatchToolbarProps) {
   const [showTagInput, setShowTagInput] = useState(false);
   const [tagInput, setTagInput] = useState("");
   const [showCategoryPicker, setShowCategoryPicker] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [batchDeleteFiles, setBatchDeleteFiles] = useState(false);
+  const [confirmExpandedDelete, setConfirmExpandedDelete] = useState(false);
   const [showRemoveTagInput, setShowRemoveTagInput] = useState(false);
   const [removeTagInput, setRemoveTagInput] = useState("");
   const [showStatusPicker, setShowStatusPicker] = useState(false);
   const t = useTranslation();
   const { categories } = useCategories();
+  const closeDeleteDialog = () => {
+    setShowDeleteConfirm(false);
+    setBatchDeleteFiles(false);
+    setConfirmExpandedDelete(false);
+  };
+  useDialogA11y(showDeleteConfirm, "batch-delete-dialog", closeDeleteDialog);
 
   return (
     <>
@@ -185,34 +193,10 @@ export default function BatchToolbar({
               </button>
             )}
 
-            {/* Merge to Group — 仅管理员 */}
-            {isAdmin && onMergeGroup && (
-              <button
-                onClick={onMergeGroup}
-                className="flex h-8 items-center gap-1.5 rounded-lg bg-card px-3 text-xs font-medium text-accent transition-colors hover:bg-accent/20"
-                title={t.comicGroup?.mergeSelected || "合并为合集"}
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t.comicGroup?.mergeSelected || "合并为合集"}</span>
-              </button>
-            )}
-
-            {/* Add to Existing Group — 仅管理员 */}
-            {isAdmin && onAddToGroup && (
-              <button
-                onClick={onAddToGroup}
-                className="flex h-8 items-center gap-1.5 rounded-lg bg-card px-3 text-xs font-medium text-muted transition-colors hover:bg-card-hover hover:text-foreground"
-                title={t.comicGroup?.addToGroup || "加入合集"}
-              >
-                <FolderInput className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t.comicGroup?.addToGroup || "加入合集"}</span>
-              </button>
-            )}
-
             {/* Delete */}
             {isAdmin && onDelete && (
             <button
-              onClick={() => setShowDeleteConfirm(true)}
+              onClick={() => { setShowDeleteConfirm(true); setBatchDeleteFiles(false); setConfirmExpandedDelete(false); }}
               className="flex h-8 items-center gap-1.5 rounded-lg bg-card px-3 text-xs font-medium text-red-400 transition-colors hover:bg-red-500/20 btn-press"
               title={t.common.delete}
             >
@@ -354,15 +338,15 @@ export default function BatchToolbar({
       {/* Delete Confirm Modal */}
       {showDeleteConfirm && onDelete && (
         <>
-          <div className="fixed inset-0 z-[60] bg-black/60 animate-backdrop-in" onClick={() => setShowDeleteConfirm(false)} />
-          <div className="fixed left-1/2 top-1/2 z-[60] w-[calc(100%-2rem)] max-w-96 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-card border border-border p-6 shadow-2xl animate-modal-in">
-            <h3 className="text-lg font-semibold text-foreground">{t.batch.confirmDelete}</h3>
+          <div className="fixed inset-0 z-[60] bg-black/60 animate-backdrop-in" onClick={closeDeleteDialog} />
+          <div id="batch-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-delete-title" className="fixed left-1/2 top-1/2 z-[60] w-[calc(100%-2rem)] max-w-96 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-card border border-border p-6 shadow-2xl animate-modal-in">
+            <h3 id="batch-delete-title" className="text-lg font-semibold text-foreground">{t.batch.confirmDelete}</h3>
             <p className="mt-2 text-sm text-muted">
               {t.batch.confirmDeleteMsg.replace("{count}", String(selectedCount))}
             </p>
             {/* Delete mode options */}
             <div className="mt-4 space-y-2">
-              <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-border/60 p-3 transition-colors hover:bg-card/80" onClick={() => setBatchDeleteFiles(false)}>
+              <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-border/60 p-3 transition-colors hover:bg-card/80" onClick={() => { setBatchDeleteFiles(false); setConfirmExpandedDelete(false); }}>
                 <div className={`h-4 w-4 rounded-full border-2 flex items-center justify-center ${!batchDeleteFiles ? "border-accent" : "border-muted/50"}`}>
                   {!batchDeleteFiles && <div className="h-2 w-2 rounded-full bg-accent" />}
                 </div>
@@ -381,20 +365,43 @@ export default function BatchToolbar({
                 </div>
               </label>
             </div>
+            {batchDeleteFiles && (
+              <div className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-200/90">
+                将删除 {deleteFileCount ?? 0} 个物理文件/目录，分布在 {deleteDirectoryCount ?? 0} 个目录。
+                {deleteSpansDirectories && (
+                  <p className="mt-1 font-medium text-amber-200">
+                    所选内容跨越多个源目录，相关目录中的文件都会被清理。
+                  </p>
+                )}
+              </div>
+            )}
+            {batchDeleteFiles && deleteSpansDirectories && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs text-amber-200/90">
+                <input
+                  type="checkbox"
+                  checked={confirmExpandedDelete}
+                  onChange={(event) => setConfirmExpandedDelete(event.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-rose-500"
+                />
+                我确认跨目录删除
+              </label>
+            )}
             <div className="mt-5 flex justify-end gap-3">
               <button
-                onClick={() => { setShowDeleteConfirm(false); setBatchDeleteFiles(false); }}
+                type="button"
+                data-autofocus
+                onClick={closeDeleteDialog}
                 className="rounded-lg bg-card px-4 py-2 text-sm text-foreground"
               >
                 {t.common.cancel}
               </button>
               <button
                 onClick={() => {
-                  onDelete(batchDeleteFiles);
-                  setShowDeleteConfirm(false);
-                  setBatchDeleteFiles(false);
+                  onDelete(batchDeleteFiles, batchDeleteFiles && deleteSpansDirectories ? confirmExpandedDelete : false);
+                  closeDeleteDialog();
                 }}
-                className={`rounded-lg px-4 py-2 text-sm font-medium text-white ${batchDeleteFiles ? "bg-red-600 hover:bg-red-700" : "bg-red-500 hover:bg-red-600"}`}
+                disabled={batchDeleteFiles && deleteSpansDirectories && !confirmExpandedDelete}
+                className={`rounded-lg px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-40 ${batchDeleteFiles ? "bg-red-600 hover:bg-red-700" : "bg-red-500 hover:bg-red-600"}`}
               >
                 {batchDeleteFiles ? (t.comicDetail?.deleteWithFiles || "删除文件") : t.batch.confirmDelete}
               </button>

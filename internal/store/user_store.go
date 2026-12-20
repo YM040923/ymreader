@@ -98,6 +98,26 @@ func UpdateUserProfile(userID, nickname string) error {
 	return err
 }
 
+func ResetReaderPassword(adminID, verifiedHash, readerID, newHash string) error {
+	tx, err := writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE User SET password=?, updatedAt=? WHERE id=? AND role='user'
+		AND EXISTS (SELECT 1 FROM User WHERE id=? AND role='admin' AND password=?)`, newHash, time.Now(), readerID, adminID, verifiedHash)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.Exec(`DELETE FROM UserSession WHERE userId=?`, readerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // DeleteUser removes a user by ID (cascade deletes sessions).
 func DeleteUser(userID string) error {
 	_, err := db.Exec(`DELETE FROM "User" WHERE "id" = ?`, userID)
@@ -121,7 +141,6 @@ func UpdateUserAiEnabled(userID string, aiEnabled bool) error {
 	)
 	return err
 }
-
 
 // GetUserRole 获取用户角色并写入 role 指针。用于轻量级权限检查。
 func GetUserRole(userID string, role *string) error {
@@ -189,9 +208,14 @@ func RenewSession(token string, newExpiry time.Time) error {
 
 // CleanExpiredSessions 删除所有已过期的 Session，返回删除的数量。
 func CleanExpiredSessions() (int64, error) {
-	result, err := db.Exec(`DELETE FROM "UserSession" WHERE "expiresAt" < ?`, time.Now())
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	var rowsAffected int64
+	err := runSerializedDBWrite("session-cleanup", func() error {
+		result, err := db.Exec(`DELETE FROM "UserSession" WHERE "expiresAt" < ?`, time.Now())
+		if err != nil {
+			return err
+		}
+		rowsAffected, err = result.RowsAffected()
+		return err
+	})
+	return rowsAffected, err
 }

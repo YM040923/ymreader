@@ -59,6 +59,86 @@ func TestQuickSyncIndexesNestedFileOnce(t *testing.T) {
 	}
 }
 
+func TestQuickSyncWithChangesReportsNewAndModifiedFiles(t *testing.T) {
+	setupScannerTestDB(t)
+	root := t.TempDir()
+	comicPath := filepath.Join(root, "Work.cbz")
+	if err := os.WriteFile(comicPath, []byte("first"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lib := &model.Library{
+		ID: "changed-files", Name: "Changed Files", Type: "comic",
+		RootPath: root, Enabled: true, ScanEnabled: true,
+	}
+	if err := store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+
+	added, removed, changed := quickSyncWithChanges()
+	comicID := store.PathToID(lib.ID, "Work.cbz")
+	if added != 1 || removed != 0 || len(changed) != 1 || changed[0] != comicID {
+		t.Fatalf("initial sync added=%d removed=%d changed=%v", added, removed, changed)
+	}
+
+	if _, err := store.DB().Exec(`
+		UPDATE "Comic" SET "pageCount" = 12, "md5Hash" = 'old-hash' WHERE "id" = ?
+	`, comicID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(comicPath, []byte("second-version-is-larger"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	added, removed, changed = quickSyncWithChanges()
+	if added != 0 || removed != 0 || len(changed) != 1 || changed[0] != comicID {
+		t.Fatalf("modified sync added=%d removed=%d changed=%v", added, removed, changed)
+	}
+	var fileSize int64
+	var pageCount int
+	var md5Hash string
+	if err := store.DB().QueryRow(`
+		SELECT "fileSize", "pageCount", "md5Hash" FROM "Comic" WHERE "id" = ?
+	`, comicID).Scan(&fileSize, &pageCount, &md5Hash); err != nil {
+		t.Fatal(err)
+	}
+	if fileSize != int64(len("second-version-is-larger")) || pageCount != 0 || md5Hash != "" {
+		t.Fatalf("changed file state size=%d pageCount=%d md5=%q", fileSize, pageCount, md5Hash)
+	}
+}
+
+func TestSyncLibraryByIDPersistsWorksWithoutSchedulingAutomaticScrape(t *testing.T) {
+	setupScannerTestDB(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Work.cbz"), []byte("comic"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lib := &model.Library{
+		ID: "schedule-library", Name: "Schedule Library", Type: "comic",
+		RootPath: root, Enabled: true, ScanEnabled: true,
+	}
+	if err := store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+
+	if added, removed, err := SyncLibraryByID(lib.ID); err != nil || added != 1 || removed != 0 {
+		t.Fatalf("scan added=%d removed=%d err=%v", added, removed, err)
+	}
+	var workCount int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM "LogicalWork" WHERE "libraryId" = ?`, lib.ID).Scan(&workCount); err != nil {
+		t.Fatal(err)
+	}
+	if workCount != 1 {
+		t.Fatalf("persisted Work count=%d, want 1", workCount)
+	}
+
+	if added, removed, err := SyncLibraryByID(lib.ID); err != nil || added != 0 || removed != 0 {
+		t.Fatalf("unchanged scan added=%d removed=%d err=%v", added, removed, err)
+	}
+}
+
 func TestQuickSyncSkipsExactRootConflict(t *testing.T) {
 	setupScannerTestDB(t)
 	root := t.TempDir()
@@ -114,6 +194,38 @@ func TestSyncLibraryByIDRemovesStaleRecordsAfterCompleteScan(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("stale records = %d, want 0", count)
+	}
+}
+
+func TestEmptyMountDoesNotEraseMultiRootLibrary(t *testing.T) {
+	setupScannerTestDB(t)
+	a, b := t.TempDir(), t.TempDir()
+	lib := &model.Library{ID: "nas-roots", Name: "NAS", Type: "comic", RootPath: a, RootPaths: []string{a, b}, Enabled: true, ScanEnabled: true}
+	if err := store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	for path, name := range map[string]string{a: "one.cbz", b: "two.cbz"} {
+		if err := os.WriteFile(filepath.Join(path, name), []byte("book"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if added, _, err := SyncLibraryByID(lib.ID); err != nil || added != 2 {
+		t.Fatalf("initial scan: added=%d err=%v", added, err)
+	}
+	if err := os.Remove(filepath.Join(a, "one.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b, "three.cbz"), []byte("book"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if added, removed := quickSync(); added != 1 || removed != 0 {
+		t.Fatalf("quick scan: added=%d removed=%d", added, removed)
+	}
+	if _, removed, err := SyncLibraryByID(lib.ID); err != nil || removed != 0 {
+		t.Fatalf("manual scan: removed=%d err=%v", removed, err)
+	}
+	if ids, err := store.GetComicIDsByLibraryID(lib.ID); err != nil || len(ids) != 3 {
+		t.Fatalf("retained=%d err=%v", len(ids), err)
 	}
 }
 

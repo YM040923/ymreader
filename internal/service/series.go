@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/nowen-reader/nowen-reader/internal/store"
+	"github.com/nowen-reader/nowen-reader/internal/workmodel"
 )
 
 var (
@@ -392,29 +393,5 @@ func seriesItemClosingPair(open rune) (rune, bool) {
 }
 
 func naturalLess(a, b string) bool {
-	ra, rb := []rune(strings.ToLower(a)), []rune(strings.ToLower(b))
-	for ia, ib := 0, 0; ia < len(ra) && ib < len(rb); {
-		if unicode.IsDigit(ra[ia]) && unicode.IsDigit(rb[ib]) {
-			ja, jb := ia, ib
-			for ja < len(ra) && unicode.IsDigit(ra[ja]) {
-				ja++
-			}
-			for jb < len(rb) && unicode.IsDigit(rb[jb]) {
-				jb++
-			}
-			na, _ := strconv.ParseUint(string(ra[ia:ja]), 10, 64)
-			nb, _ := strconv.ParseUint(string(rb[ib:jb]), 10, 64)
-			if na != nb {
-				return na < nb
-			}
-			ia, ib = ja, jb
-			continue
-		}
-		if ra[ia] != rb[ib] {
-			return ra[ia] < rb[ib]
-		}
-		ia++
-		ib++
-	}
-	return len(ra) < len(rb)
+	return workmodel.NaturalCompare(a, b) < 0
 }

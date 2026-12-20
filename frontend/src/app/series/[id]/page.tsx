@@ -21,7 +21,9 @@ import {
   X,
 } from "lucide-react";
 import { fetchSeriesDetail, redetectSeries, updateSeries, updateSeriesStructure } from "@/api/series";
-import { GroupMetadataSearch } from "@/components/GroupMetadataSearch";
+import { SeriesMetadataSearch } from "@/components/SeriesMetadataSearch";
+import { useToast } from "@/components/Toast";
+import { invalidateComicsCache } from "@/hooks/useComicList";
 import type { SeriesDetail, SeriesItem } from "@/types/series";
 import { useAuth } from "@/lib/auth-context";
 import { calculateStoredReadingProgress, isStoredReadingFinished } from "@/lib/progress";
@@ -58,6 +60,7 @@ export default function SeriesDetailPage() {
   const params = useParams();
   const router = useRouter();
   const { user } = useAuth();
+  const toast = useToast();
   const isAdmin = user?.role === "admin";
   const id = String(params?.id || "");
   const [detail, setDetail] = useState<SeriesDetail | null>(null);
@@ -353,13 +356,17 @@ export default function SeriesDetailPage() {
               </button>
             </div>
             <div className="p-5">
-              <GroupMetadataSearch
+              <SeriesMetadataSearch
                 key={series.id}
                 seriesId={series.id}
+                libraryId={series.libraryId}
                 groupName={series.title}
                 contentType={series.contentType}
-                onApplied={async (success) => {
-                  if (success) await load();
+                onApplied={warning => {
+                  invalidateComicsCache();
+                  if (warning) toast.warning(warning);
+                  else toast.success("系列资料已更新");
+                  void load();
                 }}
               />
             </div>

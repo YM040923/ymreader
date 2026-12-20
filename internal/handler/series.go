@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -66,19 +67,39 @@ func (h *SeriesHandler) List(c *gin.Context) {
 		return
 	}
 	user := middleware.GetCurrentUser(c)
-	if user == nil || (user.Role != "admin" && len(libraryIDs) == 0) {
-		c.JSON(http.StatusOK, gin.H{"series": []store.SeriesSummary{}})
-		return
+	series := []store.SeriesSummary{}
+	if user != nil && (user.Role == "admin" || len(libraryIDs) > 0) {
+		series, err = store.ListSeriesSummaries(libraryIDs, getUserID(c), c.Query("search"))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list comic series"})
+			return
+		}
 	}
-	series, err := store.ListSeriesSummaries(libraryIDs, getUserID(c), c.Query("search"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list comic series"})
-		return
+	response := gin.H{}
+	if c.Request.URL.Query().Has("page") || c.Request.URL.Query().Has("pageSize") {
+		page, e1 := strconv.Atoi(c.DefaultQuery("page", "1"))
+		size, e2 := strconv.Atoi(c.DefaultQuery("pageSize", "30"))
+		if e1 != nil || e2 != nil || page <= 0 || size <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid pagination"})
+			return
+		}
+		size = min(size, 200)
+		total := len(series)
+		pages := 1 + max(0, total-1)/size
+		start := min(total, min(page-1, pages)*size)
+		series = series[start:min(total, start+size)]
+		response = gin.H{"total": total, "page": page, "pageSize": size, "totalPages": pages}
 	}
+	manage := map[string]bool{}
 	for index := range series {
-		series[index].CanManage, _ = store.UserCanManageLibrary(getUserID(c), series[index].LibraryID)
+		id := series[index].LibraryID
+		if _, found := manage[id]; !found {
+			manage[id], _ = store.UserCanManageLibrary(getUserID(c), id)
+		}
+		series[index].CanManage = manage[id]
 	}
-	c.JSON(http.StatusOK, gin.H{"series": series})
+	response["series"] = series
+	c.JSON(http.StatusOK, response)
 }
 
 func (h *SeriesHandler) Get(c *gin.Context) {

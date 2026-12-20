@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/nowen-reader/nowen-reader/internal/workmodel"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
 	"golang.org/x/text/unicode/norm"
@@ -17,6 +18,7 @@ import (
 
 var (
 	titleSortCollator = collate.New(language.Chinese, collate.IgnoreCase)
+	titleSortMu       sync.Mutex
 	titleSortFuncOnce sync.Once
 	titleSortFuncErr  error
 )
@@ -56,7 +58,9 @@ func BuildTitleSortKey(title string) string {
 		chunk := strings.TrimSpace(string(runes[i:j]))
 		if chunk != "" {
 			var buf collate.Buffer
+			titleSortMu.Lock()
 			key := titleSortCollator.KeyFromString(&buf, chunk)
+			titleSortMu.Unlock()
 			parts = append(parts, "t"+hex.EncodeToString(key))
 		}
 		i = j
@@ -105,6 +109,12 @@ func normalizeTitleForSort(title string) string {
 
 func registerTitleSortKeySQLFunction() error {
 	titleSortFuncOnce.Do(func() {
+		if titleSortFuncErr = sqlite.RegisterCollationUtf8("work_natural", workmodel.NaturalCompare); titleSortFuncErr != nil {
+			return
+		}
+		if titleSortFuncErr = sqlite.RegisterDeterministicScalarFunction("work_shelf_time", 2, shelfSortTime); titleSortFuncErr != nil {
+			return
+		}
 		titleSortFuncErr = sqlite.RegisterDeterministicScalarFunction("title_sort_key", 1, func(ctx *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			if len(args) == 0 || args[0] == nil {
 				return "", nil

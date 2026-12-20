@@ -10,8 +10,7 @@ type ScanRuleOpLog struct {
 	ID        int64     `json:"id"`
 	BatchID   string    `json:"batchId"`
 	ComicID   string    `json:"comicId,omitempty"`
-	GroupID   int       `json:"groupId,omitempty"`
-	Action    string    `json:"action"`              // ai_infer | auto_group | metadata_apply
+	Action    string    `json:"action"`              // ai_infer | metadata_apply | directory_organize
 	Status    string    `json:"status"`              // success | failed | skipped | dryRun
 	FromValue string    `json:"fromValue,omitempty"` // JSON 旧值
 	ToValue   string    `json:"toValue,omitempty"`   // JSON 新值
@@ -25,9 +24,9 @@ func InsertScanRuleOpLog(log ScanRuleOpLog) error {
 		return nil
 	}
 	_, err := db.Exec(
-		`INSERT INTO "ScanRuleOpLog" ("batchId","comicId","groupId","action","status","fromValue","toValue","message","createdAt")
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		log.BatchID, log.ComicID, log.GroupID, log.Action, log.Status,
+		`INSERT INTO "ScanRuleOpLog" ("batchId","comicId","action","status","fromValue","toValue","message","createdAt")
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		log.BatchID, log.ComicID, log.Action, log.Status,
 		log.FromValue, log.ToValue, log.Message,
 		time.Now().UTC(),
 	)
@@ -50,13 +49,13 @@ func ListScanRuleOpLogs(batchID string, limit int) ([]ScanRuleOpLog, error) {
 	var err error
 	if batchID != "" {
 		rows, err = db.Query(
-			`SELECT "id","batchId","comicId","groupId","action","status","fromValue","toValue","message","createdAt"
+			`SELECT "id","batchId","comicId","action","status","fromValue","toValue","message","createdAt"
 			 FROM "ScanRuleOpLog" WHERE "batchId" = ? ORDER BY "id" DESC LIMIT ?`,
 			batchID, limit,
 		)
 	} else {
 		rows, err = db.Query(
-			`SELECT "id","batchId","comicId","groupId","action","status","fromValue","toValue","message","createdAt"
+			`SELECT "id","batchId","comicId","action","status","fromValue","toValue","message","createdAt"
 			 FROM "ScanRuleOpLog" ORDER BY "id" DESC LIMIT ?`,
 			limit,
 		)
@@ -69,7 +68,7 @@ func ListScanRuleOpLogs(batchID string, limit int) ([]ScanRuleOpLog, error) {
 	var out []ScanRuleOpLog
 	for rows.Next() {
 		var l ScanRuleOpLog
-		if err := rows.Scan(&l.ID, &l.BatchID, &l.ComicID, &l.GroupID,
+		if err := rows.Scan(&l.ID, &l.BatchID, &l.ComicID,
 			&l.Action, &l.Status, &l.FromValue, &l.ToValue, &l.Message, &l.CreatedAt); err != nil {
 			continue
 		}

@@ -5,14 +5,20 @@ import { beaconReadingActivity, recordReadingActivity, type ReadingActivityPaylo
 
 interface ReadingActivityOptions {
   comicId: string;
+  sessionKey?: string;
   enabled: boolean;
   page: number;
   totalPages: number;
   trackProgress?: boolean;
+  workId?: string;
+  unitId?: string;
+  relativePage?: number;
+  positionRatio?: number;
 }
 
 interface ActiveReadingSession {
   comicId: string;
+  sessionKey: string;
   clientSessionId: string;
   page: number;
   totalPages: number;
@@ -20,6 +26,10 @@ interface ActiveReadingSession {
   sequence: number;
   trackProgress: boolean;
   finalized: boolean;
+  workId?: string;
+  unitId?: string;
+  relativePage?: number;
+  positionRatio?: number;
 }
 
 function createClientSessionId(): string {
@@ -34,28 +44,45 @@ function buildPayload(session: ActiveReadingSession, finalize: boolean): Reading
   return {
     clientSessionId: session.clientSessionId,
     page: session.page,
+    positionRatio: session.positionRatio,
     totalPages: session.totalPages,
     activeSeconds: session.activeSeconds,
     sequence: session.sequence,
     finalize,
     trackProgress: session.trackProgress,
+    ...(session.workId && session.unitId && session.relativePage !== undefined
+      ? {
+          workId: session.workId,
+          unitId: session.unitId,
+          relativePage: session.relativePage,
+        }
+      : {}),
   };
 }
 
 export function useReadingActivity({
   comicId,
+  sessionKey = comicId,
   enabled,
   page,
   totalPages,
   trackProgress = true,
+  workId,
+  unitId,
+  relativePage,
+  positionRatio,
 }: ReadingActivityOptions) {
   const hasPages = totalPages > 0;
   const sessionRef = useRef<ActiveReadingSession | null>(null);
   const session = sessionRef.current;
-  if (session?.comicId === comicId) {
+  if (enabled && session?.comicId === comicId && session?.sessionKey === sessionKey) {
     session.page = page;
+    session.positionRatio = positionRatio;
     session.totalPages = totalPages;
     session.trackProgress = trackProgress;
+    session.workId = workId;
+    session.unitId = unitId;
+    session.relativePage = relativePage;
   }
 
   const flush = useCallback(async (finalize = false) => {
@@ -74,6 +101,7 @@ export function useReadingActivity({
 
     const current: ActiveReadingSession = {
       comicId,
+      sessionKey,
       clientSessionId: createClientSessionId(),
       page,
       totalPages,
@@ -81,6 +109,10 @@ export function useReadingActivity({
       sequence: 0,
       trackProgress,
       finalized: false,
+      workId,
+      unitId,
+      relativePage,
+      positionRatio,
     };
     sessionRef.current = current;
 
@@ -112,13 +144,13 @@ export function useReadingActivity({
       }
       if (sessionRef.current === current) sessionRef.current = null;
     };
-  }, [comicId, enabled, flush, hasPages]);
+  }, [comicId, enabled, flush, hasPages, sessionKey]);
 
   useEffect(() => {
     if (!enabled || !sessionRef.current || sessionRef.current.finalized) return;
     const timer = window.setTimeout(() => { void flush(); }, 600);
     return () => window.clearTimeout(timer);
-  }, [enabled, flush, page, totalPages, trackProgress]);
+  }, [enabled, flush, page, positionRatio, relativePage, totalPages, trackProgress, unitId, workId]);
 
   const finish = useCallback(() => flush(true), [flush]);
   const flushNow = useCallback(() => flush(false), [flush]);

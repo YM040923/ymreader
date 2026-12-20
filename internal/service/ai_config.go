@@ -2,86 +2,90 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/nowen-reader/nowen-reader/internal/config"
 )
 
-// ============================================================
-// AI Configuration
-// ============================================================
-
 type CloudProvider = string
 
 type ProviderPreset struct {
-	Name           string   `json:"name"`
-	APIURL         string   `json:"apiUrl"`
-	DefaultModel   string   `json:"defaultModel"`
-	Models         []string `json:"models"`
-	SupportsVision bool     `json:"supportsVision"`
-	Region         string   `json:"region"`
+	Name         string   `json:"name"`
+	APIURL       string   `json:"apiUrl"`
+	DefaultModel string   `json:"defaultModel"`
+	Models       []string `json:"models"`
+	Region       string   `json:"region"`
+	// Legacy cover handler checks whether the adapter can submit an image.
+	// This is NOT evidence about a model and must not be advertised as such.
+	SupportsVision bool `json:"-"`
 }
 
+func aiPreset(region, name, base, model string, models ...string) ProviderPreset {
+	return ProviderPreset{Name: name, APIURL: base, DefaultModel: model, Models: models, Region: region, SupportsVision: true}
+}
+
+// Presets are suggestions only. Keep the web form and server on the same list.
 var ProviderPresets = map[string]ProviderPreset{
-	"openai":     {Name: "OpenAI", APIURL: "https://api.openai.com/v1", DefaultModel: "gpt-4o-mini", Models: []string{"gpt-4o", "gpt-4o-mini", "gpt-4.5-preview", "o1", "o1-mini", "o3-mini"}, SupportsVision: true, Region: "international"},
-	"anthropic":  {Name: "Anthropic (Claude)", APIURL: "https://api.anthropic.com", DefaultModel: "claude-sonnet-4-20250514", Models: []string{"claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"}, SupportsVision: true, Region: "international"},
-	"google":     {Name: "Google Gemini", APIURL: "https://generativelanguage.googleapis.com/v1beta", DefaultModel: "gemini-2.0-flash", Models: []string{"gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-pro"}, SupportsVision: true, Region: "international"},
-	"groq":       {Name: "Groq", APIURL: "https://api.groq.com/openai/v1", DefaultModel: "llama-3.3-70b-versatile", Models: []string{"llama-3.3-70b-versatile", "llama-3.1-8b-instant"}, SupportsVision: false, Region: "international"},
-	"mistral":    {Name: "Mistral AI", APIURL: "https://api.mistral.ai/v1", DefaultModel: "mistral-small-latest", Models: []string{"mistral-large-latest", "mistral-small-latest"}, SupportsVision: true, Region: "international"},
-	"cohere":     {Name: "Cohere", APIURL: "https://api.cohere.com/v2", DefaultModel: "command-r-plus", Models: []string{"command-r-plus", "command-r"}, SupportsVision: false, Region: "international"},
-	"deepseek":   {Name: "DeepSeek (深度求索)", APIURL: "https://api.deepseek.com", DefaultModel: "deepseek-chat", Models: []string{"deepseek-chat", "deepseek-reasoner"}, SupportsVision: false, Region: "china"},
-	"zhipu":      {Name: "Zhipu AI (智谱清言)", APIURL: "https://open.bigmodel.cn/api/paas/v4", DefaultModel: "glm-4v-flash", Models: []string{"glm-4v-flash", "glm-4-flash", "glm-4-plus"}, SupportsVision: true, Region: "china"},
-	"qwen":       {Name: "Alibaba Qwen (通义千问)", APIURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", DefaultModel: "qwen-vl-plus", Models: []string{"qwen-turbo", "qwen-plus", "qwen-max", "qwen-vl-plus"}, SupportsVision: true, Region: "china"},
-	"doubao":     {Name: "Doubao (豆包/字节跳动)", APIURL: "https://ark.cn-beijing.volces.com/api/v3", DefaultModel: "doubao-1.5-pro-32k", Models: []string{"doubao-1.5-pro-32k", "doubao-1.5-lite-32k"}, SupportsVision: true, Region: "china"},
-	"moonshot":   {Name: "Moonshot AI (月之暗面)", APIURL: "https://api.moonshot.cn/v1", DefaultModel: "moonshot-v1-8k", Models: []string{"moonshot-v1-8k", "moonshot-v1-32k"}, SupportsVision: false, Region: "china"},
-	"baichuan":   {Name: "Baichuan (百川智能)", APIURL: "https://api.baichuan-ai.com/v1", DefaultModel: "Baichuan4", Models: []string{"Baichuan4", "Baichuan3-Turbo"}, SupportsVision: false, Region: "china"},
-	"minimax":    {Name: "MiniMax", APIURL: "https://api.minimax.chat/v1", DefaultModel: "MiniMax-Text-01", Models: []string{"MiniMax-Text-01"}, SupportsVision: false, Region: "china"},
-	"stepfun":    {Name: "StepFun (阶跃星辰)", APIURL: "https://api.stepfun.com/v1", DefaultModel: "step-1v-8k", Models: []string{"step-2-16k", "step-1v-8k"}, SupportsVision: true, Region: "china"},
-	"yi":         {Name: "Yi (零一万物)", APIURL: "https://api.lingyiwanwu.com/v1", DefaultModel: "yi-vision", Models: []string{"yi-large", "yi-medium", "yi-vision"}, SupportsVision: true, Region: "china"},
-	"compatible": {Name: "Custom (OpenAI Compatible)", APIURL: "", DefaultModel: "", Models: nil, SupportsVision: true, Region: "international"},
+	"openai":     aiPreset("international", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", "gpt-4o", "gpt-4o-mini", "gpt-4.5-preview", "o1", "o1-mini", "o3-mini"),
+	"anthropic":  aiPreset("international", "Anthropic (Claude)", "https://api.anthropic.com", "claude-sonnet-4-20250514", "claude-sonnet-4-20250514", "claude-3-5-haiku-20241022", "claude-3-5-sonnet-20241022"),
+	"google":     aiPreset("international", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.0-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-pro", "gemini-1.5-flash"),
+	"groq":       aiPreset("international", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768", "gemma2-9b-it"),
+	"mistral":    aiPreset("international", "Mistral AI", "https://api.mistral.ai/v1", "mistral-small-latest", "mistral-large-latest", "mistral-small-latest", "pixtral-large-latest", "codestral-latest"),
+	"cohere":     aiPreset("international", "Cohere", "https://api.cohere.ai/compatibility/v1", "command-r-plus", "command-r-plus", "command-r", "command-light"),
+	"deepseek":   aiPreset("china", "DeepSeek (深度求索)", "https://api.deepseek.com", "deepseek-chat", "deepseek-chat", "deepseek-reasoner"),
+	"zhipu":      aiPreset("china", "Zhipu AI (智谱清言)", "https://open.bigmodel.cn/api/paas/v4", "glm-4v-flash", "glm-4v-flash", "glm-4-flash", "glm-4-plus", "glm-4-long", "glm-4v-plus"),
+	"qwen":       aiPreset("china", "Alibaba Qwen (通义千问)", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-vl-plus", "qwen-turbo", "qwen-plus", "qwen-max", "qwen-vl-plus", "qwen-vl-max"),
+	"doubao":     aiPreset("china", "Doubao (豆包/字节跳动)", "https://ark.cn-beijing.volces.com/api/v3", "doubao-1.5-pro-32k", "doubao-1.5-pro-32k", "doubao-1.5-lite-32k", "doubao-1.5-vision-pro-32k"),
+	"moonshot":   aiPreset("china", "Moonshot AI (月之暗面)", "https://api.moonshot.cn/v1", "moonshot-v1-8k", "moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"),
+	"baichuan":   aiPreset("china", "Baichuan (百川智能)", "https://api.baichuan-ai.com/v1", "Baichuan4", "Baichuan4", "Baichuan3-Turbo", "Baichuan3-Turbo-128k"),
+	"minimax":    aiPreset("china", "MiniMax", "https://api.minimax.chat/v1", "MiniMax-Text-01", "MiniMax-Text-01", "abab6.5s-chat"),
+	"stepfun":    aiPreset("china", "StepFun (阶跃星辰)", "https://api.stepfun.com/v1", "step-1v-8k", "step-2-16k", "step-1-8k", "step-1v-8k", "step-1v-32k"),
+	"yi":         aiPreset("china", "Yi (零一万物)", "https://api.lingyiwanwu.com/v1", "yi-vision", "yi-large", "yi-medium", "yi-vision", "yi-large-turbo"),
+	"compatible": aiPreset("international", "Custom", "", ""),
 }
 
 type AIConfig struct {
-	EnableCloudAI bool   `json:"enableCloudAI"`
-	CloudProvider string `json:"cloudProvider"`
-	CloudAPIKey   string `json:"cloudApiKey"`
-	CloudAPIURL   string `json:"cloudApiUrl"`
-	CloudModel    string `json:"cloudModel"`
-	MaxTokens     int    `json:"maxTokens"`  // 0-1: 最大输出 token 数，0 表示使用默认值
-	MaxRetries    int    `json:"maxRetries"` // 0-2: 最大重试次数，0 表示不重试
+	EnableCloudAI bool       `json:"enableCloudAI"`
+	CloudProvider string     `json:"cloudProvider"`
+	CloudAPIKey   string     `json:"cloudApiKey"`
+	CloudAPIURL   string     `json:"cloudApiUrl"`
+	CloudModel    string     `json:"cloudModel"`
+	CloudProtocol AIProtocol `json:"cloudProtocol,omitempty"`
+	MaxTokens     int        `json:"maxTokens"`
+	MaxRetries    int        `json:"maxRetries"`
 
-	// 本地模型配置
+	Profiles         []AIProfile       `json:"profiles,omitempty"`
+	DefaultProfileID string            `json:"defaultProfileId,omitempty"`
+	FeatureProfiles  map[string]string `json:"featureProfiles,omitempty"`
+
 	EnableLocalAI   bool   `json:"enableLocalAI"`
-	LocalEngine     string `json:"localEngine"`     // llama.cpp / vllm / custom
-	LocalBinaryPath string `json:"localBinaryPath"` // llama-server 可执行文件路径
-	LocalModelPath  string `json:"localModelPath"`  // GGUF 模型文件路径
-	LocalHost       string `json:"localHost"`        // 绑定地址，默认 127.0.0.1
-	LocalPort       int    `json:"localPort"`        // 端口，默认 11435
-	ContextSize     int    `json:"contextSize"`      // 上下文大小，默认 8192
-	Threads         int    `json:"threads"`          // CPU 线程数，默认 0 (自动)
-	GPULayers       string `json:"gpuLayers"`        // GPU 层数，"auto" 或数字
+	LocalEngine     string `json:"localEngine"`
+	LocalBinaryPath string `json:"localBinaryPath"`
+	LocalModelPath  string `json:"localModelPath"`
+	LocalHost       string `json:"localHost"`
+	LocalPort       int    `json:"localPort"`
+	ContextSize     int    `json:"contextSize"`
+	Threads         int    `json:"threads"`
+	GPULayers       string `json:"gpuLayers"`
+
+	transport http.RoundTripper // per-call test seam; never loaded from settings
 }
 
 var defaultAIConfig = AIConfig{
-	EnableCloudAI: false,
 	CloudProvider: "openai",
-	CloudAPIKey:   "",
 	CloudAPIURL:   "https://api.openai.com/v1",
 	CloudModel:    "gpt-4o-mini",
 	MaxTokens:     2000,
 	MaxRetries:    2,
-
-	// 本地模型默认值
-	EnableLocalAI:   false,
-	LocalEngine:     "llama.cpp",
-	LocalBinaryPath: "",
-	LocalModelPath:  "",
-	LocalHost:       "127.0.0.1",
-	LocalPort:       11435,
-	ContextSize:     8192,
-	Threads:         0,
-	GPULayers:       "auto",
+	LocalEngine:   "llama.cpp",
+	LocalHost:     "127.0.0.1",
+	LocalPort:     11435,
+	ContextSize:   8192,
+	GPULayers:     "auto",
 }
 
 func aiConfigPath() string {
@@ -89,25 +93,79 @@ func aiConfigPath() string {
 }
 
 func LoadAIConfig() AIConfig {
-	cfg := defaultAIConfig
-	data, err := os.ReadFile(aiConfigPath())
+	cfg, err := ReadAIConfig()
 	if err != nil {
-		return cfg
-	}
-	_ = json.Unmarshal(data, &cfg)
-	// 兼容旧配置：如果 maxTokens 为 0，使用默认值
-	if cfg.MaxTokens <= 0 {
-		cfg.MaxTokens = defaultAIConfig.MaxTokens
-	}
-	if cfg.MaxRetries < 0 {
-		cfg.MaxRetries = 0
+		return defaultAIConfig
 	}
 	return cfg
 }
 
+// ReadAIConfig lets the editor distinguish a new installation from an unreadable
+// file. Opening settings never writes, migrates, tests or refreshes a model.
+func ReadAIConfig() (AIConfig, error) {
+	cfg := defaultAIConfig
+	data, err := os.ReadFile(aiConfigPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return AIConfig{}, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return AIConfig{}, err
+	}
+	if err := cfg.normalize(); err != nil {
+		return AIConfig{}, err
+	}
+	return cfg, nil
+}
+
+func (cfg *AIConfig) normalize() error {
+	if cfg.MaxTokens <= 0 {
+		cfg.MaxTokens = defaultAIConfig.MaxTokens
+	}
+	cfg.MaxRetries = normalizeAIRetryCount(cfg.MaxRetries)
+	cfg.CloudProvider = strings.TrimSpace(cfg.CloudProvider)
+	cfg.CloudAPIURL = strings.TrimSpace(cfg.CloudAPIURL)
+	cfg.CloudModel = strings.TrimSpace(cfg.CloudModel)
+	cfg.CloudAPIKey = strings.TrimSpace(cfg.CloudAPIKey)
+	if len(cfg.Profiles) != 0 {
+		p, ok := cfg.profile(cfg.DefaultProfileID)
+		if !ok {
+			return errors.New("找不到默认 AI 服务")
+		}
+		// Keep the flat contract used by existing feature guards and clients.
+		cfg.useProfile(p)
+	}
+	return nil
+}
+
 func SaveAIConfig(cfg AIConfig) error {
-	dir := filepath.Dir(aiConfigPath())
-	os.MkdirAll(dir, 0755)
-	data, _ := json.MarshalIndent(cfg, "", "  ")
-	return os.WriteFile(aiConfigPath(), data, 0644)
+	if err := cfg.normalize(); err != nil {
+		return err
+	}
+	path := aiConfigPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	// A short write or full disk must not destroy the last working credentials.
+	f, err := os.CreateTemp(dir, ".ai-config-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }

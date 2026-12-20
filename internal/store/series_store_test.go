@@ -280,3 +280,214 @@ func TestSeriesMetadataAndTagsSurviveDirectoryRefresh(t *testing.T) {
 		t.Fatalf("metadata lock kept a stale directory series: %#v", removed.Series)
 	}
 }
+
+func TestReplaceDetectedSeriesSeedsNewSeriesMetadataFromRepresentativeComic(t *testing.T) {
+	setupTestDB(t)
+
+	library := &model.Library{
+		ID: "series-seed-library", Name: "Series Seed", Type: "comic", RootPath: t.TempDir(),
+		Enabled: true, DefaultAccess: "public", ScanEnabled: true,
+	}
+	if err := CreateLibrary(library); err != nil {
+		t.Fatal(err)
+	}
+	ratingAt := time.Date(2026, 8, 5, 1, 2, 3, 0, time.UTC)
+	if _, err := DB().Exec(`
+		INSERT INTO "Comic" (
+			"id", "filename", "title", "type", "libraryId", "relativePath",
+			"author", "description", "year", "publisher", "language", "genre",
+			"externalRating", "externalRatingMax", "externalRatingSource", "externalRatingUpdatedAt"
+		) VALUES (?, ?, ?, 'comic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, "series-seed-1", "第一话.cbz", "第一话", library.ID, "作品/第一话.cbz",
+		"作品作者", "作品简介", 2026, "作品出版社", "zh-CN", "奇幻",
+		9.2, 10.0, "bangumi", ratingAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB().Exec(`
+		INSERT INTO "Comic" ("id", "filename", "title", "type", "libraryId", "relativePath")
+		VALUES ('series-seed-2', '第二话.cbz', '第二话', 'comic', ?, '作品/第二话.cbz')
+	`, library.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddTagsToComic("series-seed-1", []string{"冒险", "连载中"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ReplaceDetectedSeries(library.ID, []DetectedSeries{{
+		ID:               "series-seed-work",
+		LibraryID:        library.ID,
+		RootRelativePath: "作品",
+		Title:            "作品",
+		SortTitle:        "作品",
+		CoverComicID:     "series-seed-1",
+		Items: []DetectedSeriesItem{
+			{ComicID: "series-seed-1", SortIndex: 0, DisplayLabel: "第一话"},
+			{ComicID: "series-seed-2", SortIndex: 1, DisplayLabel: "第二话"},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := GetSeriesDetail("series-seed-work", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail == nil {
+		t.Fatal("newly detected series was not persisted")
+	}
+	got := detail.Series
+	if got.Title != "作品" || got.Author != "作品作者" || got.Description != "作品简介" ||
+		got.Publisher != "作品出版社" || got.Language != "zh-CN" || got.Genre != "奇幻" ||
+		got.Year == nil || *got.Year != 2026 {
+		t.Fatalf("representative metadata was not seeded without replacing Work title: %#v", got)
+	}
+	if got.ExternalRating == nil || *got.ExternalRating != 9.2 ||
+		got.ExternalRatingMax == nil || *got.ExternalRatingMax != 10 ||
+		got.ExternalRatingSource != "bangumi" || got.ExternalRatingUpdatedAt == nil ||
+		!got.ExternalRatingUpdatedAt.Equal(ratingAt) {
+		t.Fatalf("representative external rating was not seeded: %#v", got)
+	}
+	if len(got.Tags) != 2 {
+		t.Fatalf("representative tags were not seeded: %#v", got.Tags)
+	}
+}
+
+func TestUpdateSeriesMetadataUsesSubsecondUpdatedAtForWorkCacheInvalidation(t *testing.T) {
+	setupTestDB(t)
+	library := &model.Library{
+		ID: "series-updated-at-library", Name: "Series UpdatedAt", Type: "comic", RootPath: t.TempDir(),
+		Enabled: true, DefaultAccess: "public", ScanEnabled: true,
+	}
+	if err := CreateLibrary(library); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"series-updated-at-1", "series-updated-at-2"} {
+		if _, err := DB().Exec(`
+			INSERT INTO "Comic" ("id", "filename", "title", "type", "libraryId", "relativePath")
+			VALUES (?, ?, ?, 'comic', ?, ?)
+		`, id, id+".cbz", id, library.ID, "作品/"+id+".cbz"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ReplaceDetectedSeries(library.ID, []DetectedSeries{{
+		ID: "series-updated-at-work", LibraryID: library.ID, RootRelativePath: "作品",
+		Title: "作品", SortTitle: "作品", CoverComicID: "series-updated-at-1",
+		Items: []DetectedSeriesItem{
+			{ComicID: "series-updated-at-1", SortIndex: 0},
+			{ComicID: "series-updated-at-2", SortIndex: 1},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	firstAuthor := "甲乙"
+	if err := UpdateSeriesMetadata("series-updated-at-work", SeriesMetadataUpdate{Author: &firstAuthor}); err != nil {
+		t.Fatal(err)
+	}
+	var firstUpdatedAt string
+	if err := DB().QueryRow(`SELECT CAST("updatedAt" AS TEXT) FROM "ComicSeries" WHERE "id" = 'series-updated-at-work'`).Scan(&firstUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	secondAuthor := "丙丁"
+	if err := UpdateSeriesMetadata("series-updated-at-work", SeriesMetadataUpdate{Author: &secondAuthor}); err != nil {
+		t.Fatal(err)
+	}
+	var secondUpdatedAt string
+	if err := DB().QueryRow(`SELECT CAST("updatedAt" AS TEXT) FROM "ComicSeries" WHERE "id" = 'series-updated-at-work'`).Scan(&secondUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if firstUpdatedAt == secondUpdatedAt {
+		t.Fatalf("same-second metadata updates reused updatedAt %q", firstUpdatedAt)
+	}
+}
+
+func TestUpdateSeriesUsesSubsecondUpdatedAtForWorkCacheInvalidation(t *testing.T) {
+	setupTestDB(t)
+	library := &model.Library{
+		ID: "series-structure-updated-at-library", Name: "Series Structure UpdatedAt",
+		Type: "comic", RootPath: t.TempDir(), Enabled: true, DefaultAccess: "public", ScanEnabled: true,
+	}
+	if err := CreateLibrary(library); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB().Exec(`
+		INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title", "sortTitle")
+		VALUES ('series-structure-updated-at-work', ?, '作品', '作品', '作品')
+	`, library.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := UpdateSeries("series-structure-updated-at-work", "作品甲", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	var firstUpdatedAt string
+	if err := DB().QueryRow(`SELECT CAST("updatedAt" AS TEXT) FROM "ComicSeries" WHERE "id" = 'series-structure-updated-at-work'`).Scan(&firstUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSeries("series-structure-updated-at-work", "作品乙", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	var secondUpdatedAt string
+	if err := DB().QueryRow(`SELECT CAST("updatedAt" AS TEXT) FROM "ComicSeries" WHERE "id" = 'series-structure-updated-at-work'`).Scan(&secondUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if firstUpdatedAt == secondUpdatedAt {
+		t.Fatalf("same-second series updates reused updatedAt %q", firstUpdatedAt)
+	}
+}
+
+func TestScrapedSingleChapterMetadataMigratesWhenSecondChapterCreatesSeries(t *testing.T) {
+	setupTestDB(t)
+	library := &model.Library{
+		ID: "series-host-transition-library", Name: "Host Transition", Type: "comic", RootPath: t.TempDir(),
+		Enabled: true, DefaultAccess: "public", ScanEnabled: true,
+	}
+	if err := CreateLibrary(library); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB().Exec(`
+		INSERT INTO "Comic" (
+			"id", "filename", "title", "type", "libraryId", "relativePath",
+			"author", "description", "publisher", "language", "genre", "metadataSource",
+			"coverImageUrl", "coverAspectRatio", "externalRating", "externalRatingMax", "externalRatingSource"
+		) VALUES (
+			'host-transition-1', '第一话.cbz', '刮削后的作品标题', 'comic', ?, '作品/第一话.cbz',
+			'作品作者', '作品简介', '出版社', 'zh-CN', '奇幻', 'bangumi',
+			'https://example.test/work-cover.jpg', 0.68, 9.1, 10, 'bangumi'
+		)
+	`, library.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DB().Exec(`
+		INSERT INTO "Comic" ("id", "filename", "title", "type", "libraryId", "relativePath")
+		VALUES ('host-transition-2', '第二话.cbz', '第二话', 'comic', ?, '作品/第二话.cbz')
+	`, library.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ReplaceDetectedSeries(library.ID, []DetectedSeries{{
+		ID: "host-transition-series", LibraryID: library.ID, RootRelativePath: "作品",
+		Title: "作品", SortTitle: "作品", CoverComicID: "host-transition-1",
+		Items: []DetectedSeriesItem{
+			{ComicID: "host-transition-1", SortIndex: 0, DisplayLabel: "第一话"},
+			{ComicID: "host-transition-2", SortIndex: 1, DisplayLabel: "第二话"},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var title, coverURL, metadataSource string
+	var coverAspectRatio float64
+	var metadataLocked bool
+	if err := DB().QueryRow(`
+		SELECT "title", "coverUrl", "metadataSource", "coverAspectRatio", "metadataLocked"
+		FROM "ComicSeries" WHERE "id" = 'host-transition-series'
+	`).Scan(&title, &coverURL, &metadataSource, &coverAspectRatio, &metadataLocked); err != nil {
+		t.Fatal(err)
+	}
+	if title != "刮削后的作品标题" || coverURL != "https://example.test/work-cover.jpg" ||
+		metadataSource != "bangumi" || coverAspectRatio != 0.68 || !metadataLocked {
+		t.Fatalf("Comic -> Series metadata migration incomplete: title=%q cover=%q source=%q ratio=%v locked=%v",
+			title, coverURL, metadataSource, coverAspectRatio, metadataLocked)
+	}
+}

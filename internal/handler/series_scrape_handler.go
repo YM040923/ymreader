@@ -3,6 +3,8 @@ package handler
 import (
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -48,11 +50,11 @@ func (h *SeriesHandler) ScrapeMetadata(c *gin.Context) {
 	}
 	body.ContentType = detectSeriesContentType(detail)
 	body.Sources = filterSeriesMetadataSources(body.Sources, body.ContentType)
-	results := service.SearchMetadata(body.Query, body.Sources, body.Lang, body.ContentType)
+	results, notice := service.ManualMetadataSearch(body.Query, body.Sources, body.Lang, body.ContentType)
 	if results == nil {
 		results = []service.ComicMetadata{}
 	}
-	c.JSON(http.StatusOK, gin.H{"results": results, "detectedContentType": body.ContentType})
+	c.JSON(http.StatusOK, gin.H{"results": results, "notice": notice, "detectedContentType": body.ContentType})
 }
 
 func (h *SeriesHandler) ApplyScrapedMetadata(c *gin.Context) {
@@ -80,42 +82,42 @@ func (h *SeriesHandler) ApplyScrapedMetadata(c *gin.Context) {
 	applyAll := len(fields) == 0
 	shouldApply := func(field string) bool { return applyAll || fields[field] }
 	meta := body.Metadata
+	if !meta.ManualReplacementAllowed() {
+		body.Overwrite = false
+	}
+	if !body.Overwrite && (detail.Series.MetadataLocked || service.ManualMetadata(detail.Series.MetadataSource)) {
+		c.JSON(http.StatusOK, gin.H{"success": false, "status": "skipped", "message": "资料已锁定，请勾选覆盖后应用"})
+		return
+	}
 	update := store.SeriesMetadataUpdate{}
 	metadataChanged := false
 
-	if meta.Title != "" && shouldApply("title") && (body.Overwrite || detail.Series.Title == "") {
-		update.Title = &meta.Title
-		metadataChanged = true
+	put := func(key, current, value string, dst **string) {
+		value = strings.TrimSpace(value)
+		if value != "" && value != current && shouldApply(key) && (body.Overwrite || current == "") {
+			*dst = &value
+			metadataChanged = true
+		}
 	}
-	if meta.Author != "" && shouldApply("author") && (body.Overwrite || detail.Series.Author == "") {
-		update.Author = &meta.Author
-		metadataChanged = true
-	}
-	if meta.Description != "" && shouldApply("description") && (body.Overwrite || detail.Series.Description == "") {
-		update.Description = &meta.Description
-		metadataChanged = true
-	}
-	if meta.Genre != "" && shouldApply("genre") && (body.Overwrite || detail.Series.Genre == "") {
-		update.Genre = &meta.Genre
-		metadataChanged = true
-	}
-	if meta.Publisher != "" && shouldApply("publisher") && (body.Overwrite || detail.Series.Publisher == "") {
-		update.Publisher = &meta.Publisher
-		metadataChanged = true
-	}
-	if meta.Language != "" && shouldApply("language") && (body.Overwrite || detail.Series.Language == "") {
-		update.Language = &meta.Language
-		metadataChanged = true
-	}
-	if meta.Year != nil && shouldApply("year") && (body.Overwrite || detail.Series.Year == nil) {
+	put("title", detail.Series.Title, meta.Title, &update.Title)
+	put("author", detail.Series.Author, meta.Author, &update.Author)
+	put("description", detail.Series.Description, meta.Description, &update.Description)
+	put("genre", detail.Series.Genre, meta.Genre, &update.Genre)
+	put("publisher", detail.Series.Publisher, meta.Publisher, &update.Publisher)
+	put("language", detail.Series.Language, meta.Language, &update.Language)
+	if meta.Year != nil && shouldApply("year") && (detail.Series.Year == nil || body.Overwrite && *detail.Series.Year != *meta.Year) {
 		update.Year = meta.Year
 		metadataChanged = true
 	}
-	if meta.CoverURL != "" && shouldApply("cover") {
-		update.CoverURL = &meta.CoverURL
-		metadataChanged = true
+	var coverErr error
+	if strings.TrimSpace(meta.CoverURL) != "" && shouldApply("cover") && (body.Overwrite || detail.Series.StoredCoverURL == "" && detail.Series.CoverComicID == "") {
+		update.CoverAspectRatio, coverErr = service.PrepareSelectedSeriesCover(c.Request.Context(), detail.Series, meta.CoverURL)
+		if coverErr == nil {
+			update.CoverURL = &meta.CoverURL
+			metadataChanged = true
+		}
 	}
-	if meta.ExternalRating != nil && shouldApply("rating") {
+	if meta.ExternalRating != nil && shouldApply("rating") && (body.Overwrite || detail.Series.ExternalRating == nil) {
 		update.ExternalRating = meta.ExternalRating
 		update.ExternalRatingMax = meta.ExternalRatingMax
 		update.ExternalRatingSource = &meta.ExternalRatingSource
@@ -123,60 +125,68 @@ func (h *SeriesHandler) ApplyScrapedMetadata(c *gin.Context) {
 		update.ExternalRatingUpdatedAt = &now
 		metadataChanged = true
 	}
-	if meta.Genre != "" && shouldApply("tags") {
-		metadataChanged = true
+	var tags []string
+	if shouldApply("tags") {
+		tags = service.MetadataTagNames(meta)
+	}
+	if len(tags) > 0 {
+		if !body.Overwrite {
+			for _, tag := range detail.Series.Tags {
+				if !slices.Contains(tags, tag.Name) {
+					tags = append(tags, tag.Name)
+				}
+			}
+		}
+		if !service.SameMetadataTags(detail.Series.Tags, tags) {
+			if err := store.SetSeriesTags(detail.Series.ID, tags); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存目录作品标签失败"})
+				return
+			}
+			metadataChanged = true
+		}
 	}
 	if metadataChanged {
 		metadataLocked := true
 		update.MetadataLocked = &metadataLocked
-	}
-	if err := store.UpdateSeriesMetadata(detail.Series.ID, update); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "应用目录作品元数据失败"})
-		return
-	}
-
-	if meta.Genre != "" && shouldApply("tags") {
-		existing, _ := store.GetSeriesTags(detail.Series.ID)
-		names := make([]string, 0, len(existing))
-		seen := make(map[string]struct{}, len(existing))
-		for _, tag := range existing {
-			names = append(names, tag.Name)
-			seen[tag.Name] = struct{}{}
+		if meta.Source != "" && (body.Overwrite || detail.Series.MetadataSource == "") {
+			update.MetadataSource = &meta.Source
 		}
-		for _, name := range splitAndTrim(meta.Genre) {
-			if _, exists := seen[name]; !exists {
-				names = append(names, name)
-				seen[name] = struct{}{}
-			}
-		}
-		if err := store.SetSeriesTags(detail.Series.ID, names); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存目录作品标签失败"})
+		if err := store.UpdateSeriesMetadata(detail.Series.ID, update); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "应用目录作品元数据失败"})
 			return
 		}
-		if body.SyncTags {
-			_, _, _, _ = store.SyncSeriesTagsToItems(detail.Series.ID)
-		}
 	}
-	if meta.CoverURL != "" && shouldApply("cover") {
-		go service.DownloadSeriesCover(detail.Series.ID, meta.CoverURL)
-	}
-
 	var syncSuccess, syncErrors int
-	if body.SyncToVolumes {
+	if body.SyncToVolumes || body.SyncTags && len(tags) > 0 {
 		ids, err := store.GetSeriesMemberComicIDs(detail.Series.ID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "目录作品阅读单元加载失败"})
 			return
 		}
-		syncSuccess, syncErrors, _ = syncMetadataToComicIDs(ids, meta, fields, body.Overwrite, body.SyncRating)
+		if !body.SyncTags {
+			tags = nil
+		}
+		if !body.SyncToVolumes {
+			meta = service.ComicMetadata{}
+		} else if !applyAll {
+			meta = service.SelectedMetadata(meta, fields)
+		}
+		syncSuccess, syncErrors, _ = syncScrapedVolumes(ids, meta, tags, body.Overwrite, body.SyncRating)
 	}
 	updated, err := store.GetSeriesDetail(detail.Series.ID, getUserID(c))
 	if err != nil || updated == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "目录作品元数据已保存，但刷新详情失败"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success":     true,
+	outcome := service.MetadataOutcome(metadataChanged || syncSuccess > 0, coverErr)
+	message := ""
+	if outcome != nil {
+		message = outcome.Error()
+	}
+	completeWorkMutation(c, gin.H{
+		"success":     outcome == nil && syncErrors == 0,
+		"status":      service.MetadataStatus(outcome),
+		"message":     message,
 		"series":      updated.Series,
 		"syncSuccess": syncSuccess,
 		"syncErrors":  syncErrors,
@@ -271,11 +281,15 @@ func filterSeriesMetadataSources(sources []string, contentType string) []string 
 		return nil
 	}
 	allowed := map[string]bool{
-		"anilist":       contentType == "comic",
-		"bangumi":       contentType == "comic",
-		"mangadex":      contentType == "comic",
-		"mangaupdates":  contentType == "comic",
-		"kitsu":         contentType == "comic",
+		"anilist":      contentType == "comic",
+		"bangumi":      contentType == "comic",
+		"mangadex":     contentType == "comic",
+		"mangaupdates": contentType == "comic",
+		"kitsu":        contentType == "comic",
+		// 腾讯动漫：中文正版源，只对漫画有意义。
+		// 不进默认源列表，避免批量刮削时用中文名覆盖日漫已有元数据。
+		"tencent":       contentType == "comic",
+		"bilibili":      contentType == "comic",
 		"googlebooks":   contentType == "novel",
 		"bangumi_novel": contentType == "novel",
 		"anilist_novel": contentType == "novel",

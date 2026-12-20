@@ -7,7 +7,6 @@ import {
   Info,
   Heart,
   HeartOff,
-  FolderInput,
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
@@ -33,7 +32,6 @@ interface ComicContextMenuProps {
   onRead: (id: string) => void;
   onDetail: (id: string) => void;
   onToggleFavorite: (id: string) => void;
-  onAddToGroup: (id: string) => void;
   onDelete: (id: string) => void;
 }
 
@@ -50,7 +48,6 @@ export default function ComicContextMenu({
   onRead,
   onDetail,
   onToggleFavorite,
-  onAddToGroup,
   onDelete,
 }: ComicContextMenuProps) {
   const t = useTranslation();
@@ -119,12 +116,6 @@ export default function ComicContextMenu({
       hidden: !isAdmin || !canFavorite,
     },
     {
-      key: "addToGroup",
-      label: t.contextMenu?.addToGroup || "加入合集",
-      icon: <FolderInput className="h-3.5 w-3.5" />,
-      hidden: !isAdmin,
-    },
-    {
       key: "delete",
       label: confirmDelete
         ? (t.contextMenu?.confirmDelete || "确认删除？")
@@ -147,10 +138,6 @@ export default function ComicContextMenu({
         break;
       case "favorite":
         onToggleFavorite(comicId);
-        onClose();
-        break;
-      case "addToGroup":
-        onAddToGroup(comicId);
         onClose();
         break;
       case "delete":

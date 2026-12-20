@@ -58,13 +58,16 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 	}
 
 	isZh := strings.HasPrefix(lang, "zh")
-	var results []ComicMetadata
+	if data.Data == nil {
+		return nil
+	}
+	results := make([]ComicMetadata, 0, len(data.Data))
 
 	for _, manga := range data.Data {
 		attrs := manga.Attributes
 
 		// Title
-		title := pickLangValue(attrs.Title, lang)
+		title := pickMangaDexLocalizedValue(attrs.Title, attrs.AltTitles, lang)
 
 		// Description
 		desc := pickLangValue(attrs.Description, lang)
@@ -121,6 +124,7 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 
 		results = append(results, ComicMetadata{
 			Title:       title,
+			Aliases:     metadataTitleVariants(attrs.Title, attrs.AltTitles...),
 			Author:      strings.Join(authors, ", "),
 			Year:        attrs.Year,
 			Description: desc,
@@ -128,7 +132,44 @@ func SearchMangaDex(query, lang string) []ComicMetadata {
 			Language:    attrs.OriginalLanguage,
 			CoverURL:    coverURL,
 			Source:      "mangadex",
+			providerID:  manga.ID,
 		})
 	}
 	return results
+}
+
+func pickMangaDexLocalizedValue(primary map[string]string, alternatives []map[string]string, lang string) string {
+	if strings.HasPrefix(strings.ToLower(lang), "zh") {
+		all := append([]map[string]string{primary}, alternatives...)
+		// First pass: an explicit script variant anywhere in the result set.
+		// MangaDex often puts a Traditional zh title in the primary map and the
+		// Simplified alt title in alternatives; scanning each map in isolation
+		// would otherwise return the Traditional title first.
+		exactKeys := []string{"zh-hans", "zh-cn", "zh-sg"}
+		if isTraditionalChineseLang(lang) {
+			exactKeys = []string{"zh-hant", "zh-tw", "zh-hk"}
+		}
+		for _, values := range all {
+			for _, key := range exactKeys {
+				if value := strings.TrimSpace(values[key]); value != "" {
+					return value
+				}
+			}
+		}
+		// Second pass: generic zh after every explicit variant has been checked.
+		for _, values := range all {
+			if value := strings.TrimSpace(values["zh"]); value != "" {
+				return value
+			}
+		}
+	}
+	if value := pickLangValue(primary, lang); value != "" {
+		return value
+	}
+	for _, values := range alternatives {
+		if value := pickLangValue(values, lang); value != "" {
+			return value
+		}
+	}
+	return ""
 }

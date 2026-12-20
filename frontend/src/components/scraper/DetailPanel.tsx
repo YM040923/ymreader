@@ -1,7 +1,7 @@
 ﻿"use client";
 
 import { useState, useCallback, useEffect, useRef } from "react";
-import Image from "next/image";
+import { ScraperCover } from "./ScraperCover";
 import {
   X, User, Globe, Bookmark, Tag, Clock, Calendar, Languages, FileText,
   Star, Heart, Pencil, CheckCircle, AlertCircle, Loader2, Search,
@@ -11,6 +11,9 @@ import {
 import { useTranslation, useLocale } from "@/lib/i18n";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { MetadataSearch } from "@/components/MetadataSearch";
+import { useToast } from "@/components/Toast";
+import { usePlatformCoverSearch } from "@/hooks/useMetadataSources";
+import { invalidateWorksCache } from "@/hooks/useWorks";
 import {
   updateComicMetadata,
   removeComicTag,
@@ -47,9 +50,58 @@ export function DetailPanel({
   onRefresh: () => void;
 }) {
   const t = useTranslation();
+  const toast = useToast();
   const { locale } = useLocale();
   const { aiConfigured } = useAIStatus();
   const { categories: allCategories, refetch: refetchCategories, initCategories } = useCategories();
+  const isWork = item.entityType === "work";
+  const comicTargetId = isWork ? (item.representativeComicId || item.id) : item.id;
+  const canPreviewPages = !comicTargetId.startsWith("c115_") && (!isWork || !!item.representativeComicId);
+
+  const updateMetadataTarget = async (metadata: Record<string, unknown>): Promise<boolean> => {
+    if (!isWork) return updateComicMetadata(item.id, metadata as any);
+    const res = await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/metadata`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(metadata),
+    });
+    return res.ok;
+  };
+
+  const setTargetTags = async (tags: string[]) => {
+    if (!isWork) return;
+    await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/tags`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tags }),
+    });
+  };
+
+  const setTargetCategories = async (categorySlugs: string[]) => {
+    if (!isWork) return;
+    await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/categories`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ categorySlugs }),
+    });
+  };
+
+  const bindWorkCoverToComic = async (): Promise<boolean> => {
+    if (!isWork) return true;
+    const res = await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/cover`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ coverComicId: comicTargetId }),
+    });
+    return res.ok;
+  };
+
+  const setWorkCoverFromUrl = async (url: string): Promise<Response> =>
+    fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/cover`), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState(item.title);
@@ -91,6 +143,7 @@ export function DetailPanel({
   const [showEngineMenu, setShowEngineMenu] = useState(false);
   const [translateEngine, setTranslateEngine] = useState<string>("");
   const [lastTranslateEngine, setLastTranslateEngine] = useState<string>("");
+  const [metadataTranslateError, setMetadataTranslateError] = useState("");
 
   // 封面管理
   const [coverKey, setCoverKey] = useState(() => Date.now());
@@ -131,7 +184,7 @@ export function DetailPanel({
       } else {
         metadata[fieldKey] = newValue;
       }
-      const ok = await updateComicMetadata(item.id, metadata as any);
+      const ok = await updateMetadataTarget(metadata);
       if (ok) {
         setMetaSaveSuccess(fieldKey);
         setTimeout(() => setMetaSaveSuccess(null), 2000);
@@ -155,7 +208,7 @@ export function DetailPanel({
     }
     setTitleSaving(true);
     try {
-      const ok = await updateComicMetadata(item.id, { title: trimmed });
+      const ok = await updateMetadataTarget({ title: trimmed });
       if (ok) {
         onRefresh();
         loadLibrary();
@@ -170,7 +223,8 @@ export function DetailPanel({
   // ── 标签管理 ──
   const handleAddTag = async () => {
     if (!newTag.trim()) return;
-    await addComicTags(item.id, [newTag.trim()]);
+    if (isWork) await setTargetTags([...item.tags.map((tag) => tag.name), newTag.trim()]);
+    else await addComicTags(item.id, [newTag.trim()]);
     setNewTag("");
     onRefresh();
     loadLibrary();
@@ -180,7 +234,8 @@ export function DetailPanel({
   const handleRemoveTag = async (tagName: string) => {
     setRemovingTag(tagName);
     try {
-      await removeComicTag(item.id, tagName);
+      if (isWork) await setTargetTags(item.tags.filter((tag) => tag.name !== tagName).map((tag) => tag.name));
+      else await removeComicTag(item.id, tagName);
       onRefresh();
       loadLibrary();
       emitTagsUpdated(item.id, "scraper", { action: "remove", tag: tagName });
@@ -192,7 +247,8 @@ export function DetailPanel({
   const handleClearAllTags = async () => {
     if (!item.tags || item.tags.length === 0) return;
     if (!window.confirm(t.comicDetail?.clearAllTagsConfirm || "确定清除所有标签？")) return;
-    await clearAllComicTags(item.id);
+    if (isWork) await setTargetTags([]);
+    else await clearAllComicTags(item.id);
     onRefresh();
     loadLibrary();
     emitTagsUpdated(item.id, "scraper", { action: "clear_all" });
@@ -200,7 +256,8 @@ export function DetailPanel({
 
   // ── 分类管理 ──
   const handleAddCategory = async (slug: string) => {
-    await addComicCategories(item.id, [slug]);
+    if (isWork) await setTargetCategories([...item.categories.map((category) => category.slug), slug]);
+    else await addComicCategories(item.id, [slug]);
     setShowCategoryPicker(false);
     onRefresh();
     loadLibrary();
@@ -209,7 +266,8 @@ export function DetailPanel({
   };
 
   const handleRemoveCategory = async (slug: string) => {
-    await removeComicCategory(item.id, slug);
+    if (isWork) await setTargetCategories(item.categories.filter((category) => category.slug !== slug).map((category) => category.slug));
+    else await removeComicCategory(item.id, slug);
     onRefresh();
     loadLibrary();
     refetchCategories();
@@ -219,7 +277,8 @@ export function DetailPanel({
   const handleClearAllCategories = async () => {
     if (!item.categories || item.categories.length === 0) return;
     if (!window.confirm(t.comicDetail?.clearAllCategoriesConfirm || "确定清除所有分类？")) return;
-    await clearAllComicCategories(item.id);
+    if (isWork) await setTargetCategories([]);
+    else await clearAllComicCategories(item.id);
     onRefresh();
     loadLibrary();
     refetchCategories();
@@ -230,7 +289,15 @@ export function DetailPanel({
   const handleRating = async (newRating: number) => {
     const r = newRating === localRating ? null : newRating;
     setLocalRating(r || 0);
-    await updateComicRating(item.id, r);
+    if (isWork) {
+      await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/rating`), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rating: r }),
+      });
+    } else {
+      await updateComicRating(item.id, r);
+    }
     onRefresh();
     loadLibrary();
     emitMetadataUpdated(item.id, "scraper", { field: "rating", value: r });
@@ -239,7 +306,15 @@ export function DetailPanel({
   // ── 收藏 ──
   const handleToggleFavorite = async () => {
     setLocalFavorite(!localFavorite);
-    await toggleComicFavorite(item.id);
+    if (isWork) {
+      await fetch(apiPath(`/api/works/${encodeURIComponent(item.id)}/favorite`), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isFavorite: !localFavorite }),
+      });
+    } else {
+      await toggleComicFavorite(item.id);
+    }
     onRefresh();
     loadLibrary();
     emitMetadataUpdated(item.id, "scraper", { field: "isFavorite", value: !localFavorite });
@@ -250,7 +325,7 @@ export function DetailPanel({
     if (aiSummaryLoading) return;
     setAiSummaryLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-summary`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-summary`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetLang: locale }),
@@ -264,7 +339,7 @@ export function DetailPanel({
     setAiParseLoading(true);
     setAiParsedResult(null);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-parse-filename`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-parse-filename`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apply: false }),
@@ -275,7 +350,7 @@ export function DetailPanel({
 
   const handleAiParseApply = async () => {
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-parse-filename`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-parse-filename`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apply: true }),
@@ -291,21 +366,21 @@ export function DetailPanel({
     setAiInferLoading(true);
     setAiInferResult(null);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-infer-title`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-infer-title`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apply: false, applyToGroup: false }),
+        body: JSON.stringify({ apply: false }),
       });
       if (res.ok) { const data = await res.json(); setAiInferResult(data.inferred); }
     } catch { /* ignore */ } finally { setAiInferLoading(false); }
   };
 
-  const handleAiInferApply = async (applyToGroup: boolean) => {
+  const handleAiInferApply = async () => {
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-infer-title`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-infer-title`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apply: true, applyToGroup }),
+        body: JSON.stringify({ apply: true }),
       });
       if (res.ok) { setAiInferResult(null); onRefresh(); loadLibrary(); }
     } catch { /* ignore */ }
@@ -315,7 +390,7 @@ export function DetailPanel({
     if (aiCompleteMetaLoading) return;
     setAiCompleteMetaLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-complete-metadata`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-complete-metadata`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetLang: locale, apply: true }),
@@ -330,7 +405,7 @@ export function DetailPanel({
     setAiSuggestedTags([]);
     setAiSelectedTags(new Set());
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-suggest-tags`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-suggest-tags`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetLang: locale, apply: false }),
@@ -379,7 +454,7 @@ export function DetailPanel({
     setAiCoverLoading(true);
     setAiCoverResult(null);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-analyze-cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-analyze-cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetLang: locale, apply: false }),
@@ -390,7 +465,7 @@ export function DetailPanel({
 
   const handleAiCoverApply = async () => {
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/ai-analyze-cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/ai-analyze-cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetLang: locale, apply: true }),
@@ -404,19 +479,31 @@ export function DetailPanel({
     if (metadataTranslating) return;
     setMetadataTranslating(true);
     setShowEngineMenu(false);
+    setMetadataTranslateError("");
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/translate-metadata`), {
+      const translatePath = isWork
+        ? `/api/works/${encodeURIComponent(item.id)}/translate-metadata`
+        : `/api/comics/${encodeURIComponent(item.id)}/translate-metadata`;
+      const res = await fetch(apiPath(translatePath), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetLang: locale, engine: engine || translateEngine || "" }),
+        body: JSON.stringify({
+          targetLang: locale,
+          engine: engine !== undefined ? engine : translateEngine,
+        }),
       });
       if (res.ok) {
         const data = await res.json();
         if (data.engine) setLastTranslateEngine(data.engine);
         onRefresh();
         loadLibrary();
+      } else {
+        const data = await res.json().catch(() => null);
+        setMetadataTranslateError(data?.error || "翻译失败");
       }
-    } catch { /* ignore */ } finally { setMetadataTranslating(false); }
+    } catch {
+      setMetadataTranslateError("翻译请求失败");
+    } finally { setMetadataTranslating(false); }
   };
 
   // ── 封面管理 ──
@@ -427,9 +514,9 @@ export function DetailPanel({
     try {
       const formData = new FormData();
       formData.append("file", file);
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), { method: "POST", body: formData });
-      if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), { method: "POST", body: formData });
+      if (res.ok && await bindWorkCoverToComic()) {
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         setShowCoverMenu(false);
@@ -448,13 +535,15 @@ export function DetailPanel({
     if (!coverUrlInput.trim()) return;
     setCoverLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: coverUrlInput.trim() }),
-      });
+      const res = isWork
+        ? await setWorkCoverFromUrl(coverUrlInput.trim())
+        : await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: coverUrlInput.trim() }),
+          });
       if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         setShowCoverUrlInput(false);
@@ -473,13 +562,13 @@ export function DetailPanel({
   const handleCoverReset = async () => {
     setCoverLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reset: true }),
       });
-      if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+      if (res.ok && await bindWorkCoverToComic()) {
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         setShowCoverMenu(false);
@@ -500,7 +589,7 @@ export function DetailPanel({
     const isNovel = item.contentType === "novel";
     try {
       if (isNovel) {
-        const res = await fetch(apiPath(`/api/comics/${item.id}/embedded-images`));
+        const res = await fetch(apiPath(`/api/comics/${comicTargetId}/embedded-images`));
         if (!res.ok) return;
         const data = await res.json();
         const imgs: { index: number; path: string }[] = data.images || [];
@@ -513,7 +602,7 @@ export function DetailPanel({
         setCoverPickerMode("embedded");
         setShowCoverPicker(true);
       } else {
-        const res = await fetch(apiPath(`/api/comics/${item.id}/pages`));
+        const res = await fetch(apiPath(`/api/comics/${comicTargetId}/pages`));
         if (!res.ok) return;
         const data = await res.json();
         setCoverPickerPages(data.totalPages || 0);
@@ -526,13 +615,13 @@ export function DetailPanel({
   const handleSelectCoverPage = async (pageIndex: number) => {
     setCoverLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pageIndex }),
       });
-      if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+      if (res.ok && await bindWorkCoverToComic()) {
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         setShowCoverPicker(false);
@@ -549,13 +638,13 @@ export function DetailPanel({
   const handleSelectEmbeddedImage = async (embeddedImageIndex: number) => {
     setCoverLoading(true);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ embeddedImageIndex }),
       });
-      if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+      if (res.ok && await bindWorkCoverToComic()) {
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         setShowCoverPicker(false);
@@ -573,13 +662,13 @@ export function DetailPanel({
     setCoverLoading(true);
     setShowCoverMenu(false);
     try {
-      const res = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
+      const res = await fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ useFirstPage: true }),
       });
-      if (res.ok) {
-        invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+      if (res.ok && await bindWorkCoverToComic()) {
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
         invalidateComicsCache();
         setCoverKey(Date.now());
         onRefresh();
@@ -595,41 +684,28 @@ export function DetailPanel({
     }
   };
 
+  const searchPlatformCover = usePlatformCoverSearch(item.id, item.libraryId, item.contentType === "novel", locale);
   const handleCoverFromPlatform = async () => {
     setCoverLoading(true);
     setShowCoverMenu(false);
     try {
-      const res = await fetch(apiPath("/api/metadata/search"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: item.title,
-          sources: ["anilist", "bangumi", "mangadex", "kitsu"],
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const results = data.results || [];
-        for (const r of results) {
-          if (r.coverUrl) {
-            const coverRes = await fetch(apiPath(`/api/comics/${item.id}/cover`), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ url: r.coverUrl }),
-            });
-            if (coverRes.ok) {
-              invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
-              invalidateComicsCache();
-              setCoverKey(Date.now());
-              onRefresh();
-              loadLibrary();
-              break;
-            }
-          }
-        }
+      const saved = await searchPlatformCover(item.title, url => isWork
+        ? setWorkCoverFromUrl(url)
+        : fetch(apiPath(`/api/comics/${comicTargetId}/cover`), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          }));
+      if (saved) {
+        if (isWork) invalidateWorksCache();
+        invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
+        invalidateComicsCache();
+        setCoverKey(Date.now());
+        onRefresh();
+        loadLibrary();
       }
     } catch (err) {
-      console.error("Platform cover fetch failed:", err);
+      toast.warning(err instanceof Error ? err.message : "未取得在线封面");
     } finally {
       setCoverLoading(false);
     }
@@ -670,14 +746,7 @@ export function DetailPanel({
         {/* 封面 + 基本信息 */}
         <div className="flex gap-4">
           <div className="group relative h-36 w-24 flex-shrink-0 overflow-hidden rounded-xl border border-border/40 bg-muted/10 shadow-lg">
-            <Image
-              src={apiPath(`/api/comics/${item.id}/thumbnail?v=${coverKey}`)}
-              alt=""
-              fill
-              className="object-cover"
-              sizes="96px"
-              unoptimized
-            />
+            <ScraperCover item={item} version={coverKey} />
             {/* 封面覆盖层按钮 — 仅管理员 */}
             {isAdmin && (
               <div className="absolute inset-0 flex items-end justify-center bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100">
@@ -744,16 +813,18 @@ export function DetailPanel({
                   </button>
                   <button
                     onClick={handleCoverFromFirstPage}
-                    disabled={coverLoading}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60"
+                    disabled={coverLoading || !canPreviewPages}
+                    title={!canPreviewPages ? "仅本地文件可读取内页" : undefined}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60 disabled:opacity-50"
                   >
                     <ImagePlus className="h-3 w-3" />
                     {(t.comicDetail as any)?.coverUseFirstPage || "使用第一张图"}
                   </button>
                   <button
                     onClick={handleOpenCoverPicker}
-                    disabled={coverLoading}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60"
+                    disabled={coverLoading || !canPreviewPages}
+                    title={!canPreviewPages ? "仅本地文件可读取内页" : undefined}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] text-zinc-200 transition-colors hover:bg-zinc-700/60 disabled:opacity-50"
                   >
                     <Layers className="h-3 w-3" />
                     {item.contentType === "novel"
@@ -910,6 +981,15 @@ export function DetailPanel({
           </div>
         )}
 
+        {metadataTranslateError && (
+          <div
+            data-testid="metadata-translate-error"
+            className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-[11px] text-red-300"
+          >
+            {metadataTranslateError}
+          </div>
+        )}
+
         {/* 元数据编辑模式 */}
         {metaEditMode && isAdmin ? (
           <div className="rounded-xl border border-accent/20 bg-accent/5 p-3 space-y-2">
@@ -924,6 +1004,16 @@ export function DetailPanel({
             <DetailInlineEditField label="出版社" value={item.publisher || ""} type="text" placeholder="输入出版社" saving={metaSaving} onSave={(v) => handleSaveMetaField("publisher", v)} />
             <DetailInlineEditField label="语言" value={item.language || ""} type="text" placeholder="如：zh, ja, en" saving={metaSaving} onSave={(v) => handleSaveMetaField("language", v)} />
             <DetailInlineEditField label="简介" value={item.description || ""} type="textarea" placeholder="输入简介..." saving={metaSaving} onSave={(v) => handleSaveMetaField("description", v)} />
+            <button
+              type="button"
+              data-testid="metadata-edit-translate"
+              onClick={() => handleTranslateMetadata()}
+              disabled={metadataTranslating}
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-accent/25 bg-accent/10 px-3 py-2 text-xs font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-50"
+            >
+              {metadataTranslating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Languages className="h-3.5 w-3.5" />}
+              {metadataTranslating ? "翻译中..." : "翻译当前作品元数据"}
+            </button>
           </div>
         ) : (
           /* 元数据信息（只读模式） */
@@ -1095,11 +1185,8 @@ export function DetailPanel({
                 AI 智能识别结果
               </div>
               <div className="flex gap-1.5">
-                <button onClick={() => handleAiInferApply(false)} className="rounded-md bg-purple-500/20 px-2 py-0.5 text-[10px] font-medium text-purple-300 hover:bg-purple-500/30" title="仅应用到本卷">
+                <button onClick={handleAiInferApply} className="rounded-md bg-purple-500/20 px-2 py-0.5 text-[10px] font-medium text-purple-300 hover:bg-purple-500/30" title="仅应用到本卷">
                   应用本卷
-                </button>
-                <button onClick={() => handleAiInferApply(true)} className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/30" title="同时将作品名、作者、状态等写回所属合集（系列）">
-                  应用到系列
                 </button>
                 <button onClick={() => setAiInferResult(null)} className="rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:text-foreground">
                   <X className="h-3 w-3" />
@@ -1399,11 +1486,16 @@ export function DetailPanel({
             </p>
             <MetadataSearch
               comicId={item.id}
+              libraryId={item.libraryId}
               comicTitle={item.title}
               filename={item.filename}
               comicType={item.contentType}
-              onApplied={() => {
-                invalidateSwCache(`/api/comics/${item.id}/thumbnail`);
+              entityType={item.entityType}
+              onApplied={warning => {
+                if (warning) toast.warning(warning);
+                else toast.success("资料已更新");
+                if (isWork) invalidateWorksCache();
+                invalidateSwCache(`/api/comics/${comicTargetId}/thumbnail`);
                 invalidateComicsCache();
                 setCoverKey(Date.now());
                 onRefresh();
@@ -1451,7 +1543,7 @@ export function DetailPanel({
                         className="group/page relative aspect-[5/7] overflow-hidden rounded-lg border-2 border-transparent bg-zinc-800 transition-all hover:border-accent hover:shadow-lg"
                       >
                         <img
-                          src={apiPath(`/api/comics/${item.id}/embedded-image/${img.index}?v=${coverKey}`)}
+                          src={apiPath(`/api/comics/${comicTargetId}/embedded-image/${img.index}?v=${coverKey}`)}
                           alt={`Image ${img.index + 1}`}
                           className="h-full w-full object-cover"
                           loading="lazy"
@@ -1471,7 +1563,7 @@ export function DetailPanel({
                         className="group/page relative aspect-[5/7] overflow-hidden rounded-lg border-2 border-transparent bg-zinc-800 transition-all hover:border-accent hover:shadow-lg"
                       >
                         <img
-                          src={apiPath(`/api/comics/${item.id}/page/${i}?v=${coverKey}`)}
+                          src={apiPath(`/api/comics/${comicTargetId}/page/${i}?v=${coverKey}`)}
                           alt={`Page ${i + 1}`}
                           className="h-full w-full object-cover"
                           loading="lazy"

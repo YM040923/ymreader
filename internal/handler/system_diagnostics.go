@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
+	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
@@ -92,41 +93,76 @@ func GetDiagnostics(c *gin.Context) {
 	c.JSON(http.StatusOK, report)
 }
 
-// checkScanDirs 检查所有扫描目录
-func checkScanDirs() []DiagnosticItem {
-	var items []DiagnosticItem
-
-	libs, _ := store.GetAllLibraries()
-	var dirs []string
-	for _, lib := range libs {
-		if lib.RootPath != "" {
-			dirs = append(dirs, lib.RootPath)
-		}
-		extra, _ := store.GetLibraryRootPaths(lib.ID)
-		dirs = append(dirs, extra...)
+// Cloud diagnostics use only the saved association, never a remote folder probe.
+func driveLibraryCheck(name string, index int, src store.Drive115Source, account string, lookupErr error) DiagnosticItem {
+	item := DiagnosticItem{ID: fmt.Sprintf("cloud-library-%d", index), Name: "115 网盘 · " + name, Status: "warning"}
+	switch {
+	case lookupErr != nil:
+		item.Status, item.Message = "error", "无法读取本机保存的书库配置"
+	case src.LibraryID == "" || src.Account == "" || src.Folder == "" || src.Folder == "0":
+		item.Status, item.Message = "error", "书库与网盘目录的关联不完整"
+		item.Hint = "请在书库管理中检查绑定的文件夹"
+	case !src.Enabled:
+		item.Status, item.Message = "ok", "书库已停用"
+	case account == "":
+		item.Message, item.Hint = "未检测到本机绑定", "请在书库管理中确认 115 绑定状态"
+	case account != src.Account:
+		item.Message, item.Hint = "绑定账号与建库账号不同", "请核对 115 账号，暂勿同步"
+	case src.NeedsSync:
+		item.Message, item.Hint = "已绑定，等待首次同步", "请在书库管理中手动同步"
+	default:
+		item.Status, item.Message = "ok", "本机绑定匹配，已有同步记录（未联网）"
 	}
+	return item
+}
 
+func checkScanDirs() []DiagnosticItem {
+	libs, err := store.GetAllLibraries()
+	if err != nil {
+		return []DiagnosticItem{{ID: "scan-dirs-error", Name: "书库配置", Status: "error", Message: "读取书库列表失败"}}
+	}
+	var items []DiagnosticItem
+	type localRoot struct{ name, path string }
+	var dirs []localRoot
+	var sources map[string]store.Drive115Source
+	var lookupErr error
+	var account string
+	for i, lib := range libs {
+		if !store.IsLocalLibrary(lib) {
+			if sources == nil {
+				sources = make(map[string]store.Drive115Source)
+				rows, e := store.Drive115Libraries()
+				lookupErr = e
+				for _, row := range rows {
+					sources[row.LibraryID] = row
+				}
+				if a, ok := service.Drive115().Client.Account(); ok {
+					account = a.ID
+				}
+			}
+			items = append(items, driveLibraryCheck(lib.Name, i, sources[lib.ID], account, lookupErr))
+			continue
+		}
+		for _, dir := range lib.RootPaths {
+			if dir != "" && !store.IsDrive115Root(dir) {
+				dirs = append(dirs, localRoot{lib.Name, dir})
+			}
+		}
+	}
 	if len(dirs) == 0 {
-		items = append(items, DiagnosticItem{
-			ID:      "scan-dirs-empty",
-			Name:    "书库目录配置",
-			Status:  "error",
-			Message: "未配置任何书库扫描目录",
-			Hint:    "请在书库管理中添加有效的书库目录",
-		})
+		if len(items) == 0 {
+			items = append(items, DiagnosticItem{ID: "scan-dirs-empty", Name: "书库配置", Status: "error", Message: "未配置任何书库", Hint: "请在书库管理中添加书库"})
+		}
 		return items
 	}
-
-	items = append(items, DiagnosticItem{
-		ID:      "scan-dirs-count",
-		Name:    "书库目录数量",
-		Status:  "ok",
-		Message: fmt.Sprintf("已配置 %d 个书库扫描目录", len(dirs)),
-	})
-
-	for _, dir := range dirs {
-		id := "scan-dir:" + dir
-		name := fmt.Sprintf("目录: %s", filepath.Base(dir))
+	items = append(items, DiagnosticItem{ID: "scan-dirs-count", Name: "本地扫描目录", Status: "ok", Message: fmt.Sprintf("已配置 %d 个本地目录", len(dirs))})
+	for i, root := range dirs {
+		dir := root.path
+		id := fmt.Sprintf("scan-dir:%d", i)
+		name := "本地 · " + root.name
+		if base := filepath.Base(dir); base != root.name {
+			name += " / " + base
+		}
 
 		info, err := os.Stat(dir)
 		if err != nil {
@@ -137,7 +173,7 @@ func checkScanDirs() []DiagnosticItem {
 					Status:  "error",
 					Message: "目录不存在",
 					Detail:  dir,
-					Hint:    "请确认 Docker 挂载路径是否正确，或在站点设置中修正目录路径",
+					Hint:    "请确认 Docker 挂载路径是否正确，或在书库管理中修正目录路径",
 				})
 			} else {
 				items = append(items, DiagnosticItem{

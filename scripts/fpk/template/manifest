@@ -1,0 +1,15 @@
+appname               = {{APPNAME}}
+version               = {{VERSION}}
+display_name          = {{DISPLAY_NAME}}
+desc                  = `{{DESCRIPTION}}`
+platform              = {{PLATFORM}}
+source                = thirdparty
+maintainer            = {{MAINTAINER}}
+maintainer_url        = {{MAINTAINER_URL}}
+distributor           = {{DISTRIBUTOR}}
+distributor_url       = {{DISTRIBUTOR_URL}}
+desktop_uidir         = ui
+desktop_applaunchname = {{DESKTOP_APP}}
+service_port          = {{SERVICE_PORT}}
+checkport             = true
+ctl_stop              = true

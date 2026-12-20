@@ -43,6 +43,13 @@ export interface Comic {
   externalRatingMax?: number; // 满分值（如 10, 100）
   externalRatingSource?: string; // 评分来源（"anilist", "bangumi"）
   externalRatingUpdatedAt?: string; // 评分更新时间
+  workId?: string;
+  metadataHostType?: "work";
+  metadataHostId?: string;
+  representativeComicId?: string;
+  detailHref?: string;
+  readHref?: string;
+  readState?: { opening: ReturnType<typeof import('@/lib/reader/workNavigation').driveOpening> };
 }
 
 export interface ReadingSessionData {

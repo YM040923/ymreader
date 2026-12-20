@@ -7,26 +7,38 @@ import (
 
 // ComicMetadata holds metadata from various sources.
 type ComicMetadata struct {
-	Title       string `json:"title,omitempty"`
-	Author      string `json:"author,omitempty"`
-	Publisher   string `json:"publisher,omitempty"`
-	Year        *int   `json:"year,omitempty"`
-	Description string `json:"description,omitempty"`
-	Language    string `json:"language,omitempty"`
-	Genre       string `json:"genre,omitempty"`
-	CoverURL    string `json:"coverUrl,omitempty"`
-	Source      string `json:"source"`
+	Title       string   `json:"title,omitempty"`
+	Author      string   `json:"author,omitempty"`
+	Publisher   string   `json:"publisher,omitempty"`
+	Year        *int     `json:"year,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Genre       string   `json:"genre,omitempty"`
+	ExtraTags   string   `json:"tags,omitempty"`
+	Aliases     []string `json:"-"` // source-provided alternative titles, never supplied by the client
+	CoverURL    string   `json:"coverUrl,omitempty"`
+	Source      string   `json:"source"`
+
+	FieldSources      map[string]string `json:"-"`
+	providerID        string
+	preparedCover     *metadataCover
+	coverFailed       bool
+	otherMedium       bool // explicit non-comic edition in a mixed book index
+	detailUnavailable bool // a hit with incomplete provider details
+	corroborated      bool // matching creator on independent exact public hits; never client input
+	yearConflictFrom  int  // never serialize or refill the disputed year
 
 	// External rating from scraping sources
-	ExternalRating          *float64   `json:"externalRating,omitempty"`       // 外部评分原始分数
-	ExternalRatingMax       *float64   `json:"externalRatingMax,omitempty"`    // 满分值（如 10, 100）
-	ExternalRatingSource    string     `json:"externalRatingSource,omitempty"` // 评分来源（"anilist", "bangumi"）
+	ExternalRating          *float64   `json:"externalRating,omitempty"`          // 外部评分原始分数
+	ExternalRatingMax       *float64   `json:"externalRatingMax,omitempty"`       // 满分值（如 10, 100）
+	ExternalRatingSource    string     `json:"externalRatingSource,omitempty"`    // 评分来源（"anilist", "bangumi"）
 	ExternalRatingUpdatedAt *time.Time `json:"externalRatingUpdatedAt,omitempty"` // 评分更新时间
 }
 
 // ApplyOption 控制 ApplyMetadata 的可选行为。
 type ApplyOption struct {
-	SkipCover bool // 为 true 时跳过封面更新（用户反馈：刮削的封面大多是日版，而资源一般是台版）
+	SkipCover              bool // 为 true 时跳过封面更新（用户反馈：刮削的封面大多是日版，而资源一般是台版）
+	PreserveMetadataSource bool // preserve an existing manual metadata source during automatic fill
 }
 
 // ============================================================

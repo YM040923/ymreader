@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"encoding/xml"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"log"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"golang.org/x/net/html"
@@ -21,6 +23,9 @@ import (
 // ============================================================
 
 type epubChapter struct {
+	once        sync.Once
+	err         error
+	refIndex    int
 	title       string
 	href        string // path inside the EPUB zip
 	fragment    string
@@ -58,15 +63,29 @@ type epubChapterPart struct {
 }
 
 type epubReader struct {
-	filepath      string
-	comicID       string // populated later for image URL rewriting
-	rc            *zip.ReadCloser
-	chapters      []epubChapter
-	entries       []Entry
-	coverPath     string // path to cover image inside the EPUB
-	resources     map[string]bool
-	spineImages   []string // image paths extracted from XHTML pages in spine order (for comic mode)
-	spineImageSet map[string]bool
+	filepath                  string
+	comicID                   string // populated later for image URL rewriting
+	rc                        *zip.ReadCloser
+	chapters                  []*epubChapter
+	chapterRefs               []epubChapterRef
+	spineRefs                 []epubChapterRef
+	chapterIndices            map[string]int
+	files                     map[string]*zip.File
+	filesFolded               map[string]*zip.File
+	comicIDMu                 sync.RWMutex
+	spineImagesOnce           sync.Once
+	stylesheetMu              sync.Mutex
+	entries                   []Entry
+	coverPath                 string // path to cover image inside the EPUB
+	resources                 map[string]bool
+	spineImages               []string // image paths extracted from XHTML pages in spine order (for comic mode)
+	spineImageSet             map[string]bool
+	stylesheetBodyBackgrounds map[string][]epubBodyBackgroundRule
+}
+
+type epubBodyBackgroundRule struct {
+	requiredClasses []string
+	imagePath       string
 }
 
 // OPF package document structures
@@ -76,6 +95,7 @@ type opfPackage struct {
 	Metadata opfMetadata `xml:"metadata"`
 	Manifest opfManifest `xml:"manifest"`
 	Spine    opfSpine    `xml:"spine"`
+	Guide    opfGuide    `xml:"guide"`
 }
 
 type opfMetadata struct {
@@ -90,6 +110,12 @@ type opfMetadata struct {
 		Value  string `xml:",chardata"`
 		Scheme string `xml:"scheme,attr"`
 	} `xml:"identifier"`
+	Meta []opfMeta `xml:"meta"`
+}
+
+type opfMeta struct {
+	Name    string `xml:"name,attr"`
+	Content string `xml:"content,attr"`
 }
 
 type opfManifest struct {
@@ -111,6 +137,15 @@ type opfSpine struct {
 type opfItemRef struct {
 	IDRef  string `xml:"idref,attr"`
 	Linear string `xml:"linear,attr"`
+}
+
+type opfGuide struct {
+	References []opfGuideReference `xml:"reference"`
+}
+
+type opfGuideReference struct {
+	Type string `xml:"type,attr"`
+	Href string `xml:"href,attr"`
 }
 
 type ncxDocument struct {
@@ -155,9 +190,22 @@ func newEpubReader(fp string) (*epubReader, error) {
 	}
 
 	r := &epubReader{
-		filepath:  fp,
-		rc:        rc,
-		resources: make(map[string]bool),
+		filepath:                  fp,
+		rc:                        rc,
+		resources:                 make(map[string]bool),
+		stylesheetBodyBackgrounds: make(map[string][]epubBodyBackgroundRule),
+		files:                     make(map[string]*zip.File, len(rc.File)),
+		filesFolded:               make(map[string]*zip.File, len(rc.File)),
+	}
+	for _, f := range rc.File {
+		// Preserve the first match, including the existing case-insensitive fallback.
+		if r.files[f.Name] == nil {
+			r.files[f.Name] = f
+		}
+		folded := strings.ToLower(f.Name)
+		if r.filesFolded[folded] == nil {
+			r.filesFolded[folded] = f
+		}
 	}
 
 	if err := r.parseEpub(); err != nil {
@@ -198,16 +246,8 @@ func (r *epubReader) parseEpub() error {
 		// Track all resources
 		href, _ := resolveEpubHref(opfDir, item.Href)
 		r.resources[href] = true
-
-		// Find cover image
-		if item.Props == "cover-image" ||
-			strings.Contains(strings.ToLower(item.ID), "cover") &&
-				strings.HasPrefix(item.MediaType, "image/") {
-			if r.coverPath == "" {
-				r.coverPath = href
-			}
-		}
 	}
+	r.coverPath = r.findPackageCover(pkg, opfDir, manifestMap)
 
 	// Step 3: Build spine order. It remains the content index and fallback order,
 	// but EPUB nav/NCX is preferred for the visible chapter list.
@@ -247,78 +287,83 @@ func (r *epubReader) parseEpub() error {
 		chapterRefs = spineRefs
 	}
 
-	// Step 5: Extract chapter content. TOC entries define visible chapter
-	// boundaries, while the spine supplies every XHTML document in that range.
-	// This supports converted EPUBs that split a title page and its body into
-	// adjacent spine documents.
-	r.chapters = make([]epubChapter, 0, len(chapterRefs))
+	// Build the TOC without sanitizing every chapter. Body content and the
+	// comic-mode image index are loaded only when requested.
+	r.chapterRefs = chapterRefs
+	r.spineRefs = spineRefs
+	r.chapters = make([]*epubChapter, 0, len(chapterRefs))
 	r.entries = make([]Entry, 0, len(chapterRefs))
-
+	r.chapterIndices = make(map[string]int, len(chapterRefs))
 	for i, ref := range chapterRefs {
-		parts := chapterParts(chapterRefs, spineRefs, i)
-		var titleHTML string
-		var textParts []string
-		var htmlParts []string
+		if r.zipFile(ref.href) == nil {
+			continue
+		}
+		title := strings.TrimSpace(ref.title)
+		if title == "" {
+			// Spine-only books have no TOC labels; retain document title fallback.
+			if data, err := r.readZipFile(ref.href); err == nil {
+				title = extractXHTMLTitle(string(data))
+			}
+		}
+		if title == "" {
+			title = fmt.Sprintf("第 %d 章", i+1)
+		}
+		entryName := fmt.Sprintf("chapter-%04d.html", i+1)
+		r.chapterIndices[entryName] = len(r.chapters)
+		r.entries = append(r.entries, Entry{Name: entryName})
+		r.chapters = append(r.chapters, &epubChapter{
+			refIndex:   i,
+			title:      title,
+			href:       ref.href,
+			fragment:   ref.fragment,
+			level:      ref.level,
+			playOrder:  ref.playOrder,
+			spineIndex: ref.spineIndex,
+			source:     ref.source,
+		})
+	}
+	return nil
+}
+
+func (r *epubReader) loadChapter(index int) (*epubChapter, error) {
+	ch := r.chapters[index]
+	ch.once.Do(func() {
+		parts := chapterParts(r.chapterRefs, r.spineRefs, ch.refIndex)
+		var textParts, htmlParts []string
+		readAny := false
 		for _, part := range parts {
 			data, err := r.readZipFile(part.href)
 			if err != nil {
 				continue
 			}
-			rawHTML := string(data)
-			if titleHTML == "" {
-				titleHTML = rawHTML
-			}
-			chapterHTML := sliceXHTMLByFragments(rawHTML, part.startFragment, part.endFragment)
+			readAny = true
+			chapterHTML := sliceXHTMLByFragments(string(data), part.startFragment, part.endFragment)
 			if textContent := strings.TrimSpace(extractTextFromXHTML(chapterHTML)); textContent != "" {
 				textParts = append(textParts, textContent)
 			}
-			chapterDir := path.Dir(part.href)
-			if htmlContent := sanitizeEpubHTML(chapterHTML, chapterDir); htmlContent != "" {
+			htmlContent := sanitizeEpubHTML(chapterHTML, path.Dir(part.href))
+			if backgroundPath := r.findBodyBackgroundImage(chapterHTML, part.href); backgroundPath != "" {
+				backgroundHTML := `<img src="` + stdhtml.EscapeString(backgroundPath) + `" alt="">`
+				if htmlContent == "" {
+					htmlContent = backgroundHTML
+				} else {
+					htmlContent = backgroundHTML + "\n" + htmlContent
+				}
+			}
+			if htmlContent != "" {
 				htmlParts = append(htmlParts, htmlContent)
 			}
 		}
-		if titleHTML == "" {
-			continue
+		if !readAny {
+			ch.err = fmt.Errorf("read EPUB chapter: %s", ch.href)
 		}
+		ch.content = strings.Join(textParts, "\n\n")
+		ch.htmlContent = strings.Join(htmlParts, "\n")
+	})
+	return ch, ch.err
+}
 
-		title := strings.TrimSpace(ref.title)
-		if title == "" {
-			title = extractXHTMLTitle(titleHTML)
-		}
-		if title == "" {
-			title = fmt.Sprintf("第 %d 章", i+1)
-		}
-
-		entryName := fmt.Sprintf("chapter-%04d.html", i+1)
-		r.entries = append(r.entries, Entry{
-			Name:        entryName,
-			IsDirectory: false,
-		})
-
-		r.chapters = append(r.chapters, epubChapter{
-			title:       title,
-			href:        ref.href,
-			fragment:    ref.fragment,
-			level:       ref.level,
-			playOrder:   ref.playOrder,
-			spineIndex:  ref.spineIndex,
-			source:      ref.source,
-			content:     strings.Join(textParts, "\n\n"),
-			htmlContent: strings.Join(htmlParts, "\n"),
-		})
-	}
-
-	// Log if no chapters have text content (image-heavy EPUB)
-	textChapterCount := 0
-	for _, ch := range r.chapters {
-		if ch.content != "" {
-			textChapterCount++
-		}
-	}
-	if textChapterCount == 0 {
-		log.Printf("[epub] No text chapters in %s (image-heavy, will use comic mode)", r.filepath)
-	}
-
+func (r *epubReader) loadSpineImages() {
 	// Step 5: Extract image paths from each XHTML page in spine order.
 	// This is used by comic mode to list embedded images in correct reading order
 	// rather than the arbitrary zip entry order.
@@ -326,7 +371,7 @@ func (r *epubReader) parseEpub() error {
 	r.spineImageSet = make(map[string]bool)
 	imgSrcRegex := regexp.MustCompile(`(?i)<img[^>]+src\s*=\s*"([^"]+)"`)
 	svgImgRegex := regexp.MustCompile(`(?i)<image[^>]+href\s*=\s*"([^"]+)"`)
-	for _, ref := range spineRefs {
+	for _, ref := range r.spineRefs {
 		data, err := r.readZipFile(ref.href)
 		if err != nil {
 			log.Printf("[epub] Step5: failed to read %s: %v", ref.href, err)
@@ -334,6 +379,10 @@ func (r *epubReader) parseEpub() error {
 		}
 		html := string(data)
 		chapterDir := path.Dir(ref.href)
+		if backgroundPath := r.findBodyBackgroundImage(html, ref.href); backgroundPath != "" && !r.spineImageSet[backgroundPath] {
+			r.spineImageSet[backgroundPath] = true
+			r.spineImages = append(r.spineImages, backgroundPath)
+		}
 
 		// Extract <img src="...">
 		for _, m := range imgSrcRegex.FindAllStringSubmatch(html, -1) {
@@ -371,8 +420,6 @@ func (r *epubReader) parseEpub() error {
 			}
 		}
 	}
-
-	return nil
 }
 
 func resolveEpubHref(baseDir, href string) (string, string) {
@@ -401,6 +448,112 @@ func resolveEpubHref(baseDir, href string) (string, string) {
 		filePart = ""
 	}
 	return filePart, fragment
+}
+
+func (r *epubReader) findPackageCover(pkg opfPackage, opfDir string, manifestMap map[string]opfItem) string {
+	for _, item := range pkg.Manifest.Items {
+		if hasSpaceSeparatedToken(item.Props, "cover-image") && strings.HasPrefix(item.MediaType, "image/") {
+			href, _ := resolveEpubHref(opfDir, item.Href)
+			return href
+		}
+	}
+
+	for _, meta := range pkg.Metadata.Meta {
+		if !strings.EqualFold(strings.TrimSpace(meta.Name), "cover") {
+			continue
+		}
+		id := strings.TrimPrefix(strings.TrimSpace(meta.Content), "#")
+		if item, ok := manifestMap[id]; ok {
+			if coverPath := r.coverPathFromManifestItem(item, opfDir); coverPath != "" {
+				return coverPath
+			}
+		}
+	}
+
+	for _, ref := range pkg.Guide.References {
+		if !strings.EqualFold(strings.TrimSpace(ref.Type), "cover") {
+			continue
+		}
+		guidePath, _ := resolveEpubHref(opfDir, ref.Href)
+		if guidePath == "" {
+			continue
+		}
+		for _, item := range pkg.Manifest.Items {
+			itemPath, _ := resolveEpubHref(opfDir, item.Href)
+			if itemPath == guidePath && strings.HasPrefix(item.MediaType, "image/") {
+				return guidePath
+			}
+		}
+		if coverPath := r.coverPathFromDocument(guidePath); coverPath != "" {
+			return coverPath
+		}
+	}
+
+	for _, item := range pkg.Manifest.Items {
+		if strings.Contains(strings.ToLower(item.ID), "cover") && strings.HasPrefix(item.MediaType, "image/") {
+			href, _ := resolveEpubHref(opfDir, item.Href)
+			return href
+		}
+	}
+	return ""
+}
+
+func (r *epubReader) coverPathFromManifestItem(item opfItem, opfDir string) string {
+	itemPath, _ := resolveEpubHref(opfDir, item.Href)
+	if itemPath == "" {
+		return ""
+	}
+	if strings.HasPrefix(item.MediaType, "image/") {
+		return itemPath
+	}
+	if strings.HasPrefix(item.MediaType, "application/xhtml") || strings.HasPrefix(item.MediaType, "text/html") {
+		return r.coverPathFromDocument(itemPath)
+	}
+	return ""
+}
+
+func (r *epubReader) coverPathFromDocument(documentPath string) string {
+	data, err := r.readZipFile(documentPath)
+	if err != nil {
+		return ""
+	}
+
+	tokenizer := html.NewTokenizer(strings.NewReader(string(data)))
+	for {
+		tokenType := tokenizer.Next()
+		if tokenType == html.ErrorToken {
+			return ""
+		}
+		if tokenType != html.StartTagToken && tokenType != html.SelfClosingTagToken {
+			continue
+		}
+		token := tokenizer.Token()
+		if !strings.EqualFold(token.Data, "img") && !strings.EqualFold(token.Data, "image") {
+			continue
+		}
+		for _, attr := range token.Attr {
+			key := strings.ToLower(attr.Key)
+			if key != "src" && key != "href" && key != "xlink:href" &&
+				!(strings.EqualFold(attr.Namespace, "xlink") && key == "href") {
+				continue
+			}
+			imageHref := strings.TrimSpace(attr.Val)
+			if imageHref == "" || strings.HasPrefix(imageHref, "data:") || strings.HasPrefix(imageHref, "//") {
+				continue
+			}
+			if parsed, err := url.Parse(imageHref); err == nil && parsed.IsAbs() {
+				continue
+			}
+			baseDir := path.Dir(documentPath)
+			if baseDir == "." {
+				baseDir = ""
+			}
+			imagePath, _ := resolveEpubHref(baseDir, imageHref)
+			if imagePath != "" && r.epubFileExists(imagePath) {
+				return imagePath
+			}
+		}
+	}
 }
 
 func chapterParts(chapterRefs, spineRefs []epubChapterRef, chapterIndex int) []epubChapterPart {
@@ -559,10 +712,7 @@ func (r *epubReader) epubFileExists(name string) bool {
 	if name == "" {
 		return false
 	}
-	if _, err := r.readZipFile(name); err == nil {
-		return true
-	}
-	return false
+	return r.zipFile(name) != nil
 }
 
 func (r *epubReader) parseNCXChapters(pkg opfPackage, opfDir string, manifestMap map[string]opfItem, spineIndexByHref map[string]int) []epubChapterRef {
@@ -829,30 +979,16 @@ func (r *epubReader) findOPFPath() (string, error) {
 	return "", fmt.Errorf("no rootfile found in container.xml")
 }
 
-func (r *epubReader) readZipFile(name string) ([]byte, error) {
-	// Exact match first
-	for _, f := range r.rc.File {
-		if f.Name == name {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
-		}
+func (r *epubReader) zipFile(name string) *zip.File {
+	if f := r.files[name]; f != nil {
+		return f
 	}
-	// Case-insensitive fallback (some EPUBs have case mismatches
-	// between OPF references and actual ZIP entry names)
-	lower := strings.ToLower(name)
-	for _, f := range r.rc.File {
-		if strings.ToLower(f.Name) == lower {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
-		}
+	return r.filesFolded[strings.ToLower(name)]
+}
+
+func (r *epubReader) readZipFile(name string) ([]byte, error) {
+	if f := r.zipFile(name); f != nil {
+		return readZipEntry(f)
 	}
 	return nil, fmt.Errorf("file not found in EPUB: %s", name)
 }
@@ -862,67 +998,258 @@ func (r *epubReader) ListEntries() []Entry {
 }
 
 func (r *epubReader) ExtractEntry(entryName string) ([]byte, error) {
-	for i, e := range r.entries {
-		if e.Name == entryName {
-			ch := r.chapters[i]
-			if ch.htmlContent != "" {
-				html := ch.htmlContent
-				// Rewrite image src to API URLs if comicID is set
-				if r.comicID != "" {
-					html = r.rewriteImageURLs(html)
-				}
-				return []byte(html), nil
-			}
-			return []byte(ch.content), nil
+	if i, ok := r.chapterIndices[entryName]; ok {
+		ch, err := r.loadChapter(i)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	// Also allow extracting raw resources (images, CSS)
-	for _, f := range r.rc.File {
-		if f.Name == entryName {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(rc)
+		if ch.htmlContent != "" {
+			return []byte(r.rewriteImageURLs(ch.htmlContent)), nil
 		}
+		return []byte(ch.content), nil
 	}
-
-	return nil, fmt.Errorf("entry not found in epub: %s", entryName)
+	return r.readZipFile(entryName)
 }
 
 // ExtractEntryText returns the plain text content of a chapter (no HTML).
 func (r *epubReader) ExtractEntryText(entryName string) ([]byte, error) {
-	for i, e := range r.entries {
-		if e.Name == entryName {
-			return []byte(r.chapters[i].content), nil
+	if i, ok := r.chapterIndices[entryName]; ok {
+		ch, err := r.loadChapter(i)
+		if err != nil {
+			return nil, err
 		}
+		return []byte(ch.content), nil
 	}
 	return nil, fmt.Errorf("entry not found in epub: %s", entryName)
 }
 
 // SetComicID sets the comic ID for image URL rewriting.
 func (r *epubReader) SetComicID(id string) {
+	r.comicIDMu.Lock()
+	defer r.comicIDMu.Unlock()
 	r.comicID = id
 }
 
 // rewriteImageURLs replaces relative image paths in HTML with API URLs.
 func (r *epubReader) rewriteImageURLs(html string) string {
-	imgSrcRegex := regexp.MustCompile(`(<img[^>]*\s+src\s*=\s*")([^"]+)(")`)
-	return imgSrcRegex.ReplaceAllStringFunc(html, func(match string) string {
-		parts := imgSrcRegex.FindStringSubmatch(match)
-		if len(parts) < 4 {
-			return match
+	r.comicIDMu.RLock()
+	defer r.comicIDMu.RUnlock()
+	if r.comicID == "" {
+		return html
+	}
+	return rewriteEpubImageAttributes(html, func(src string) string {
+		if !isLocalEpubResource(src) {
+			return src
 		}
-		src := parts[2]
-		// Skip external URLs and data URIs
-		if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "data:") {
-			return match
-		}
-		// Convert to API URL: /api/comics/{comicID}/epub-resource/{resourcePath}
-		return parts[1] + config.JoinBasePath("/api/comics/"+r.comicID+"/epub-resource/"+src) + parts[3]
+		resourcePath := strings.TrimPrefix(src, "/")
+		return config.JoinBasePath("/api/comics/" + r.comicID + "/epub-resource/" + resourcePath)
 	})
+}
+
+var epubImageAttrRegex = regexp.MustCompile(`(?i)(<(?:img|image)\b[^>]*?\s(?:src|(?:xlink:)?href)\s*=\s*)(["'])([^"']+)(["'])`)
+
+func rewriteEpubImageAttributes(fragment string, rewrite func(string) string) string {
+	return epubImageAttrRegex.ReplaceAllStringFunc(fragment, func(match string) string {
+		parts := epubImageAttrRegex.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return match
+		}
+		return parts[1] + parts[2] + rewrite(parts[3]) + parts[4]
+	})
+}
+
+func isLocalEpubResource(resourceURL string) bool {
+	resourceURL = strings.TrimSpace(resourceURL)
+	if resourceURL == "" || strings.HasPrefix(resourceURL, "//") || strings.HasPrefix(resourceURL, "#") {
+		return false
+	}
+	parsed, err := url.Parse(resourceURL)
+	return err == nil && !parsed.IsAbs()
+}
+
+func resolveLocalEpubResource(baseDir, resourceURL string) string {
+	if !isLocalEpubResource(resourceURL) {
+		return ""
+	}
+	if strings.HasPrefix(resourceURL, "/") {
+		baseDir = ""
+		resourceURL = strings.TrimPrefix(resourceURL, "/")
+	}
+	resolved, _ := resolveEpubHref(baseDir, resourceURL)
+	return resolved
+}
+
+func (r *epubReader) findBodyBackgroundImage(rawHTML, documentPath string) string {
+	bodyClasses, inlineStyle, stylesheetHrefs := epubDocumentPresentation(rawHTML)
+	if len(bodyClasses) == 0 && inlineStyle == "" && len(stylesheetHrefs) == 0 {
+		return ""
+	}
+	r.stylesheetMu.Lock()
+	defer r.stylesheetMu.Unlock()
+	if r.stylesheetBodyBackgrounds == nil {
+		r.stylesheetBodyBackgrounds = make(map[string][]epubBodyBackgroundRule)
+	}
+
+	documentDir := path.Dir(documentPath)
+	if documentDir == "." {
+		documentDir = ""
+	}
+	classSet := make(map[string]bool, len(bodyClasses))
+	for _, className := range bodyClasses {
+		classSet[className] = true
+	}
+
+	backgroundPath := ""
+	for _, stylesheetHref := range stylesheetHrefs {
+		stylesheetPath := resolveLocalEpubResource(documentDir, stylesheetHref)
+		if stylesheetPath == "" {
+			continue
+		}
+		rules, ok := r.stylesheetBodyBackgrounds[stylesheetPath]
+		if !ok {
+			rules = r.readStylesheetBodyBackgrounds(stylesheetPath)
+			r.stylesheetBodyBackgrounds[stylesheetPath] = rules
+		}
+		for _, rule := range rules {
+			if bodyBackgroundRuleMatches(rule, classSet) {
+				backgroundPath = rule.imagePath
+			}
+		}
+	}
+
+	if inlineURL := cssBackgroundImageURL(inlineStyle); inlineURL != "" {
+		if resolved := resolveLocalEpubResource(documentDir, inlineURL); resolved != "" {
+			backgroundPath = resolved
+		}
+	}
+	return backgroundPath
+}
+
+func epubDocumentPresentation(rawHTML string) ([]string, string, []string) {
+	tokenizer := html.NewTokenizer(strings.NewReader(rawHTML))
+	var stylesheets []string
+	for {
+		tokenType := tokenizer.Next()
+		if tokenType == html.ErrorToken {
+			return nil, "", stylesheets
+		}
+		if tokenType != html.StartTagToken && tokenType != html.SelfClosingTagToken {
+			continue
+		}
+		token := tokenizer.Token()
+		switch strings.ToLower(token.Data) {
+		case "link":
+			var rel, href string
+			for _, attr := range token.Attr {
+				switch strings.ToLower(attr.Key) {
+				case "rel":
+					rel = attr.Val
+				case "href":
+					href = attr.Val
+				}
+			}
+			for _, relPart := range strings.Fields(rel) {
+				if strings.EqualFold(relPart, "stylesheet") && href != "" {
+					stylesheets = append(stylesheets, href)
+					break
+				}
+			}
+		case "body":
+			var classes []string
+			var inlineStyle string
+			for _, attr := range token.Attr {
+				switch strings.ToLower(attr.Key) {
+				case "class":
+					classes = strings.Fields(attr.Val)
+				case "style":
+					inlineStyle = attr.Val
+				}
+			}
+			return classes, inlineStyle, stylesheets
+		}
+	}
+}
+
+var (
+	cssCommentRegex       = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	cssRuleRegex          = regexp.MustCompile(`(?s)([^{}]+)\{([^{}]*)\}`)
+	cssBackgroundURLRegex = regexp.MustCompile(`(?is)(?:background-image|background)\s*:\s*[^;{}]*?url\(\s*["']?([^"')]+)["']?\s*\)`)
+)
+
+func (r *epubReader) readStylesheetBodyBackgrounds(stylesheetPath string) []epubBodyBackgroundRule {
+	data, err := r.readZipFile(stylesheetPath)
+	if err != nil {
+		return nil
+	}
+	stylesheetDir := path.Dir(stylesheetPath)
+	if stylesheetDir == "." {
+		stylesheetDir = ""
+	}
+
+	css := cssCommentRegex.ReplaceAllString(string(data), "")
+	var rules []epubBodyBackgroundRule
+	for _, match := range cssRuleRegex.FindAllStringSubmatch(css, -1) {
+		if len(match) < 3 {
+			continue
+		}
+		imageURL := cssBackgroundImageURL(match[2])
+		imagePath := resolveLocalEpubResource(stylesheetDir, imageURL)
+		if imagePath == "" {
+			continue
+		}
+		for _, selector := range strings.Split(match[1], ",") {
+			requiredClasses, ok := bodySelectorClasses(selector)
+			if !ok {
+				continue
+			}
+			rules = append(rules, epubBodyBackgroundRule{
+				requiredClasses: requiredClasses,
+				imagePath:       imagePath,
+			})
+		}
+	}
+	return rules
+}
+
+func cssBackgroundImageURL(declarations string) string {
+	matches := cssBackgroundURLRegex.FindAllStringSubmatch(declarations, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	last := matches[len(matches)-1]
+	if len(last) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(last[1])
+}
+
+func bodySelectorClasses(selector string) ([]string, bool) {
+	selector = strings.TrimSpace(selector)
+	if strings.EqualFold(selector, "body") {
+		return nil, true
+	}
+	if len(selector) <= len("body.") || !strings.EqualFold(selector[:len("body.")], "body.") {
+		return nil, false
+	}
+	if strings.ContainsAny(selector, " >+~:#[") {
+		return nil, false
+	}
+	classes := strings.Split(selector[len("body."):], ".")
+	for _, className := range classes {
+		if className == "" {
+			return nil, false
+		}
+	}
+	return classes, true
+}
+
+func bodyBackgroundRuleMatches(rule epubBodyBackgroundRule, classSet map[string]bool) bool {
+	for _, className := range rule.requiredClasses {
+		if !classSet[className] {
+			return false
+		}
+	}
+	return true
 }
 
 // GetResourceData extracts a raw resource from the EPUB by its internal path.
@@ -1039,24 +1366,21 @@ func sanitizeEpubHTML(rawHTML string, chapterDir string) string {
 	xmlDeclRegex := regexp.MustCompile(`<\?[^?]*\?>`)
 	html = xmlDeclRegex.ReplaceAllString(html, "")
 
-	// Resolve relative image src paths to full EPUB-internal paths
-	if chapterDir != "" && chapterDir != "." {
-		imgResolveRegex := regexp.MustCompile(`(<img[^>]*\s+src\s*=\s*")([^"]+)(")`)
-		html = imgResolveRegex.ReplaceAllStringFunc(html, func(match string) string {
-			parts := imgResolveRegex.FindStringSubmatch(match)
-			if len(parts) < 4 {
-				return match
-			}
-			src := parts[2]
-			// Skip absolute/external URLs
-			if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "data:") || strings.HasPrefix(src, "/") {
-				return match
-			}
-			// Resolve relative path: ../images/foo.png -> OEBPS/images/foo.png
-			resolved := path.Join(chapterDir, src)
-			return parts[1] + resolved + parts[3]
-		})
-	}
+	// Resolve local image references to full EPUB-internal paths. EPUB 2 cover
+	// pages commonly use SVG <image xlink:href="..."> instead of <img src>.
+	html = rewriteEpubImageAttributes(html, func(src string) string {
+		if !isLocalEpubResource(src) {
+			return src
+		}
+		if strings.HasPrefix(src, "/") {
+			return strings.TrimPrefix(src, "/")
+		}
+		resolved, fragment := resolveEpubHref(chapterDir, src)
+		if fragment != "" {
+			resolved += "#" + fragment
+		}
+		return resolved
+	})
 
 	// Decode common HTML entities
 	html = decodeHTMLEntities(html)
@@ -1535,6 +1859,7 @@ func ListEpubEmbeddedImages(r Reader) []string {
 	if !ok || er.rc == nil {
 		return nil
 	}
+	er.spineImagesOnce.Do(er.loadSpineImages)
 	var images []string
 	seen := make(map[string]bool)
 

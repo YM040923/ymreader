@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { appendMark, chapterCatalog, chapterHeading, chapterLabel, chapterTitle, isSupplement, recallFrames, volumeCatalog, shelfQuantity } from '../src/lib/reader/workFolio.ts';
+const unit = (i: number) => ({ workId: 'w', id: `u${i}`, comicId: 'book', sortIndex: i, startPage: 10*i, pageCount: 10, title: 'test', displayLabel: `第00${i+1}话：测试`, readingStatus: i === 0 ? 'finished' : 'reading' });
+const units = [unit(0),unit(1),unit(2)];
+const work = {id:'w',libraryId:'lib',title:'T',rootPath:'T',coverComicId:'book',itemCount:3,pageCount:30,fileSize:240,units,recallPages:[0,5,6,11,14,15,16,18,22]};
+const cursor = {unit:units[1],page:15,isContinue:true};
+const mark = {comicId:'book',unitId:'u1',page:12};
+assert.deepEqual(chapterLabel(units[0]), {number:'第 1 话',name:'测试'});
+assert.deepEqual(chapterLabel({...units[1],displayLabel:'第02卷 / 第3.5话 番外'}), {number:'第 3.5 话',name:'番外'});
+assert.equal(chapterLabel({...units[0],displayLabel:'第11卷'}).number, '第 11 卷');
+const main = { ...unit(0), displayLabel: '第一卷 / 第1话' };
+const extra = { ...unit(1), displayLabel: 'Extras / 特典', editions: [unit(7)] };
+const bonus = { ...unit(2), displayLabel: '第一卷 / 03 夏日', supplement: true };
+const plain = { ...unit(3), displayLabel: '雨后' };
+const chapters = [main, extra, bonus, plain];
+const all = chapterCatalog(chapters, 'all');
+assert.deepEqual(all.counts, { all: 4, main: 2, supplement: 2 });
+assert.deepEqual(chapterCatalog(chapters, 'main').visible, [main, plain]);
+assert.deepEqual(chapterCatalog(chapters, 'supplement').visible, [extra, bonus]);
+assert.deepEqual(chapterCatalog(chapters, 'supplement', true).visible, [bonus, extra]);
+assert.deepEqual(chapterCatalog([main], 'supplement').visible, [main]);
+assert.equal(isSupplement({ ...extra, supplement: false }), false);
+assert.equal(isSupplement({ ...plain, internalPath: 'Extras/01' }), true);
+assert.equal(chapterHeading(bonus), '03 夏日');
+assert.equal(chapterHeading(plain), '雨后');
+assert.equal(chapterHeading(extra), '特典');
+assert.equal(chapterHeading({ ...extra, displayLabel: '全文', title: '特典' }), '特典');
+assert.equal(chapterHeading({ ...bonus, displayLabel: '', title: '' }), '番外与附录');
+assert.equal(chapterHeading({ ...extra, displayLabel: ' ', title: '附录' }), '附录');
+const body = { ...unit(0), displayLabel: '第1卷 / 正文', title: '正文', internalPath: '/body/0' };
+assert.equal(chapterTitle(body), '第 1 卷');
+assert.equal(chapterHeading({ ...body, displayLabel: '第02卷 / 正文 2' }), '第 2 卷 第2段');
+assert.equal(chapterHeading({ ...body, displayLabel: '正文', relativePath: '作品/作品 - Vol. 007.cbz' }), '第 7 卷');
+assert.equal(chapterHeading({ ...body, displayLabel: '正文', relativePath: '作品/夏日来信.cbz' }), '夏日来信');
+assert.equal(chapterHeading({ ...body, displayLabel: '第7卷 / 正文' }, true), 'Vol. 7');
+for (const displayLabel of ['番外', '特典 01', '附录', 'Extra', 'Bonus', '05 番外', '特别篇']) {
+  const entry = { ...unit(0), displayLabel };
+  assert.equal(isSupplement(entry), true);
+  assert.deepEqual(chapterLabel(entry), { number: '', name: displayLabel });
+}
+assert.deepEqual(appendMark([mark],mark),[mark]);
+assert.deepEqual(recallFrames(work,units,cursor,[mark,{...mark,page:13,comicId:'other'}]).map(m=>m.page),[0,5,6,11,12,14]);
+assert.deepEqual(recallFrames(work,units,{...cursor,isContinue:false},[mark]),[]);
+assert.deepEqual(recallFrames({...work,readingStatus:'unread'},units,cursor,[mark]),[]);
+assert.deepEqual(recallFrames(work,units,{...cursor,page:10},[mark]).map(m=>m.page),[0,5,6]);
+assert.deepEqual(recallFrames(work,units,null,[mark]),[]);
+for (const count of [1, 6, 7, 83, 949]) {
+  const many = Array.from({ length: count }, (_, i) => ({ ...unit(i), supplement: i >= 73 }));
+  const normal = chapterCatalog(many, 'all');
+  const reversed = chapterCatalog(many, 'all', true);
+  assert.deepEqual(normal.visible.map(u => u.sortIndex), Array.from({length: count}, (_, i) => i));
+  assert.deepEqual(reversed.visible, [...normal.visible].reverse());
+  assert.equal(chapterCatalog(many, 'main').visible.length, Math.min(73, count));
+  if (count > 73) assert.deepEqual(chapterCatalog(many, 'supplement').visible, many.slice(73));
+}
+const mixed = Array.from({length: 83}, (_, i) => {
+  const n = i < 7 ? i + 1 : i < 73 ? 8 + Math.floor((i-7)*5/66) : i-72;
+  return { ...unit(i), comicId: `c115_${n}`, relativePath:`书/书 - Vol. ${String(n).padStart(3, '0')}.cbz`,
+    displayLabel: i < 7 ? `第${n}卷 / 正文` : i < 73 ? `第${n}卷 / 第${i+72}话 第${i+72}话` : '附赠番外', supplement: i >= 73 };
+});
+const vols = volumeCatalog(mixed);
+assert.equal(vols.length,12);
+assert.equal(vols[7].number, '8');
+assert.equal(chapterTitle(vols[7].units[0]),'第 79 话');
+assert.deepEqual(vols.flatMap(v => v.units), mixed.slice(0,73));
+assert.deepEqual(shelfQuantity({ units: mixed, itemCount: 83 },false),{unitCount:12,unitLabel:'卷'});
+assert.equal(volumeCatalog(mixed.map(u => ({...u, relativePath: `第${u.sortIndex}话.cbz` }))).length,0);
+assert.equal(volumeCatalog(mixed.map(u => ({...u, relativePath: '第1卷.cbz' }))).length,0);
+assert.equal(volumeCatalog(mixed.map(u => ({...u, comicId:'single', relativePath:'第1卷.zip' }))).length,0);
+assert.equal(volumeCatalog(mixed.map(u => ({...u, relativePath:`书 第${u.comicId.split('_')[1]}卷.zip` }))).length,12);
+console.log('Folio titles, mixed volumes, reading boundaries and full chapter lists passed');

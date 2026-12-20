@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const maxRetries429 = 3
+
 func retryAfterFromHeader(resp *http.Response, fallback time.Duration) time.Duration {
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
@@ -107,14 +109,25 @@ func stripHTML(s string) string {
 	return strings.TrimSpace(s)
 }
 
+func isTraditionalChineseLang(lang string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(lang), "_", "-"))
+	return normalized == "zh-tw" || normalized == "zh-hk" || normalized == "zh-hant"
+}
+
 func pickLangValue(m map[string]string, lang string) string {
-	isZh := strings.HasPrefix(lang, "zh")
-	if isZh {
-		if v := m["zh"]; v != "" {
-			return v
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(lang), "_", "-"))
+	if strings.HasPrefix(normalized, "zh") {
+		// A generic "zh" entry is often Traditional Chinese. Prefer an explicit
+		// Simplified variant when one exists, otherwise a zh-TW request would
+		// silently fall back to Simplified (and vice versa).
+		keys := []string{"zh-hans", "zh-cn", "zh-sg", "zh", "zh-hant", "zh-tw", "zh-hk"}
+		if isTraditionalChineseLang(normalized) {
+			keys = []string{"zh-hant", "zh-tw", "zh-hk", "zh", "zh-hans", "zh-cn", "zh-sg"}
 		}
-		if v := m["zh-hk"]; v != "" {
-			return v
+		for _, key := range keys {
+			if v := strings.TrimSpace(m[key]); v != "" {
+				return v
+			}
 		}
 	}
 	if v := m["en"]; v != "" {

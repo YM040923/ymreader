@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"reflect"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/config"
@@ -21,8 +22,9 @@ func (h *ScanRulesHandler) Get(c *gin.Context) {
 	cfg := config.GetSiteConfig()
 	rules := cfg.ResolvedScanRules()
 	c.JSON(http.StatusOK, gin.H{
-		"rules":   rules,
-		"running": service.IsScanRulesRunning(),
+		"rules":      rules,
+		"running":    service.IsScanRulesRunning(),
+		"latestScan": service.LatestScanRuleAdditions(),
 	})
 }
 
@@ -40,6 +42,10 @@ func (h *ScanRulesHandler) Update(c *gin.Context) {
 	}
 	current := config.GetSiteConfig()
 	current.ScanRules = &body
+	if err := service.ValidateScanRules(current.ResolvedScanRules()); err != nil && body.Enabled {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := config.SaveSiteConfig(&current); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -50,84 +56,72 @@ func (h *ScanRulesHandler) Update(c *gin.Context) {
 	})
 }
 
-// POST /api/scan-rules/apply — 手动触发规则引擎。
-//
-//	Body:
-//	{
-//	  "comicIds": ["..."],   // 可选；为空则按 applyOn 配置
-//	  "dryRun": false,        // 试运行
-//	  "scope": "all" | "newOnly"  // 临时覆盖 applyOn
-//	}
-func (h *ScanRulesHandler) Apply(c *gin.Context) {
+func (h *ScanRulesHandler) Apply(c *gin.Context)   { h.run(c, false) }
+func (h *ScanRulesHandler) Preview(c *gin.Context) { h.run(c, true) }
+
+// Both dry-run routes accept an unsaved form. Real execution always uses the
+// saved settings; a supplied form is only an optimistic concurrency check.
+func (h *ScanRulesHandler) run(c *gin.Context, preview bool) {
 	var body struct {
-		ComicIDs []string `json:"comicIds"`
-		DryRun   bool     `json:"dryRun"`
-		Scope    string   `json:"scope"`
+		ComicIDs    []string                `json:"comicIds"`
+		DryRun      bool                    `json:"dryRun"`
+		Scope       string                  `json:"scope"`
+		ScanBatchID string                  `json:"scanBatchId"`
+		Rules       *config.ScanRulesConfig `json:"rules"`
 	}
-	_ = c.ShouldBindJSON(&body)
-
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "扫描规则请求格式错误"})
+		return
+	}
+	preview = preview || body.DryRun
 	cfg := config.GetSiteConfig()
+	if preview && body.Rules != nil {
+		cfg.ScanRules = body.Rules
+	}
 	rules := cfg.ResolvedScanRules()
-	if rules == nil || !rules.Enabled {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Scan rules are disabled in settings"})
+	if preview && body.Rules == nil {
+		rules.Enabled = true // legacy clients preview saved actions without sending a form
+	}
+	if !preview && !rules.Enabled {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先启用并保存入库后操作"})
 		return
 	}
-
-	// 如果指定了 scope，临时覆盖 ApplyOn 决定取数策略
-	override := *rules
-	if body.Scope != "" {
-		override.ApplyOn = body.Scope
+	if !preview && body.Rules != nil {
+		expected := config.SiteConfig{ScanRules: body.Rules}
+		if !reflect.DeepEqual(rules, expected.ResolvedScanRules()) {
+			c.JSON(http.StatusConflict, gin.H{"error": "表单与已保存的规则不同，请重新加载或保存后再执行"})
+			return
+		}
 	}
-
-	result, err := service.RunScanRules(service.ScanRuleRunOptions{
-		ComicIDs:      body.ComicIDs,
-		DryRun:        body.DryRun,
-		Manual:        true,
-		OverrideRules: &override,
-	})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	switch body.Scope {
+	case "all", "newOnly":
+		rules.ApplyOn = body.Scope
+	case "":
+		if !preview && body.ComicIDs == nil && rules.ApplyOn == "all" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请明确选择全库执行范围"})
+			return
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "执行范围无效"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"result":  result,
-	})
-}
-
-// POST /api/scan-rules/preview — 等价于 Apply 的 dryRun=true 快捷方式。
-func (h *ScanRulesHandler) Preview(c *gin.Context) {
-	var body struct {
-		ComicIDs []string `json:"comicIds"`
-		Scope    string   `json:"scope"`
-	}
-	_ = c.ShouldBindJSON(&body)
-
-	cfg := config.GetSiteConfig()
-	rules := cfg.ResolvedScanRules()
-	if rules == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Scan rules not configured"})
+	if err := service.ValidateScanRules(rules); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	override := *rules
-	override.Enabled = true // 预览时即便用户尚未保存启用，也强制按当前表单跑
-	if body.Scope != "" {
-		override.ApplyOn = body.Scope
 	}
 	result, err := service.RunScanRules(service.ScanRuleRunOptions{
-		ComicIDs:      body.ComicIDs,
-		DryRun:        true,
-		Manual:        true,
-		OverrideRules: &override,
+		ComicIDs: body.ComicIDs, ScanBatchID: body.ScanBatchID,
+		DryRun: preview, Manual: true, OverrideRules: rules,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if err == service.ErrScanRulesBusy || err == service.ErrScanBatchStale {
+			status = http.StatusConflict
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"result":  result,
-	})
+	c.JSON(http.StatusOK, gin.H{"success": true, "result": result})
 }
 
 // POST /api/scan-rules/restore-titles — 紧急还原：把 Title 字段重置为基于 Filename 的智能派生。
@@ -145,7 +139,10 @@ func (h *ScanRulesHandler) RestoreTitles(c *gin.Context) {
 		OnlyDuplicates  *bool    `json:"onlyDuplicates"`
 		MetadataSources []string `json:"metadataSources"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "还原请求格式错误"})
+		return
+	}
 
 	// 默认值：dryRun=true、onlyDuplicates=true，二者都明确避免一键全库覆盖
 	dryRun := true
@@ -157,8 +154,17 @@ func (h *ScanRulesHandler) RestoreTitles(c *gin.Context) {
 		onlyDup = *body.OnlyDuplicates
 	}
 
+	ids, err := service.ScanRuleRestoreTargets(body.ComicIDs)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if len(ids) == 0 {
+		c.JSON(http.StatusOK, gin.H{"success": true, "result": service.RestoreTitlesResult{DryRun: dryRun}})
+		return
+	}
 	result, err := service.RestoreTitlesFromFilename(service.RestoreTitlesOptions{
-		ComicIDs:        body.ComicIDs,
+		ComicIDs:        ids,
 		DryRun:          dryRun,
 		OnlyDuplicates:  onlyDup,
 		MetadataSources: body.MetadataSources,

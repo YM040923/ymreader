@@ -2,21 +2,28 @@ package archive
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
-	// Register decoders for common image formats
+	// Register decoders for header inspection and the Go native fallback.
 	_ "image/gif"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 
 	"github.com/nowen-reader/nowen-reader/internal/config"
 )
@@ -42,22 +49,65 @@ var thumbnailGen sync.Map // comicID -> chan struct{}
 
 const largePDFCoverScanThreshold = 32 << 20
 
+func IsComicCover(base string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.TrimSuffix(base, filepath.Ext(base)))) {
+	case "cover", "folder", "poster", "front", "封面":
+		return true
+	}
+	return false
+}
+
+// A cover inside one of several chapter folders is not the whole book's cover.
+func ComicCoverPage(names []string) int {
+	for i, name := range names {
+		name = strings.ReplaceAll(name, `\`, "/")
+		if !IsComicCover(filepath.Base(name)) {
+			continue
+		}
+		prefix := name[:len(name)-len(filepath.Base(name))]
+		if prefix == "" {
+			return i
+		}
+		if strings.Count(prefix, "/") == 1 {
+			common := true
+			for _, entry := range names {
+				if !strings.HasPrefix(strings.ReplaceAll(entry, `\`, "/"), prefix) {
+					common = false
+					break
+				}
+			}
+			if common {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+func CropChapterCover(data []byte) ([]byte, error) {
+	thumb, _, err := resizeToWebP(data, ChapterCoverWidth, ChapterCoverHeight, 85)
+	return thumb, err
+}
+
+func CropBookCover(data []byte) ([]byte, string, error) {
+	return resizeToWebP(data, config.GetThumbnailWidth(), config.GetThumbnailHeight(), 80)
+}
+
 // GenerateThumbnail generates a WebP thumbnail for a comic.
 // Returns the thumbnail bytes, the original cover aspect ratio (width/height), and writes it to disk cache.
 func GenerateThumbnail(archivePath, comicID string) ([]byte, string, float64, error) {
 	// 快速路径：磁盘缓存命中。PDF 渲染失败时生成的文字占位图不能永久命中，
 	// 否则即使后续具备渲染/原图提取能力也永远不会重新生成真实封面。
-	tw := config.GetThumbnailWidth()
-	th := config.GetThumbnailHeight()
-	cacheName := fmt.Sprintf("%s_%dx%d.webp", comicID, tw, th)
-	cachePath := filepath.Join(config.GetThumbnailsDir(), cacheName)
-	if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
-		if DetectType(archivePath) == TypePdf && isGeneratedPDFTextCover(data) {
-			_ = os.Remove(cachePath)
-			log.Printf("[thumbnail] discarded stale PDF placeholder cache for %s", comicID)
-		} else {
+	if !validThumbnailOwner(comicID) {
+		return nil, "", 0, os.ErrInvalid
+	}
+	cacheName := ThumbnailCacheName(comicID)
+	var placeholder []byte
+	if data, err := ReadThumbnail(cacheName); err == nil && len(data) > 0 {
+		if !strings.EqualFold(filepath.Ext(archivePath), ".pdf") || !IsPDFPlaceholder(data) {
 			return data, ThumbnailMimeType(data), 0, nil
 		}
+		placeholder = data
 	}
 
 	// 去重：如果同一 comicID 正在生成，等待其完成后读缓存
@@ -66,7 +116,7 @@ func GenerateThumbnail(archivePath, comicID string) ([]byte, string, float64, er
 	if loaded {
 		// 其他 goroutine 正在生成，等待完成
 		<-done
-		data, err := os.ReadFile(cachePath)
+		data, err := ReadThumbnail(cacheName)
 		if err != nil {
 			return nil, "", 0, fmt.Errorf("thumbnail not found after wait for %s", comicID)
 		}
@@ -79,23 +129,28 @@ func GenerateThumbnail(archivePath, comicID string) ([]byte, string, float64, er
 		thumbnailGen.Delete(comicID)
 	}()
 
-	return generateThumbnailInternal(archivePath, comicID)
+	data, mime, ratio, err := generateThumbnailInternal(archivePath, comicID)
+	if err == nil {
+		if saveErr := writeThumbnail(cacheName, data, placeholder, false); saveErr != nil {
+			log.Printf("[thumbnail] Failed to write cache for %s: %v", comicID, saveErr)
+		}
+	}
+	return data, mime, ratio, err
+}
+
+// ReplaceThumbnail regenerates the first page without deleting the previous cover on failure.
+func ReplaceThumbnail(archivePath, comicID string) error {
+	if !validThumbnailOwner(comicID) {
+		return os.ErrInvalid
+	}
+	data, _, _, err := generateThumbnailInternal(archivePath, comicID)
+	if err != nil {
+		return err
+	}
+	return SaveThumbnail(ThumbnailCacheName(comicID), data)
 }
 
 func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, float64, error) {
-	thumbDir := config.GetThumbnailsDir()
-	if err := os.MkdirAll(thumbDir, 0755); err != nil {
-		return nil, "", 0, err
-	}
-
-	tw := config.GetThumbnailWidth()
-	th := config.GetThumbnailHeight()
-	cacheName := fmt.Sprintf("%s_%dx%d.webp", comicID, tw, th)
-	cachePath := filepath.Join(thumbDir, cacheName)
-
-	// 清理该 comicID 的旧尺寸缓存文件
-	cleanOldThumbnailCache(thumbDir, comicID, cacheName)
-
 	archiveType := DetectType(archivePath)
 
 	var pageBuffer []byte
@@ -148,7 +203,7 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		}
 		if len(buf) == 0 {
 			log.Printf("[thumbnail] PDF extraction/render failed for %s: %v, generating retryable text cover", comicID, renderErr)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		pageBuffer = buf
@@ -168,7 +223,7 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		reader, err := NewReader(archivePath)
 		if err != nil {
 			log.Printf("[thumbnail] open ebook failed for %s: %v, falling back to text cover", comicID, err)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		defer reader.Close()
@@ -182,14 +237,14 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		if err != nil {
 			log.Printf("[thumbnail] Cover extraction failed for %s: %v, generating text cover", comicID, err)
 			// Fallback: generate a text-based cover
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		pageBuffer = coverData
 
 	case archiveType == TypeTxt:
 		// TXT: generate a text-based cover image
-		data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+		data, _, err := generateTextCover(archivePath, comicID)
 		return data, "image/png", 0, err
 
 	case archiveType == TypeImageFolder:
@@ -197,7 +252,7 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		reader, err := NewReader(archivePath)
 		if err != nil {
 			log.Printf("[thumbnail] open image folder failed for %s: %v, falling back to text cover", comicID, err)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		defer reader.Close()
@@ -205,14 +260,14 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		images := GetImageEntries(reader)
 		if len(images) == 0 {
 			log.Printf("[thumbnail] no images in folder %s, falling back to text cover", archivePath)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 
-		buf, err := reader.ExtractEntry(images[0])
+		buf, err := reader.ExtractEntry(images[ComicCoverPage(images)])
 		if err != nil {
 			log.Printf("[thumbnail] extract first page from folder failed for %s: %v, falling back to text cover", comicID, err)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		pageBuffer = buf
@@ -222,7 +277,7 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		reader, err := NewReader(archivePath)
 		if err != nil {
 			log.Printf("[thumbnail] open archive failed for %s: %v, falling back to text cover", comicID, err)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		defer reader.Close()
@@ -230,14 +285,14 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 		images := GetImageEntries(reader)
 		if len(images) == 0 {
 			log.Printf("[thumbnail] no images in archive %s, falling back to text cover", archivePath)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 
-		buf, err := reader.ExtractEntry(images[0])
+		buf, err := reader.ExtractEntry(images[ComicCoverPage(images)])
 		if err != nil {
 			log.Printf("[thumbnail] extract first page failed for %s: %v, falling back to text cover", comicID, err)
-			data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+			data, _, err := generateTextCover(archivePath, comicID)
 			return data, "image/png", 0, err
 		}
 		pageBuffer = buf
@@ -245,7 +300,7 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 
 	if len(pageBuffer) == 0 {
 		log.Printf("[thumbnail] empty page buffer for %s, falling back to text cover", comicID)
-		data, _, err := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+		data, _, err := generateTextCover(archivePath, comicID)
 		return data, "image/png", 0, err
 	}
 
@@ -253,20 +308,15 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 	aspectRatio := detectAspectRatio(pageBuffer)
 
 	// Generate thumbnail
-	thumbnail, thumbMime, err := resizeToWebP(pageBuffer, config.GetThumbnailWidth(), config.GetThumbnailHeight(), 80)
+	thumbnail, thumbMime, err := CropBookCover(pageBuffer)
 	if err != nil {
 		// 所有编码器都失败时，兜底到文字封面，避免前端出现破图
 		log.Printf("[thumbnail] resize/encode failed for %s: %v, falling back to text cover", comicID, err)
-		data, _, txtErr := generateTextCover(archivePath, comicID, thumbDir, cachePath)
+		data, _, txtErr := generateTextCover(archivePath, comicID)
 		if txtErr != nil {
 			return nil, "", 0, fmt.Errorf("thumbnail encode failed: %v; text cover fallback also failed: %v", err, txtErr)
 		}
 		return data, "image/png", 0, nil
-	}
-
-	// Write to cache (fire-and-forget)
-	if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
-		log.Printf("[thumbnail] Failed to write cache for %s: %v", comicID, err)
 	}
 
 	return thumbnail, thumbMime, aspectRatio, nil
@@ -278,8 +328,8 @@ func generateThumbnailInternal(archivePath, comicID string) ([]byte, string, flo
 func resizeToWebP(imgData []byte, width, height, quality int) ([]byte, string, error) {
 	var lastErr error
 
-	// Method 1: Use cwebp (libwebp) for best quality
-	if cwebp, err := exec.LookPath("cwebp"); err == nil {
+	// cwebp 只编码静图；GIF 交给 ffmpeg，不能把首帧当作整个动画。
+	if cwebp, err := exec.LookPath("cwebp"); err == nil && !isGIF(imgData) {
 		out, err := resizeWithCwebp(cwebp, imgData, width, height, quality)
 		if err == nil && len(out) > 0 {
 			return out, "image/webp", nil
@@ -315,14 +365,23 @@ func resizeToWebP(imgData []byte, width, height, quality int) ([]byte, string, e
 // cwebp 原生支持 JPEG/PNG/WebP 输入，直接流式传入源数据，避免先在 Go 中把超大
 // JPEG 完整解码并转成 PNG 所造成的数百 MB 内存峰值。
 func resizeWithCwebp(cwebpPath string, imgData []byte, width, height, quality int) ([]byte, error) {
-	cmd := exec.Command(cwebpPath,
-		"-quiet",
-		"-mt",
-		"-low_memory",
-		"-resize", fmt.Sprintf("%d", width), fmt.Sprintf("%d", height),
-		"-q", fmt.Sprintf("%d", quality),
+	// 只读图头；无法确定裁剪区域时交给现有回退链，避免直接缩放拉伸。
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imgData))
+	if err != nil {
+		return nil, fmt.Errorf("cwebp decode header: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("cwebp invalid source dimensions: %dx%d", cfg.Width, cfg.Height)
+	}
+
+	args := []string{"-quiet", "-mt", "-low_memory"}
+	args = append(args, buildCwebpCropArgs(cfg.Width, cfg.Height, width, height)...)
+	args = append(args,
+		"-resize", strconv.Itoa(width), strconv.Itoa(height),
+		"-q", strconv.Itoa(quality),
 		"-o", "-", "--", "-",
 	)
+	cmd := exec.Command(cwebpPath, args...)
 	cmd.Stdin = bytes.NewReader(imgData)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -334,6 +393,28 @@ func resizeWithCwebp(cwebpPath string, imgData []byte, width, height, quality in
 		return nil, fmt.Errorf("cwebp returned empty output")
 	}
 	return out, nil
+}
+
+// buildCwebpCropArgs 在源图上按目标比例取景：长图保留顶部，宽图水平居中。
+func buildCwebpCropArgs(srcW, srcH, dstW, dstH int) []string {
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return nil
+	}
+
+	// 交叉相乘比较宽高比。YUV420 的裁剪起点和被裁短的边向下对齐到偶数，至少保留 1 像素。
+	lhs := int64(srcW) * int64(dstH)
+	rhs := int64(srcH) * int64(dstW)
+	cropW, cropH := srcW, srcH
+	if lhs > rhs {
+		cropW = max(1, int(rhs/int64(dstH))&^1)
+	} else if lhs < rhs {
+		cropH = max(1, int(lhs/int64(dstW))&^1)
+	}
+	if cropW == srcW && cropH == srcH {
+		return nil
+	}
+	x := ((srcW - cropW) / 2) &^ 1
+	return []string{"-crop", strconv.Itoa(x), "0", strconv.Itoa(cropW), strconv.Itoa(cropH)}
 }
 
 // resizeWithFfmpeg uses ffmpeg to resize and convert to WebP.
@@ -355,7 +436,187 @@ func resizeWithFfmpeg(ffmpegPath string, imgData []byte, width, height, quality 
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("ffmpeg: %w (%s)", err, stderr.String())
 	}
-	return stdout.Bytes(), nil
+	out := stdout.Bytes()
+	if isGIF(imgData) {
+		out = finishGIFWebP(out, width, height, gifFrameCount(imgData))
+		if out == nil {
+			return nil, fmt.Errorf("ffmpeg: incomplete or invalid GIF to WebP output")
+		}
+	}
+	return out, nil
+}
+
+func isGIF(data []byte) bool {
+	return len(data) >= 6 && (string(data[:6]) == "GIF89a" || string(data[:6]) == "GIF87a")
+}
+
+// 只跳过色表和数据子块，不用 DecodeAll 将所有原尺寸帧留在内存里。
+// 这样即使输出刚好在完整帧边界截断，也不会把首帧或部分动画当成成功。
+func gifFrameCount(data []byte) int {
+	if len(data) < 13 {
+		return 0
+	}
+	tableSize := func(flags byte) int {
+		if flags&0x80 == 0 {
+			return 0
+		}
+		return 6 << (flags & 7)
+	}
+	frames := 0
+	for pos := 13 + tableSize(data[10]); pos < len(data); {
+		switch data[pos] {
+		case 0x3b: // trailer
+			return frames
+		case 0x21: // extension + label
+			pos += 2
+		case 0x2c: // image descriptor, local color table, LZW code size
+			if len(data)-pos < 11 {
+				return 0
+			}
+			pos += 11 + tableSize(data[pos+9])
+			frames++
+		default:
+			return 0
+		}
+		for pos < len(data) {
+			n := int(data[pos])
+			pos += 1 + n
+			if n == 0 {
+				break
+			}
+		}
+	}
+	return 0
+}
+
+// 只有完整的帧序列才允许补写 RIFF 长度，原始帧和时序保持不变。
+func finishGIFWebP(data []byte, width, height, minFrames int) []byte {
+	if minFrames < 1 || len(data) < 12 || uint64(len(data)-8) > 0xfffffffe ||
+		string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return nil
+	}
+	declared := binary.LittleEndian.Uint32(data[4:8])
+	size := uint32(len(data) - 8)
+	if declared != 0 && declared != size {
+		return nil
+	}
+	if minFrames == 1 && declared != 0 {
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil || img.Bounds().Dx() != width || img.Bounds().Dy() != height {
+			return nil
+		}
+		return data
+	}
+	tag, ext, rest := webpChunk(data[12:])
+	if tag != "VP8X" || len(ext) != 10 || binary.LittleEndian.Uint32(ext)&^0x10 != 0x02 ||
+		webpUint24(ext[4:])+1 != width || webpUint24(ext[7:])+1 != height {
+		return nil
+	}
+	tag, anim, rest := webpChunk(rest)
+	if tag != "ANIM" || len(anim) != 6 {
+		return nil
+	}
+	frames := 0
+	for len(rest) >= 8 {
+		var frame []byte
+		tag, frame, rest = webpChunk(rest)
+		if tag != "ANMF" || !validWebPFrame(frame, width, height) {
+			return nil
+		}
+		frames++
+	}
+	if frames < max(2, minFrames) {
+		return nil
+	}
+	// 部分 ffmpeg 版本无法回寻标准输出，把本应回填的长度写在最后一帧之后。
+	if len(rest) != 0 {
+		if declared != 0 || len(rest) != 4 || binary.LittleEndian.Uint32(rest) != size-4 {
+			return nil
+		}
+		data = data[:len(data)-4]
+		size -= 4
+	}
+	if declared == 0 {
+		binary.LittleEndian.PutUint32(data[4:8], size)
+	}
+	return data
+}
+
+func webpUint24(b []byte) int {
+	return int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+}
+
+func webpChunk(b []byte) (tag string, payload, rest []byte) {
+	if len(b) < 8 {
+		return "", nil, nil
+	}
+	n := uint64(binary.LittleEndian.Uint32(b[4:]))
+	end := 8 + n + (n & 1)
+	if end > uint64(len(b)) || (n&1 != 0 && b[end-1] != 0) {
+		return "", nil, nil
+	}
+	return string(b[:4]), b[8 : 8+n], b[end:]
+}
+
+func validWebPFrame(frame []byte, width, height int) bool {
+	if len(frame) < 16 || frame[15]&^3 != 0 {
+		return false
+	}
+	w, h := webpUint24(frame[6:])+1, webpUint24(frame[9:])+1
+	if 2*webpUint24(frame)+w > width || 2*webpUint24(frame[3:])+h > height || int64(w)*int64(h) > 16<<20 {
+		return false
+	}
+	bits := frame[16:]
+	tag, payload, rest := webpChunk(bits)
+	alpha := tag == "ALPH"
+	if alpha {
+		if len(payload) < 2 || payload[0]&0xe0 != 0 || (payload[0]&3 == 0 && len(payload)-1 != w*h) {
+			return false
+		}
+		bits = rest
+		tag, payload, rest = webpChunk(bits)
+	}
+	if len(rest) != 0 {
+		return false
+	}
+	switch tag {
+	case "VP8 ":
+		if len(payload) < 10 || payload[0]&0x19 != 0x10 {
+			return false // 必须是可显示的关键帧
+		}
+	case "VP8L":
+		if alpha {
+			return false // 无损帧的透明度在码流内，不能另带 ALPH
+		}
+	default:
+		return false
+	}
+
+	// Go 的 WebP 解码器只读静图。先核实码流自身尺寸，再逐帧解码（含透明度），
+	// 不能只看 VP8X 的画布尺寸，或只验证第一帧。
+	cfg, _, err := image.DecodeConfig(webpFrameReader(bits, nil))
+	if err != nil || cfg.Width != w || cfg.Height != h {
+		return false
+	}
+	var alphaSize []byte
+	if alpha {
+		alphaSize = frame[6:12]
+	}
+	_, _, err = image.Decode(webpFrameReader(frame[16:], alphaSize))
+	return err == nil
+}
+
+func webpFrameReader(chunks, alphaSize []byte) io.Reader {
+	var buf [30]byte
+	header := buf[:12]
+	copy(header, "RIFF....WEBP")
+	if alphaSize != nil {
+		header = buf[:]
+		copy(header[12:], "VP8X\x0a\x00\x00\x00\x10")
+		copy(header[24:], alphaSize)
+	}
+	binary.LittleEndian.PutUint32(header[4:], uint32(len(header)+len(chunks)-8))
+	return io.MultiReader(bytes.NewReader(header), bytes.NewReader(chunks))
 }
 
 // resizeGoNative uses Go's standard library for resizing.
@@ -461,132 +722,19 @@ func ThumbnailCacheName(comicID string) string {
 	return fmt.Sprintf("%s_%dx%d.webp", comicID, tw, th)
 }
 
-// GroupCoverCacheName returns the canonical cache filename for a group cover.
-func GroupCoverCacheName(groupID int) string {
-	tw := config.GetThumbnailWidth()
-	th := config.GetThumbnailHeight()
-	return fmt.Sprintf("group_%d_%dx%d.webp", groupID, tw, th)
-}
-
 func SeriesCoverCacheName(seriesID string) string {
 	tw := config.GetThumbnailWidth()
 	th := config.GetThumbnailHeight()
 	return fmt.Sprintf("series_%s_%dx%d.webp", seriesID, tw, th)
 }
 
-func ClearSeriesCoverCache(seriesID string) {
-	thumbDir := config.GetThumbnailsDir()
-	entries, err := os.ReadDir(thumbDir)
-	if err != nil {
-		return
-	}
-	prefix := "series_" + seriesID + "_"
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) {
-			_ = os.Remove(filepath.Join(thumbDir, entry.Name()))
-		}
-	}
+func WorkCoverCacheName(workID string) string {
+	tw := config.GetThumbnailWidth()
+	th := config.GetThumbnailHeight()
+	return fmt.Sprintf("work_%s_%dx%d.webp", workID, tw, th)
 }
 
-// ClearGroupCoverCache removes all cached cover files for a given group ID.
-func ClearGroupCoverCache(groupID int) {
-	thumbDir := config.GetThumbnailsDir()
-	entries, err := os.ReadDir(thumbDir)
-	if err != nil {
-		return
-	}
-	prefix := fmt.Sprintf("group_%d_", groupID)
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) {
-			_ = os.Remove(filepath.Join(thumbDir, entry.Name()))
-		}
-	}
-}
-
-// ClearThumbnailCache removes all cached thumbnails for a given comic ID,
-// including the old format ({id}.webp) and all sized variants ({id}_{W}x{H}.webp).
-func ClearThumbnailCache(comicID string) {
-	thumbDir := config.GetThumbnailsDir()
-	// Remove old format
-	oldPath := filepath.Join(thumbDir, comicID+".webp")
-	_ = os.Remove(oldPath)
-	// Remove all sized variants
-	entries, err := os.ReadDir(thumbDir)
-	if err != nil {
-		return
-	}
-	prefix := comicID + "_"
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) {
-			_ = os.Remove(filepath.Join(thumbDir, entry.Name()))
-		}
-	}
-}
-
-// MigrateThumbnailCache preserves a cached or manually uploaded cover when two
-// database rows for the same physical book are merged. Existing target cache
-// files win; source files are removed after a successful move.
-func MigrateThumbnailCache(sourceID, targetID string) {
-	if sourceID == "" || targetID == "" || sourceID == targetID {
-		return
-	}
-	thumbDir := config.GetThumbnailsDir()
-	entries, err := os.ReadDir(thumbDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		var suffix string
-		switch {
-		case name == sourceID+".webp":
-			suffix = ".webp"
-		case strings.HasPrefix(name, sourceID+"_"):
-			suffix = strings.TrimPrefix(name, sourceID)
-		default:
-			continue
-		}
-		sourcePath := filepath.Join(thumbDir, name)
-		targetPath := filepath.Join(thumbDir, targetID+suffix)
-		if _, err := os.Stat(targetPath); err == nil {
-			_ = os.Remove(sourcePath)
-			continue
-		}
-		if err := os.Rename(sourcePath, targetPath); err != nil {
-			if data, readErr := os.ReadFile(sourcePath); readErr == nil {
-				if writeErr := os.WriteFile(targetPath, data, 0644); writeErr == nil {
-					_ = os.Remove(sourcePath)
-				}
-			}
-		}
-	}
-}
-
-// cleanOldThumbnailCache 删除同一 comicID 的旧尺寸缓存文件（包括旧格式 comicID.webp）。
-func cleanOldThumbnailCache(thumbDir, comicID, currentCacheName string) {
-	// 清理旧格式缓存 comicID.webp（不含尺寸后缀）
-	oldFormatPath := filepath.Join(thumbDir, comicID+".webp")
-	if _, err := os.Stat(oldFormatPath); err == nil {
-		_ = os.Remove(oldFormatPath)
-	}
-
-	// 清理同 comicID 但不同尺寸的缓存
-	entries, err := os.ReadDir(thumbDir)
-	if err != nil {
-		return
-	}
-	prefix := comicID + "_"
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, prefix) && name != currentCacheName {
-			_ = os.Remove(filepath.Join(thumbDir, name))
-		}
-	}
-}
-
-// generateTextCover creates a simple image thumbnail for text files.
-// Uses Go's image library to draw a colored background with the title.
-func generateTextCover(filePath, comicID, thumbDir, cachePath string) ([]byte, string, error) {
+func generateTextCover(filePath, comicID string) ([]byte, string, error) {
 	// 从配置读取缩略图尺寸，而不是硬编码
 	width := config.GetThumbnailWidth()
 	height := config.GetThumbnailHeight()
@@ -656,14 +804,7 @@ func generateTextCover(filePath, comicID, thumbDir, cachePath string) ([]byte, s
 		return nil, "", fmt.Errorf("encode text cover: %w", err)
 	}
 
-	thumbnail := buf.Bytes()
-
-	// Write to cache
-	if err := os.WriteFile(cachePath, thumbnail, 0644); err != nil {
-		log.Printf("[thumbnail] Failed to write text cover cache for %s: %v", comicID, err)
-	}
-
-	return thumbnail, "image/png", nil
+	return buf.Bytes(), "image/png", nil
 }
 
 // detectAspectRatio decodes image bytes and returns width/height ratio.

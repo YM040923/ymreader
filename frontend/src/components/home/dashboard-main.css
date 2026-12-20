@@ -1,0 +1,409 @@
+.dashboard-paper {
+  min-width: 0;
+  min-height: 100dvh;
+  background: var(--theme-background);
+  color: var(--theme-foreground);
+}
+
+.dashboard-shelves {
+  --ds-serif: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "STSong", "SimSun", Georgia, serif;
+  --ds-ink: var(--theme-foreground);
+  --ds-muted: var(--theme-muted);
+  --ds-red: var(--color-accent);
+  container: dashboard / inline-size;
+  width: 100%;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding: clamp(24px, 3vw, 46px) clamp(14px, 4vw, 60px) calc(48px + env(safe-area-inset-bottom));
+  overflow-x: clip;
+  color: var(--ds-ink);
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-shelves button { cursor: pointer; }
+.dashboard-shelves button:disabled { cursor: default; opacity: .55; }
+.dashboard-shelves :is(a, button, [tabindex]):focus-visible { outline: 2px solid var(--ds-red); outline-offset: 3px; }
+.dashboard-shelves :is(h1, h2, h3, p, dl, dd) { margin: 0; }
+.dashboard-shelves :is(h1, h2, h3) { color: var(--ds-ink); font-family: var(--ds-serif); font-weight: 700; }
+.dashboard-shelves h2 { font-size: clamp(21px, 2.2cqi, 28px); line-height: 1.3; }
+.dashboard-shelves h3 { font-size: clamp(15px, 1.4cqi, 18px); line-height: 1.4; min-width: 0; }
+.dashboard-shelves :is(.ds-text-link, h2 a) { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; }
+.dashboard-shelves .ds-text-link { color: var(--ds-muted); font-size: 13px; white-space: nowrap; }
+.dashboard-shelves :is(.ds-text-link, h1 a, h2 a, .ds-book-link, .ds-tags a):hover { color: var(--ds-red); }
+.dashboard-shelves .ds-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+
+/* 跨页：左页展封面，右页只排当前作品的题名和续读信息。 */
+.ds-spread {
+  display: grid;
+  grid-template-columns: minmax(0, 63fr) minmax(0, 33fr);
+  align-items: center;
+  gap: 4cqi;
+}
+.ds-art { min-width: 0; }
+.ds-shelf {
+  --ds-drag: 0px;
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  aspect-ratio: 2 / 1;
+  margin-inline: auto;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ds-feature {
+  position: absolute;
+  top: var(--y, 50%);
+  left: var(--x);
+  z-index: var(--z, 1);
+  width: var(--w);
+  aspect-ratio: 5 / 7;
+  overflow: hidden;
+  background: var(--theme-surface);
+  border-radius: 2px;
+  box-shadow: 0 3px 7px rgb(0 0 0 / .12), 0 9px 18px -10px rgb(0 0 0 / .25);
+  transform: translate(calc(-50% + var(--ds-drag)), -50%) perspective(600px) rotateY(var(--turn, 0deg)) rotateZ(var(--tilt, 0deg));
+  transition: left .4s ease, top .4s ease, width .4s ease, transform .4s ease, opacity .3s ease;
+}
+.ds-feature.ds-active {
+  --z: 8;
+  box-shadow: 0 3px 6px rgb(0 0 0 / .16), 0 16px 24px -12px rgb(0 0 0 / .32);
+}
+.ds-feature img { object-position: center 28%; -webkit-user-drag: none; }
+.ds-feature:not(.ds-active) .group button { display: none; }
+.ds-cover-select { position: absolute; inset: 0; width: 100%; z-index: 11; }
+.ds-shelf:not(.ds-count-1) { cursor: grab; }
+.ds-dragging .ds-feature { transition: none; }
+.ds-dragging, .ds-dragging .ds-cover-select { cursor: grabbing; }
+
+/* 叠放：沿用左四右二的倾斜顺序，主封面稍偏向题名。 */
+.ds-position-0 { --x: 10%; --y: 58%; --w: 16%; --turn: -18deg; --tilt: -8deg; }
+.ds-position-1 { --x: 19%; --y: 56%; --w: 19%; --z: 2; --turn: -12deg; --tilt: -5deg; }
+.ds-position-2 { --x: 30%; --y: 54%; --w: 22%; --z: 3; --turn: -8deg; --tilt: -2deg; }
+.ds-position-3 { --x: 43%; --y: 52%; --w: 25%; --z: 4; --turn: -3deg; }
+.ds-position-4 { --x: 61%; --y: 49%; --w: 31%; --turn: 4deg; --tilt: 3deg; }
+.ds-position-5 { --x: 78%; --y: 55%; --w: 21%; --z: 3; --turn: 13deg; --tilt: 7deg; }
+.ds-position-6 { --x: 89%; --y: 58%; --w: 17%; --z: 2; --turn: 20deg; --tilt: 9deg; }
+.ds-position-7 { display: none; }
+.ds-count-1 .ds-position-4 { --x: 50%; }
+.ds-count-2 .ds-position-3 { --x: 39%; --tilt: -6deg; }
+.ds-count-3 .ds-position-3 { --x: 29%; --tilt: -5deg; }
+.ds-count-3 .ds-position-4 { --x: 50%; }
+.ds-count-3 .ds-position-5 { --x: 71%; --w: 25%; }
+.ds-count-4 .ds-position-2 { --x: 21%; }
+.ds-count-4 .ds-position-3 { --x: 36%; }
+.ds-count-4 .ds-position-4 { --x: 55%; }
+.ds-count-5 .ds-position-1 { --x: 15%; }
+
+/* ContinueReading 的 230 / 130 / 115 / 100 比例、600px 透视与镜像转角。 */
+.ds-depth .ds-feature { --x: calc(50% + var(--side) * var(--distance)); }
+.ds-depth .ds-left { --side: -1; --turn: 8deg; }
+.ds-depth .ds-right { --side: 1; --turn: -8deg; }
+.ds-depth .ds-step-0 { --distance: 0%; --turn: 0deg; --w: 31%; }
+.ds-depth .ds-step-1 { --distance: 22%; --w: 17.52%; --z: 3; opacity: .9; }
+.ds-depth .ds-step-2 { --distance: 32.5%; --w: 15.5%; --z: 2; opacity: .72; }
+.ds-depth .ds-step-3 { --distance: 42.5%; --w: 13.48%; opacity: .5; }
+
+.ds-carousel-controls { display: flex; justify-content: center; align-items: center; margin-top: 6px; color: var(--ds-muted); }
+.ds-carousel-controls button, .ds-favorite { display: grid; place-items: center; width: 40px; height: 40px; }
+.ds-carousel-controls .ds-dot { width: 24px; }
+.ds-dot::before { content: ""; width: 6px; height: 6px; border-radius: 6px; background: currentColor; opacity: .45; transition: width .2s ease; }
+.ds-dot[aria-current]::before { width: 18px; opacity: 1; background: var(--ds-red); }
+.ds-carousel-controls button:hover, .ds-favorite:is(:hover, [aria-pressed="true"]) { color: var(--ds-red); }
+.ds-dot:hover::before { opacity: 1; }
+.ds-caption { min-width: 0; padding-block-end: 32px; }
+.ds-folio { display: flex; align-items: baseline; gap: 14px; font-size: 14px; font-weight: 700; color: var(--ds-red); letter-spacing: .1em; }
+.ds-folio span { font: 500 13px/1.2 ui-monospace, monospace; letter-spacing: .03em; }
+.ds-caption h1 {
+  margin-block: clamp(12px, 1.45cqi, 21px) 10px;
+  font-size: clamp(32px, 4.35cqi, 58px);
+  line-height: 1.16;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.ds-caption h1 a, .ds-book-link {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.ds-caption h1 a { -webkit-line-clamp: 3; }
+.ds-author, .ds-position span, .ds-byline span:first-child, .ds-pick .ds-byline, .ds-tags a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-author { color: var(--ds-muted); font-size: clamp(14px, 1.4cqi, 18px); }
+.ds-caption .ds-position {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-top: clamp(18px, 2.5cqi, 32px);
+  font-size: 14px;
+}
+.ds-position span:last-child { flex: none; color: var(--ds-muted); }
+.ds-position b { font: 700 21px/1 var(--ds-serif); color: var(--ds-ink); }
+.ds-actions { display: flex; gap: 10px; align-items: center; margin-top: 18px; }
+.ds-continue, .ds-upload {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  gap: 10px;
+  padding-inline: 26px;
+  background: var(--ym-action);
+  color: var(--ym-on-action);
+  border-radius: 4px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+.ds-continue:hover, .ds-upload:hover { background: color-mix(in srgb, var(--ym-action) 88%, black); }
+.ds-actions .ds-favorite { width: 46px; height: 46px; }
+.ds-actions .ds-favorite svg { width: 21px; height: 21px; }
+
+/* 新刊目录：封面与文字分排，所有操作置于图外。 */
+.ds-recent-section, .ds-library { margin-top: clamp(32px, 4cqi, 56px); }
+.ds-recent-section {
+  --recent-ease: 220ms cubic-bezier(.2, .72, .25, 1);
+  --recent-soft: light-dark(#19222416, #0004);
+  --recent-shade: light-dark(#16282d21, #0007);
+  --recent-song: "Noto Serif SC", "Source Han Serif SC", var(--ds-serif);
+}
+.ds-recent-section .ds-section-heading { margin-bottom: clamp(15px, 1.85cqi, 28px); }
+.ds-recent-section h2 { font: 900 clamp(23px, 2.4cqi, 34px)/1.25 var(--recent-song); letter-spacing: -.03em; }
+.ds-recent-section .ds-section-heading .ds-text-link { font-size: clamp(14px, 1.34cqi, 17px); font-weight: 550; gap: 8px; }
+.ds-recent-section .ds-section-heading .ds-text-link svg { width: 18px; height: 18px; }
+.ds-recent-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 21px clamp(15px, 1.95cqi, 32px); }
+.ds-recent-card, .ds-pick { position: relative; min-width: 0; }
+.ds-recent-cover, .ds-recent-skeleton, .ds-pick-cover {
+  position: relative;
+  aspect-ratio: 5 / 7;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--theme-card);
+}
+.ds-favorite { position: relative; z-index: 2; flex: none; color: var(--ds-muted); }
+.ds-book-link::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+
+.ds-recent-cover, .ds-recent-skeleton { border-radius: clamp(5px, .65cqi, 9px); }
+.ds-recent-cover {
+  box-shadow: 0 2px 4px -1px var(--recent-soft), 0 6px 15px -6px var(--recent-shade);
+  transition: box-shadow var(--recent-ease), transform var(--recent-ease);
+}
+.ds-recent-cover img { object-position: center 24%; }
+/* 封面变换时也让隐私遮罩和显示按钮位于整卡链接之上。 */
+.ds-recent-cover:has(.group button) { z-index: 2; }
+.ds-recent-progress {
+  position: absolute;
+  inset: auto 0 0;
+  height: 4px;
+  background: light-dark(var(--theme-border), var(--ds-muted));
+  pointer-events: none;
+}
+.ds-recent-progress span { display: block; height: 100%; background: var(--ds-red); border-radius: 0 3px 3px 0; }
+.ds-recent-card h3 {
+  margin-top: clamp(10px, 1.03cqi, 16px);
+  font: 850 clamp(15px, 1.5cqi, 21px)/1.42 var(--recent-song);
+  letter-spacing: -.015em;
+  text-wrap: balance;
+}
+.ds-recent-card .ds-book-link { height: 2.84em; transition: color var(--recent-ease); }
+.ds-recent-card .ds-book-link:focus-visible { color: var(--ds-red); }
+.ds-recent-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 2px;
+  height: 36px;
+  color: var(--ds-muted);
+  font-size: clamp(14px, 1.24cqi, 17px);
+  font-weight: 550;
+  line-height: 1.3;
+}
+.ds-recent-meta span { display: flex; align-items: center; gap: 6px; }
+.ds-recent-meta svg { flex: none; stroke-width: 1.85; }
+.ds-recent-meta .ds-favorite { margin-right: -9px; border-radius: 50%; }
+.ds-recent-meta .ds-favorite svg { width: 21px; height: 21px; }
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .ds-recent-card:has(.ds-book-link:hover) .ds-recent-cover {
+    transform: translateY(-5px);
+    box-shadow: 0 3px 5px -2px var(--recent-soft), 0 13px 21px -6px var(--recent-shade);
+  }
+}
+
+.ds-library { display: grid; }
+.ds-totals { display: flex; gap: clamp(24px, 4cqi, 56px); flex-wrap: wrap; padding-top: 16px; }
+.ds-totals dt { font-size: 13px; color: var(--ds-muted); }
+.ds-totals dd { font: 700 clamp(28px, 3cqi, 38px)/1.4 var(--ds-serif); }
+.ds-library { align-items: center; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: clamp(24px,4cqi,52px); }
+.ds-pick {
+  container: pick / inline-size;
+  display: grid;
+  grid-template-columns: clamp(88px, 9.6cqi, 118px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(14px, 2cqi, 24px);
+  padding: clamp(14px, 1.7cqi, 22px);
+  border-radius: 20px;
+  background: var(--theme-card);
+  box-shadow: 0 4px 22px -8px light-dark(#17253624, #0007);
+}
+.ds-pick-cover { width: 100%; border-radius: 7px; box-shadow: 0 3px 12px -3px #1113; }
+.ds-pick-cover:has(.group button) { z-index: 2; }
+@container dashboard (min-width: 886px) {
+  .ds-pick { width: max(88%, 510px); justify-self: center; }
+}
+.ds-pick-body {
+  display: grid;
+  grid-template: "info shuffle" 1fr "info read" 1fr / minmax(0, 1fr) auto;
+  align-self: stretch;
+  column-gap: clamp(12px, 3cqi, 18px);
+  min-width: 0;
+}
+.ds-pick-info { grid-area: info; align-self: center; min-width: 0; }
+.ds-pick-info h2 { font: 550 14px/1.4 var(--font-sans); color: var(--ds-muted); margin-bottom: 6px; }
+.ds-pick h3 { font-size: clamp(18px, 4cqi, 24px); font-weight: 850; line-height: 1.38; }
+.ds-pick .ds-byline { display: flex; color: var(--ds-muted); margin-top: 5px; font-size: 14px; line-height: 1.5; }
+.ds-pick .ds-byline span + span { flex: none; }
+.ds-pick .ds-byline span + span::before { content: " · "; white-space: pre; }
+.ds-pick .ds-tags { font-size: 13px; gap: 10px; }
+.ds-pick .ds-pick-description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 6px;
+  color: var(--ds-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+/* 操作在书名的整卡详情链接之上，封面仍可点击。 */
+.ds-pick .ds-text-link, .ds-pick-read { position: relative; z-index: 2; justify-self: end; }
+.ds-pick .ds-text-link {
+  grid-area: shuffle;
+  align-self: start;
+  color: var(--ds-red);
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 5px;
+}
+.ds-pick .ds-pick-read {
+  grid-area: read;
+  align-self: end;
+  min-height: 44px;
+  padding-inline: 15px;
+  gap: 7px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.ds-pick .ds-error { justify-content: start; text-align: left; }
+.ds-pick .ds-pick-loading { color: var(--ds-muted); }
+@container pick (448px < width <= 560px) {
+  .ds-pick-info:has(.ds-pick-description) .ds-book-link { -webkit-line-clamp: 1; }
+}
+@container pick (max-width: 448px) {
+  .ds-pick-body {
+    grid-template: "heading shuffle" auto "meta meta" auto "read read" auto / minmax(0, 1fr) auto;
+    align-content: center;
+    column-gap: 6px;
+  }
+  .ds-pick-info { display: contents; }
+  .ds-pick-info h2 { grid-area: heading; align-self: center; margin-bottom: 0; }
+  .ds-pick-meta { grid-area: meta; min-width: 0; }
+  .ds-pick .ds-text-link { min-height: 44px; }
+  .ds-pick .ds-pick-read { margin-top: 8px; }
+}
+@container dashboard (max-width: 420px) {
+  .ds-pick { gap:13px; padding:12px; border-radius:16px; grid-template-columns: minmax(68px, 28%) minmax(0,1fr); }
+  .ds-pick-info h2, .ds-pick .ds-text-link, .ds-pick .ds-byline { font-size: 13px; }
+  .ds-pick .ds-byline { flex-wrap: wrap; column-gap: 8px; }
+  .ds-pick .ds-byline span + span::before { content: none; }
+}
+.ds-pick-cover .group button { padding-inline: 2px; gap: 1px; }
+.ds-pick-cover .group p { text-align: center; }
+.ds-tags { display: flex; gap: 14px; margin-top: 4px; font-size: 12px; color: var(--ds-muted); }
+.ds-tags a { position: relative; z-index: 2; padding-block: 5px; }
+.ds-server { margin-top: 30px; }
+.ds-server [aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+.ds-server #home-server { max-width: 420px; margin-top: 8px; }
+.ds-server .dashboard-glass { background: var(--theme-surface); box-shadow: none; border: 0; }
+.ds-empty, .ds-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--ds-muted);
+  font-size: 14px;
+  text-align: center;
+}
+.ds-empty { flex-direction: column; min-height: 200px; }
+.ds-shelf-loading { display: grid; place-items: center; height: calc(31.5cqi + 46px); }
+.ds-shelf-loading > div { width: 20%; aspect-ratio: 5 / 7; }
+
+/* 以侧栏扣除后的可用版心为准。 */
+@container dashboard (max-width: 885px) {
+  .ds-recent-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 3.1cqi; }
+  .ds-recent-cover, .ds-recent-skeleton { border-radius: 7px; }
+  .ds-recent-card h3 { font-size: clamp(15px, 2.58cqi, 20px); }
+  .ds-recent-meta { margin-top: 1px; font-size: 15px; }
+}
+@container dashboard (max-width: 870px) {
+  .ds-library { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .ds-caption { padding-bottom: 0; }
+  .ds-caption h1 { font-size: 30px; }
+  .ds-continue { padding-inline: 18px; }
+}
+@container dashboard (max-width: 680px) {
+  .ds-spread, .ds-library { grid-template-columns: minmax(0, 1fr); }
+  .ds-spread { gap: 12px; }
+  .ds-library { gap: 32px; }
+  .ds-caption { text-align: center; }
+  .ds-folio, .ds-position, .ds-actions { justify-content: center; }
+  .ds-folio { font-size: 12px; gap: 10px; }
+  .ds-caption h1 { margin-block: 7px 5px; font-size: clamp(27px, 8cqi, 36px); }
+  .ds-caption h1 a { -webkit-line-clamp: 2; }
+  .ds-caption .ds-position { margin-top: 12px; }
+  .ds-actions { margin-top: 14px; }
+  .ds-continue { padding-inline: 28px; }
+  .ds-shelf-loading { height: calc(50cqi + 245px); }
+  .ds-shelf-loading > div { width: 32%; }
+}
+@container dashboard (max-width: 610px) {
+  .ds-recent-section h2 { font-size: 21px; }
+}
+@container dashboard (max-width: 515px) {
+  .ds-recent-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 4.7cqi; }
+  .ds-recent-card h3 { font-size: clamp(15px, 4.1cqi, 18px); }
+  .ds-recent-meta { margin-top: 0; height: 37px; font-size: 14px; }
+  .ds-recent-meta .ds-favorite { width: 44px; height: 44px; margin-right: -10px; }
+}
+@container dashboard (max-width: 480px) {
+  .ds-shelf { aspect-ratio: 1.52; }
+  .ds-carousel-controls { margin-top: 0; }
+  .ds-stacked :is(.ds-position-0, .ds-position-1) { display: none; }
+  .ds-position-2 { --x: 16%; --w: 28%; --tilt: -7deg; }
+  .ds-position-3 { --x: 31%; --w: 33%; }
+  .ds-position-4 { --x: 55%; --w: 42%; }
+  .ds-position-5 { --x: 76%; --w: 30%; }
+  .ds-position-6 { --x: 86%; --w: 23%; }
+  .ds-count-2 .ds-position-3 { --x: 32%; }
+  .ds-count-2 .ds-position-4 { --x: 61%; }
+  .ds-count-3 .ds-position-3 { --x: 22%; }
+  .ds-count-3 .ds-position-5 { --x: 78%; --w: 31%; }
+  .ds-count-4 .ds-position-2 { --x: 16%; }
+  .ds-count-4 .ds-position-3 { --x: 30%; }
+  .ds-count-4 .ds-position-5 { --x: 82%; }
+  .ds-depth .ds-step-0 { --w: 42%; }
+  .ds-depth .ds-step-1 { --distance: 24%; --w: 23.74%; }
+  .ds-depth .ds-step-2 { --distance: 32%; --w: 21%; }
+  .ds-depth .ds-step-3 { --distance: 40%; --w: 18.26%; }
+  .ds-shelf-loading { height: calc(66cqi + 245px); }
+  .ds-shelf-loading > div { width: 42%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dashboard-shelves :is(.ds-feature, .ds-dot::before, img) { transition: none; }
+  .dashboard-shelves .skeleton-shimmer { animation: none; }
+}

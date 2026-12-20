@@ -3,14 +3,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../data/api/api_client.dart';
-import '../data/api/comic_api.dart';
-import '../data/models/comic.dart';
+import '../data/api/work_api.dart';
+import '../data/models/work.dart';
 import '../data/providers/auth_provider.dart';
-import 'authenticated_image.dart';
 import 'animations.dart';
+import 'authenticated_image.dart';
+import 'responsive.dart';
 
-/// 继续阅读 — 优雅的横向滚动卡片
+/// 轮播下面的横向“继续阅读”长条。每本只露封面、话号和进度，
+/// 不再用大面板，避免和顶部轮播抢层级。
 class ContinueReading extends ConsumerStatefulWidget {
   const ContinueReading({super.key});
 
@@ -19,340 +20,172 @@ class ContinueReading extends ConsumerStatefulWidget {
 }
 
 class _ContinueReadingState extends ConsumerState<ContinueReading> {
-  List<Comic> _recentComics = [];
+  List<Work> _works = const [];
   bool _loading = true;
-  bool _collapsed = false;
 
   @override
   void initState() {
     super.initState();
-    _fetchRecent();
+    _load();
   }
 
-  Future<void> _fetchRecent() async {
+  Future<void> _load() async {
     try {
-      final api = ref.read(comicApiProvider);
-      final data = await api.listComics(
-        page: 1,
-        limit: 10,
-        sort: 'lastReadAt',
-        order: 'desc',
-      );
-      final comics = ((data['comics'] as List<dynamic>?) ?? [])
-          .map((e) => Comic.fromJson(e))
-          .where((c) => c.hasReadingProgress && !c.isFinished)
-          .take(8)
-          .toList();
-      if (mounted) {
-        setState(() {
-          _recentComics = comics;
-          _loading = false;
-        });
-      }
+      final response = await ref.read(workApiProvider).listWorks(
+            const WorkQuery(
+              pageSize: 12,
+              sortBy: 'lastReadAt',
+              sortOrder: 'desc',
+            ),
+          );
+      if (!mounted) return;
+      setState(() {
+        _works = response.works
+            .where((work) => work.hasReadingProgress)
+            .take(8)
+            .toList();
+        _loading = false;
+      });
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  Future<void> refresh() => _fetchRecent();
-
-  String _formatTime(String dateStr) {
-    try {
-      final date = DateTime.parse(dateStr);
-      final now = DateTime.now();
-      final diff = now.difference(date);
-      if (diff.inMinutes < 1) return '刚刚';
-      if (diff.inMinutes < 60) return '${diff.inMinutes}分钟前';
-      if (diff.inHours < 24) return '${diff.inHours}小时前';
-      if (diff.inDays < 7) return '${diff.inDays}天前';
-      return '${date.month}/${date.day}';
-    } catch (_) {
-      return '';
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    if (_loading || _recentComics.isEmpty) return const SizedBox.shrink();
-
-    final cs = Theme.of(context).colorScheme;
+    if (_loading || _works.isEmpty) return const SizedBox.shrink();
+    final colors = Theme.of(context).colorScheme;
     final serverUrl = ref.watch(authProvider).serverUrl;
+    final width = MediaQuery.sizeOf(context).width;
+    final horizontal = pagePadding(width);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // ─── 标题栏 ───
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 16, 0),
-          child: GestureDetector(
-            onTap: () {
-              HapticFeedback.selectionClick();
-              setState(() => _collapsed = !_collapsed);
-            },
-            behavior: HitTestBehavior.opaque,
-            child: Row(
-              children: [
-                Text(
-                  '继续阅读',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: cs.onSurface,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: cs.primary.withOpacity(0.1),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '${_recentComics.length}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: cs.primary,
-                    ),
-                  ),
-                ),
-                const Spacer(),
-                AnimatedRotation(
-                  turns: _collapsed ? 0.5 : 0,
-                  duration: const Duration(milliseconds: 200),
-                  child: Icon(
-                    Icons.keyboard_arrow_up_rounded,
-                    size: 22,
-                    color: cs.onSurfaceVariant.withOpacity(0.5),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-
-        // ─── 横向滚动列表 ───
-        AnimatedCrossFade(
-          firstChild: Padding(
-            padding: const EdgeInsets.only(top: 12),
-            child: SizedBox(
-              height: 190,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                itemCount: _recentComics.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 14),
-                itemBuilder: (context, index) {
-                  final comic = _recentComics[index];
-                  return _ContinueReadingCard(
-                    comic: comic,
-                    serverUrl: serverUrl,
-                    timeStr: _formatTime(comic.lastReadAt!),
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      context.push(comic.readerRoute());
-                    },
-                  );
-                },
+    return Padding(
+      padding: EdgeInsets.fromLTRB(horizontal, 14, horizontal, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text(
+                '继续阅读',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
               ),
-            ),
-          ),
-          secondChild: const SizedBox(height: 8),
-          crossFadeState: _collapsed
-              ? CrossFadeState.showSecond
-              : CrossFadeState.showFirst,
-          duration: const Duration(milliseconds: 250),
-          sizeCurve: Curves.easeInOut,
-        ),
-
-        // 底部分隔
-        if (!_collapsed)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-            child: Divider(
-              height: 1,
-              color: cs.outlineVariant.withOpacity(0.3),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-/// 继续阅读卡片 — 精致的封面+进度+按压缩放
-class _ContinueReadingCard extends StatelessWidget {
-  final Comic comic;
-  final String serverUrl;
-  final String timeStr;
-  final VoidCallback onTap;
-
-  const _ContinueReadingCard({
-    required this.comic,
-    required this.serverUrl,
-    required this.timeStr,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final progress = comic.pageCount > 0 ? comic.progress : 0;
-    final thumbUrl = getImageUrl(serverUrl, comic.id, thumbnail: true);
-
-    return PressableScale(
-      onTap: onTap,
-      scaleDown: 0.95,
-      child: SizedBox(
-        width: 120,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 封面
-            Expanded(
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.06),
-                      blurRadius: 10,
-                      offset: const Offset(0, 3),
-                    ),
-                  ],
+              const Spacer(),
+              GestureDetector(
+                onTap: () => context.push('/records'),
+                child: Text(
+                  '全部',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: colors.primary,
+                  ),
                 ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      AuthenticatedImage(
-                        imageUrl: thumbUrl,
-                        fit: BoxFit.cover,
-                        placeholder: Container(
-                          color: cs.surfaceContainerHighest,
-                          child: Center(
-                            child: Icon(Icons.image_outlined,
-                                size: 22,
-                                color: cs.onSurfaceVariant.withOpacity(0.3)),
-                          ),
-                        ),
-                        errorWidget: Container(
-                          color: cs.surfaceContainerHighest,
-                        ),
-                      ),
-
-                      // 底部渐变 + 进度
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: Container(
-                          padding: const EdgeInsets.fromLTRB(8, 24, 8, 8),
-                          decoration: const BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.bottomCenter,
-                              end: Alignment.topCenter,
-                              colors: [Colors.black87, Colors.transparent],
-                            ),
-                          ),
-                          child: Column(
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final itemWidth =
+                  ((constraints.maxWidth - 20) / 2.35).clamp(132.0, 210.0);
+              final itemHeight = itemWidth * 0.74;
+              return SizedBox(
+                height: itemHeight,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _works.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (_, index) {
+                    final work = _works[index];
+                    final target = work.continueTarget;
+                    final label = target == null
+                        ? '${work.progress}%'
+                        : '${target.unit.displayLabel} · ${work.progress}%';
+                    return PressableScale(
+                      scaleDown: 0.97,
+                      onTap: () async {
+                        HapticFeedback.lightImpact();
+                        await context.push(work.readerRoute());
+                        if (mounted) await _load();
+                      },
+                      child: SizedBox(
+                        width: itemWidth,
+                        height: itemHeight,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: Stack(
+                            fit: StackFit.expand,
                             children: [
-                              // 进度文字
-                              Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Text(
-                                    comic.pageCount > 0
-                                        ? '${comic.displayPage}/${comic.pageCount}'
-                                        : '${comic.displayPage}',
-                                    style: const TextStyle(
-                                      color: Colors.white60,
-                                      fontSize: 9,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  Text(
-                                    '$progress%',
-                                    style: TextStyle(
-                                      color: cs.primary,
-                                      fontSize: 9,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
+                              AuthenticatedImage(
+                                imageUrl: work.resolvedCoverUrl(serverUrl),
+                                fit: BoxFit.cover,
+                                placeholder: ColoredBox(
+                                  color: colors.surfaceContainerHighest,
+                                ),
+                                errorWidget: ColoredBox(
+                                  color: colors.surfaceContainerHighest,
+                                ),
                               ),
-                              const SizedBox(height: 4),
-                              // 进度条
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(2),
-                                child: LinearProgressIndicator(
-                                  value: progress / 100,
-                                  minHeight: 2.5,
-                                  backgroundColor: Colors.white.withAlpha(30),
-                                  valueColor:
-                                      AlwaysStoppedAnimation(cs.primary),
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(8, 18, 8, 7),
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.transparent,
+                                        Colors.black.withValues(alpha: 0.80),
+                                      ],
+                                    ),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        work.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.2,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.78),
+                                          fontSize: 11.5,
+                                          height: 1.2,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ],
                           ),
                         ),
                       ),
-
-                      // 播放按钮覆盖层
-                      Positioned.fill(
-                        child: Center(
-                          child: BreathingPulse(
-                            minScale: 0.92,
-                            maxScale: 1.08,
-                            duration: const Duration(milliseconds: 1800),
-                            child: Container(
-                              width: 36,
-                              height: 36,
-                              decoration: BoxDecoration(
-                                color: Colors.black.withOpacity(0.35),
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 22,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            // 标题
-            Text(
-              comic.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurface,
-                height: 1.2,
-              ),
-            ),
-            const SizedBox(height: 3),
-            // 时间
-            Text(
-              timeStr,
-              style: TextStyle(
-                fontSize: 10,
-                color: cs.onSurfaceVariant.withOpacity(0.6),
-                fontWeight: FontWeight.w400,
-              ),
-            ),
-          ],
-        ),
+              );
+            },
+          ),
+        ],
       ),
     );
   }

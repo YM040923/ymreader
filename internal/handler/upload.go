@@ -72,6 +72,10 @@ func (h *UploadHandler) Upload(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Library not found: " + libraryID})
 			return
 		}
+		if !store.IsLocalLibrary(*lib) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "115 书库只读，不支持上传"})
+			return
+		}
 		if !lib.Enabled {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Library is disabled"})
 			return
@@ -91,6 +95,10 @@ func (h *UploadHandler) Upload(c *gin.Context) {
 		// 旧逻辑：使用 comicsDir / novelsDir
 		comicsDir := config.GetComicsDir()
 		novelsDir := config.GetNovelsDir()
+		if store.HasDrive115Root(comicsDir, novelsDir) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "115 书库只读，不支持上传"})
+			return
+		}
 		_ = os.MkdirAll(comicsDir, 0755)
 		_ = os.MkdirAll(novelsDir, 0755)
 	}

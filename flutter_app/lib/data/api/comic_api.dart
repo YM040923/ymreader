@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'api_client.dart';
+import '../models/folder_stats.dart';
 
 /// 漫画 API
 class ComicApi {
@@ -52,8 +53,24 @@ class ComicApi {
     return res.data;
   }
 
+  Future<void> warmupPages(String comicId, String sessionId,
+      {required int startPage, required int count}) async {
+    await _dio.post('/comics/$comicId/warmup', data: {
+      'sessionId': sessionId,
+      'startPage': startPage,
+      'count': count,
+    });
+  }
+
+  Future<void> endWarmup(String comicId, String sessionId) async {
+    await _dio.post('/comics/$comicId/warmup-done', data: {
+      'sessionId': sessionId,
+    });
+  }
+
   /// 获取小说章节内容
-  Future<Map<String, dynamic>> getChapterContent(String comicId, int chapterIndex) async {
+  Future<Map<String, dynamic>> getChapterContent(
+      String comicId, int chapterIndex) async {
     final res = await _dio.get('/comics/$comicId/chapter/$chapterIndex');
     return res.data;
   }
@@ -76,8 +93,7 @@ class ComicApi {
 
   /// 设置阅读状态
   Future<void> setReadingStatus(String comicId, String status) async {
-    await _dio.put('/comics/$comicId/reading-status',
-        data: {'status': status});
+    await _dio.put('/comics/$comicId/reading-status', data: {'status': status});
   }
 
   /// 获取标签列表
@@ -131,7 +147,7 @@ class ComicApi {
   }
 
   /// 统一记录阅读进度与活跃时长
-  Future<void> recordReadingActivity({
+  Future<Map<String, dynamic>> recordReadingActivity({
     required String comicId,
     required String clientSessionId,
     required int page,
@@ -140,8 +156,11 @@ class ComicApi {
     required int sequence,
     bool finalize = false,
     bool trackProgress = true,
+    String? workId,
+    String? unitId,
+    int? relativePage,
   }) async {
-    await _dio.post('/reading/$comicId/activity', data: {
+    final data = <String, dynamic>{
       'clientSessionId': clientSessionId,
       'page': page,
       'totalPages': totalPages,
@@ -149,112 +168,32 @@ class ComicApi {
       'sequence': sequence,
       'finalize': finalize,
       'trackProgress': trackProgress,
-    });
-  }
-
-  /// 获取分组列表（支持按内容类型过滤）
-  Future<List<dynamic>> getGroups({String? contentType}) async {
-    final params = <String, dynamic>{};
-    if (contentType != null && contentType.isNotEmpty) {
-      params['contentType'] = contentType;
+    };
+    final cursor = <String, dynamic>{};
+    if (workId != null && unitId != null && relativePage != null) {
+      cursor['workId'] = workId;
+      cursor['unitId'] = unitId;
+      cursor['relativePage'] = relativePage;
     }
-    final res = await _dio.get('/groups', queryParameters: params);
-    return res.data['groups'] ?? [];
-  }
-
-  /// 获取分组详情
-  Future<Map<String, dynamic>> getGroupDetail(int groupId, {String? contentType}) async {
-    final params = <String, dynamic>{};
-    if (contentType != null && contentType.isNotEmpty) {
-      params['contentType'] = contentType;
+    try {
+      final response = await _dio
+          .post('/reading/$comicId/activity', data: {...data, ...cursor});
+      return Map<String, dynamic>.from(response.data as Map);
+    } on DioException catch (error) {
+      // 服务端拒绝 Work 游标（合并/拆分后 unitId 变了、目录重新归属等）时，
+      // 降级成普通漫画进度：否则整条心跳被丢掉，连阅读时长都不再记录。
+      if (cursor.isEmpty || error.response?.statusCode != 400) rethrow;
+      final body = error.response?.data;
+      final reason = body is Map ? (body['reason'] ?? body['error']) : body;
+      print('[API] Work reading cursor rejected for $comicId: $reason '
+          '— retrying as Comic-only progress');
+      final response =
+          await _dio.post('/reading/$comicId/activity', data: data);
+      return {
+        ...Map<String, dynamic>.from(response.data as Map),
+        'cursorRejected': true
+      };
     }
-    final res = await _dio.get('/groups/$groupId', queryParameters: params);
-    return res.data;
-  }
-
-  /// 创建分组
-  Future<Map<String, dynamic>> createGroup(String name, {List<String>? comicIds}) async {
-    final res = await _dio.post('/groups', data: {
-      'name': name,
-      'comicIds': comicIds ?? [],
-    });
-    return res.data;
-  }
-
-  /// 删除分组
-  Future<void> deleteGroup(int groupId) async {
-    await _dio.delete('/groups/$groupId');
-  }
-
-  /// 更新分组名称
-  Future<void> updateGroup(int groupId, String name, {String? coverUrl}) async {
-    await _dio.put('/groups/$groupId', data: {
-      'name': name,
-      'coverUrl': coverUrl ?? '',
-    });
-  }
-
-  /// 添加漫画到分组
-  Future<void> addComicsToGroup(int groupId, List<String> comicIds) async {
-    await _dio.post('/groups/$groupId/comics', data: {
-      'comicIds': comicIds,
-    });
-  }
-
-  /// 从分组移除漫画
-  Future<void> removeComicFromGroup(int groupId, String comicId) async {
-    await _dio.delete('/groups/$groupId/comics/$comicId');
-  }
-
-  /// 重新排序分组内漫画
-  Future<void> reorderGroupComics(int groupId, List<String> comicIds) async {
-    await _dio.put('/groups/$groupId/reorder', data: {
-      'comicIds': comicIds,
-    });
-  }
-
-  /// 获取已分组漫画的 ID 映射（漫画ID -> 所属分组ID列表）
-  Future<Map<String, List<int>>> getGroupedComicMap() async {
-    final res = await _dio.get('/groups/comic-map');
-    final map = res.data['map'] as Map<String, dynamic>? ?? {};
-    return map.map((key, value) => MapEntry(
-      key,
-      (value as List<dynamic>).map((e) => e as int).toList(),
-    ));
-  }
-
-  /// 自动检测可合并的系列
-  Future<List<dynamic>> autoDetectGroups({String? contentType}) async {
-    final res = await _dio.post('/groups/auto-detect', data: {
-      'contentType': contentType ?? '',
-    });
-    return res.data['suggestions'] ?? [];
-  }
-
-  /// 批量创建分组
-  Future<Map<String, dynamic>> batchCreateGroups(List<Map<String, dynamic>> groups, {bool autoInherit = false}) async {
-    final res = await _dio.post('/groups/batch-create', data: {
-      'groups': groups,
-      'autoInherit': autoInherit,
-    });
-    return res.data;
-  }
-
-  /// 批量删除分组
-  Future<Map<String, dynamic>> batchDeleteGroups(List<int> groupIds) async {
-    final res = await _dio.post('/groups/batch-delete', data: {
-      'groupIds': groupIds,
-    });
-    return res.data;
-  }
-
-  /// 合并分组
-  Future<Map<String, dynamic>> mergeGroups(List<int> groupIds, String newName) async {
-    final res = await _dio.post('/groups/merge', data: {
-      'groupIds': groupIds,
-      'newName': newName,
-    });
-    return res.data;
   }
 
   /// 获取站点设置
@@ -322,13 +261,15 @@ class ComicApi {
   }
 
   /// 更新扫描规则配置
-  Future<Map<String, dynamic>> updateScanRules(Map<String, dynamic> rules) async {
+  Future<Map<String, dynamic>> updateScanRules(
+      Map<String, dynamic> rules) async {
     final res = await _dio.put('/scan-rules', data: rules);
     return res.data;
   }
 
   /// 执行扫描规则（预览或正式）
-  Future<Map<String, dynamic>> applyScanRules({bool dryRun = false, String? scope}) async {
+  Future<Map<String, dynamic>> applyScanRules(
+      {bool dryRun = false, String? scope}) async {
     final url = dryRun ? '/scan-rules/preview' : '/scan-rules/apply';
     final data = <String, dynamic>{};
     if (scope != null) data['scope'] = scope;
@@ -343,7 +284,8 @@ class ComicApi {
   }
 
   /// 获取扫描规则操作日志
-  Future<Map<String, dynamic>> getScanRulesLogs({String? batchId, int limit = 100}) async {
+  Future<Map<String, dynamic>> getScanRulesLogs(
+      {String? batchId, int limit = 100}) async {
     final params = <String, dynamic>{'limit': limit};
     if (batchId != null) params['batchId'] = batchId;
     final res = await _dio.get('/scan-rules/logs', queryParameters: params);
@@ -351,7 +293,8 @@ class ComicApi {
   }
 
   /// 还原标题
-  Future<Map<String, dynamic>> restoreTitles({bool dryRun = true, bool onlyDuplicates = true}) async {
+  Future<Map<String, dynamic>> restoreTitles(
+      {bool dryRun = true, bool onlyDuplicates = true}) async {
     final res = await _dio.post('/scan-rules/restore-titles', data: {
       'dryRun': dryRun,
       'onlyDuplicates': onlyDuplicates,
@@ -364,9 +307,24 @@ class ComicApi {
   // ============================================================
 
   /// 获取文件夹树形统计
-  Future<Map<String, dynamic>> getFolderTreeStats() async {
-    final res = await _dio.get('/stats/folder-tree');
-    return res.data;
+  Future<FolderStatsResponse> getFolderTreeStats({
+    FolderStatsScope scope = FolderStatsScope.work,
+  }) async {
+    final res = await _dio.get(
+      '/stats/folder-tree',
+      queryParameters: {'scope': scope.name},
+    );
+    return FolderStatsResponse.fromJson(res.data);
+  }
+
+  Future<FileStatsSummary> getFileStats({
+    FolderStatsScope scope = FolderStatsScope.work,
+  }) async {
+    final res = await _dio.get(
+      '/stats/files',
+      queryParameters: {'scope': scope.name},
+    );
+    return FileStatsSummary.fromJson(res.data);
   }
 
   // ============================================================
@@ -374,7 +332,8 @@ class ComicApi {
   // ============================================================
 
   /// 更新站点设置
-  Future<Map<String, dynamic>> updateSiteSettings(Map<String, dynamic> settings) async {
+  Future<Map<String, dynamic>> updateSiteSettings(
+      Map<String, dynamic> settings) async {
     final res = await _dio.put('/site-settings', data: settings);
     return res.data;
   }

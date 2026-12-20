@@ -58,10 +58,20 @@ func registerContentRoutes(api *gin.RouterGroup) {
 		statsRead.PUT("/session", stats.EndSession)
 		statsRead.POST("/session/end", stats.EndSession) // sendBeacon 兜底
 	}
+	historyRead := api.Group("/history")
+	historyRead.Use(middleware.AuthRequired())
+	{
+		historyRead.GET("", stats.GetHistory)
+		historyRead.DELETE("", stats.DeleteHistory)
+	}
 	readingActivity := api.Group("/reading")
 	readingActivity.Use(middleware.AuthRequired())
 	{
 		readingActivity.POST("/:id/activity", stats.RecordActivity)
+		readingActivity.GET("/:id/marks", readerMarks)
+		readingActivity.POST("/:id/marks", readerMarks)
+		readingActivity.GET("/preferences", readerPreferences)
+		readingActivity.PUT("/preferences", readerPreferences)
 	}
 
 	// 管理员专用统计（文件统计、文件夹树）
@@ -111,6 +121,15 @@ func registerContentRoutes(api *gin.RouterGroup) {
 		scanRulesGroup.POST("/restore-titles", scanRules.RestoreTitles)
 		scanRulesGroup.GET("/logs", scanRules.Logs)
 		scanRulesGroup.GET("/progress", scanRules.Progress)
+	}
+	scanExclusions := NewScanExclusionsHandler()
+	scanExclusionsGroup := api.Group("/scan-exclusions")
+	scanExclusionsGroup.Use(middleware.AdminRequired())
+	{
+		scanExclusionsGroup.GET("", scanExclusions.Get)
+		scanExclusionsGroup.PUT("", scanExclusions.Update)
+		scanExclusionsGroup.POST("/preview", scanExclusions.Preview)
+		scanExclusionsGroup.POST("/cleanup", scanExclusions.Cleanup)
 	}
 
 	// ============================================================
@@ -169,13 +188,9 @@ func registerContentRoutes(api *gin.RouterGroup) {
 	goalsRead.Use(middleware.AuthRequired())
 	{
 		goalsRead.GET("", goal.GetGoalProgress)
-	}
-
-	goalWrite := api.Group("")
-	goalWrite.Use(middleware.AdminRequired())
-	{
-		goalWrite.POST("/goals", goal.SetGoal)
-		goalWrite.DELETE("/goals", goal.DeleteGoal)
+		goalsRead.POST("", goal.SetGoal)
+		goalsRead.DELETE("", goal.DeleteGoal)
+		goalsRead.DELETE("/:goalType", goal.DeleteGoal)
 	}
 
 	// ============================================================

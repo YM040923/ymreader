@@ -2,28 +2,15 @@
 
 import { apiPath } from "@/lib/base-path";
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { useRouter } from "next/navigation";
 import {
   Activity,
   CheckCircle,
   AlertTriangle,
   XCircle,
   RefreshCw,
-  HardDrive,
-  Database,
-  FolderOpen,
-  FileText,
   Monitor,
-  Shield,
-  ShieldCheck,
-  ChevronDown,
-  ChevronRight,
   Copy,
   ExternalLink,
-  Server,
-  Wrench,
-  Eye,
-  EyeOff,
 } from "lucide-react";
 
 // ============================================================
@@ -52,12 +39,11 @@ interface DiagnosticReport {
   };
 }
 
-type DiagnosticCategory = "filesystem" | "tools" | "database" | "runtime" | "storage";
+type DiagnosticCategory = "filesystem" | "cloud" | "tools" | "database" | "runtime" | "storage";
 
 interface CategoryDef {
   key: DiagnosticCategory;
   label: string;
-  icon: React.ReactNode;
   prefixes: string[];
 }
 
@@ -69,38 +55,44 @@ const CATEGORIES: CategoryDef[] = [
   {
     key: "filesystem",
     label: "文件系统",
-    icon: <FolderOpen className="h-4 w-4" />,
     prefixes: ["scan-dir", "scan-dirs", "data-dir", "cache-dir"],
+  },
+  {
+    key: "cloud",
+    label: "115 网盘",
+    prefixes: ["cloud-library-"],
   },
   {
     key: "tools",
     label: "渲染与工具",
-    icon: <Wrench className="h-4 w-4" />,
     prefixes: ["pdf", "thumbnail", "vips", "convert", "ffmpeg"],
   },
   {
     key: "database",
     label: "数据库",
-    icon: <Database className="h-4 w-4" />,
     prefixes: ["database", "comic-count"],
   },
   {
     key: "runtime",
     label: "运行环境",
-    icon: <Server className="h-4 w-4" />,
     prefixes: ["docker", "environment", "go-version"],
   },
   {
     key: "storage",
     label: "存储空间",
-    icon: <HardDrive className="h-4 w-4" />,
     prefixes: ["disk", "cache-size"],
   },
 ];
 
+const STATUS_ORDER = { error: 0, warning: 1, ok: 2 };
+
 // ============================================================
 // Helpers
 // ============================================================
+
+function diagnosticHint(item: DiagnosticItem) {
+  return item.id === 'pdf-renderer' ? item.hint?.replace('，或在站点设置中配置 PdfRendererPath', '') : item.hint;
+}
 
 function classifyItem(item: DiagnosticItem): DiagnosticCategory {
   const id = item.id.toLowerCase();
@@ -161,13 +153,13 @@ function StatusIcon({ status, size = "h-4 w-4" }: { status: string; size?: strin
 // Main component
 // ============================================================
 
-export default function NASDiagnosticsPanel() {
-  const router = useRouter();
+type DiagnosticLink = (tab: 'libraries' | 'logs' | 'data-qa' | 'data-admin', section?: string) => void;
+
+export default function NASDiagnosticsPanel({ onOpenTab }: { onOpenTab: DiagnosticLink }) {
   const [report, setReport] = useState<DiagnosticReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showAll, setShowAll] = useState(false);
-  const [expandedCats, setExpandedCats] = useState<Set<string>>(new Set());
+  const [category, setCategory] = useState<DiagnosticCategory | "">("");
   const [copyFeedback, setCopyFeedback] = useState(false);
 
   const loadReport = useCallback(async () => {
@@ -201,31 +193,6 @@ export default function NASDiagnosticsPanel() {
     return map;
   }, [report]);
 
-  // Issues (warnings + errors)
-  const issues = useMemo(() => {
-    if (!report) return [];
-    return report.items.filter((i) => i.status !== "ok");
-  }, [report]);
-
-  // Expand categories with issues by default
-  useEffect(() => {
-    if (!report) return;
-    const catsWithIssues = new Set<string>();
-    for (const [cat, items] of categorized) {
-      if (items.some((i) => i.status !== "ok")) catsWithIssues.add(cat);
-    }
-    setExpandedCats(catsWithIssues);
-  }, [report, categorized]);
-
-  const toggleCat = (cat: string) => {
-    setExpandedCats((prev) => {
-      const next = new Set(prev);
-      if (next.has(cat)) next.delete(cat);
-      else next.add(cat);
-      return next;
-    });
-  };
-
   const handleCopy = async () => {
     if (!report) return;
     const lines: string[] = [
@@ -239,7 +206,7 @@ export default function NASDiagnosticsPanel() {
       const icon = item.status === "ok" ? "✓" : item.status === "warning" ? "⚠" : "✗";
       lines.push(`${icon} [${item.name}] ${item.message}`);
       if (item.detail) lines.push(`  路径: ${item.detail}`);
-      if (item.hint) lines.push(`  建议: ${item.hint}`);
+      if (item.hint) lines.push(`  建议: ${diagnosticHint(item)}`);
     }
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
@@ -288,6 +255,10 @@ export default function NASDiagnosticsPanel() {
 
   if (!report) return null;
 
+  const issueCount = report.summary.warnings + report.summary.errors;
+  const categoryItems = category ? categorized.get(category) : undefined;
+  const visibleItems = [...(categoryItems ?? report.items)].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
+
   return (
     <div className="space-y-5">
       {/* ── Layer 1: Health Overview ── */}
@@ -302,14 +273,15 @@ export default function NASDiagnosticsPanel() {
               <span className="text-[10px] text-muted">健康分</span>
             </div>
             <div>
-              <h2 className="text-lg font-semibold text-foreground">系统健康</h2>
+              <h2 className="text-lg font-semibold text-foreground">系统诊断</h2>
+              <p className="mt-1 text-sm text-muted">115 仅检查本机绑定配置，不验证远端文件能否读取。</p>
               <p className={`text-sm font-medium ${healthColor(score)}`}>
                 {healthLabel(score)}
               </p>
-              {issues.length > 0 ? (
-                <p className="text-xs text-amber-500">发现 {issues.length} 个需要处理的问题</p>
+              {issueCount > 0 ? (
+                <p className="text-sm text-amber-500">{issueCount} 项需要处理</p>
               ) : (
-                <p className="text-xs text-emerald-500">所有检测项通过</p>
+                <p className="text-sm text-emerald-500">所有检测项通过</p>
               )}
             </div>
           </div>
@@ -362,93 +334,36 @@ export default function NASDiagnosticsPanel() {
         </div>
       </div>
 
-      {/* ── Layer 2: Issues (priority) ── */}
-      {issues.length > 0 && (
-        <div className="space-y-3">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <AlertTriangle className="h-4 w-4 text-amber-500" />
-            需要处理
-          </h3>
-          {issues.map((item) => (
-            <IssueCard key={item.id} item={item} onNavigateSettings={() => router.push("/settings?tab=site")} />
-          ))}
-        </div>
-      )}
+      <div className="ys-actions">
+        <button className="ys-secondary" onClick={() => onOpenTab('libraries')}>书库与绑定</button>
+        <button className="ys-secondary" onClick={() => onOpenTab('logs')}>错误日志</button>
+        <button className="ys-secondary" onClick={() => onOpenTab('data-qa')}>数据巡检</button>
+      </div>
 
-      {/* ── Layer 3: Category groups ── */}
-      <div className="space-y-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <Activity className="h-4 w-4 text-muted" />
-          分类诊断
-        </h3>
-        {CATEGORIES.map((cat) => {
-          const items = categorized.get(cat.key) ?? [];
-          if (items.length === 0) return null;
-          const hasIssue = items.some((i) => i.status !== "ok");
-          const okCount = items.filter((i) => i.status === "ok").length;
-          const issueCount = items.length - okCount;
-          const expanded = expandedCats.has(cat.key);
-
-          return (
-            <div
-              key={cat.key}
-              className={`rounded-xl border transition-colors ${
-                hasIssue ? "border-amber-500/20 bg-amber-500/5 dark:border-amber-500/10" : "border-border/30 bg-card/50"
-              }`}
+      <section className="space-y-3">
+        <div className="ys-row">
+          <h3 className="font-semibold text-foreground">诊断结果</h3>
+          {categorized.size > 1 && (
+            <select
+              aria-label="按诊断类别筛选"
+              value={categoryItems ? category : ""}
+              onChange={(e) => setCategory(e.target.value as DiagnosticCategory | "")}
             >
-              <button
-                onClick={() => toggleCat(cat.key)}
-                className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-card-hover rounded-xl"
-              >
-                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent/10 text-accent">
-                  {cat.icon}
-                </span>
-                <span className="flex-1 text-sm font-medium text-foreground">{cat.label}</span>
-                <span className="flex items-center gap-1.5">
-                  {issueCount > 0 && (
-                    <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[10px] font-medium text-red-500">
-                      {issueCount}
-                    </span>
-                  )}
-                  <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500">
-                    {okCount}
-                  </span>
-                  {expanded ? (
-                    <ChevronDown className="h-4 w-4 text-muted transition-transform" />
-                  ) : (
-                    <ChevronRight className="h-4 w-4 text-muted transition-transform" />
-                  )}
-                </span>
-              </button>
-              {expanded && (
-                <div className="border-t border-border/20 px-4 pb-3 pt-2 space-y-1.5">
-                  {items.map((item) => (
-                    <CompactItemRow key={item.id} item={item} />
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* ── Layer 4: Full list toggle ── */}
-      <div className="space-y-3">
-        <button
-          onClick={() => setShowAll((v) => !v)}
-          className="flex items-center gap-2 text-sm text-muted hover:text-foreground transition-colors"
-        >
-          {showAll ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          {showAll ? "收起完整列表" : "显示全部检测项"}
-        </button>
-        {showAll && (
-          <div className="space-y-1.5">
-            {report.items.map((item) => (
-              <CompactItemRow key={item.id} item={item} />
-            ))}
-          </div>
-        )}
-      </div>
+              <option value="">全部类别</option>
+              {CATEGORIES.map((cat) => categorized.has(cat.key) && (
+                <option key={cat.key} value={cat.key}>{cat.label}（{categorized.get(cat.key)?.length}）</option>
+              ))}
+            </select>
+          )}
+        </div>
+        <ul className="space-y-2">
+          {visibleItems.map((item) => (
+            <li key={item.id}>
+              <CompactItemRow item={item} onNavigateSettings={onOpenTab} />
+            </li>
+          ))}
+        </ul>
+      </section>
 
       {/* Timestamp */}
       <p className="text-xs text-muted text-right">
@@ -458,85 +373,49 @@ export default function NASDiagnosticsPanel() {
   );
 }
 
-// ============================================================
-// Issue Card (warnings + errors, prominent)
-// ============================================================
-
-function IssueCard({
+function CompactItemRow({
   item,
   onNavigateSettings,
 }: {
   item: DiagnosticItem;
-  onNavigateSettings: () => void;
+  onNavigateSettings: DiagnosticLink;
 }) {
-  const isDirIssue = item.id.includes("scan-dir") || item.id.includes("data-dir") || item.detail?.includes(":");
+  const category = classifyItem(item);
+  const needsAction = item.status !== "ok";
+  const { detail } = item;
+  const hint = diagnosticHint(item) || (needsAction && category === "tools" ? "请检查渲染工具的安装、执行权限和版本。" : "");
+  const destination = category === 'cloud' ? ['libraries', 'drive', '检查 115 绑定'] as const
+    : item.id.startsWith('scan-dir') ? ['libraries', 'collections', '检查书库目录'] as const
+    : category === 'database' ? ['data-qa', '', '数据巡检'] as const
+    : category === 'filesystem' || category === 'storage' ? ['data-admin', 'storage', '检查存储与缓存'] as const
+    : ['logs', '', '查看错误日志'] as const;
 
   return (
-    <div
-      className={`rounded-xl border p-4 transition-all hover:shadow-sm ${
-        item.status === "error"
-          ? "border-red-500/30 bg-red-500/5 dark:border-red-500/15"
-          : "border-amber-500/30 bg-amber-500/5 dark:border-amber-500/15"
-      }`}
-    >
-      <div className="flex items-start gap-3">
-        <StatusIcon status={item.status} size="h-5 w-5" />
-        <div className="min-w-0 flex-1">
-          <div className="text-sm font-medium text-foreground">{item.name}</div>
-          <p className="mt-0.5 text-sm text-muted">{item.message}</p>
-          {item.detail && (
-            <p className="mt-1 truncate rounded-lg bg-background/50 px-2.5 py-1.5 font-mono text-xs text-muted">
-              {item.detail}
-            </p>
-          )}
-          {item.hint && (
-            <div className="mt-2 flex items-start gap-2 rounded-lg bg-blue-500/5 border border-blue-500/15 px-3 py-2">
-              <span className="text-xs">💡</span>
-              <p className="text-xs text-blue-600 dark:text-blue-300">{item.hint}</p>
-            </div>
-          )}
+    <div className={`flex items-start gap-3 rounded-xl px-4 py-3 text-sm text-foreground ${
+      needsAction ? `border ${statusBg(item.status)}` : "bg-card"
+    }`}>
+      <StatusIcon status={item.status} size="mt-0.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="sr-only">{item.status === "error" ? "错误" : needsAction ? "警告" : "通过"}</span>
+          <span className="font-semibold">{item.name}</span>
+          {item.message !== item.name && <span>{item.message}</span>}
         </div>
-      </div>
-
-      {/* Actions */}
-      <div className="mt-3 flex flex-wrap gap-2 pl-8">
-        {isDirIssue && (
-          <button
-            onClick={onNavigateSettings}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent/10 px-3 py-1.5 text-xs font-medium text-accent hover:bg-accent/20 transition-colors"
-          >
-            <ExternalLink className="h-3 w-3" />
-            去站点设置修改
-          </button>
-        )}
-        {item.detail && (
-          <button
-            onClick={() => navigator.clipboard.writeText(item.detail!)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-background/50 px-3 py-1.5 text-xs text-muted hover:text-foreground transition-colors"
-          >
-            <Copy className="h-3 w-3" />
-            复制路径
-          </button>
+        {detail && detail !== item.message && <p className="font-mono">{detail}</p>}
+        {hint && hint !== item.message && <p>{hint}</p>}
+        {needsAction && (
+          <div className="ys-actions pt-1">
+            <button type="button" className="ys-secondary" onClick={() => onNavigateSettings(destination[0], destination[1])}>
+              <ExternalLink className="h-4 w-4" />{destination[2]}
+            </button>
+            {detail && (
+              <button type="button" className="ys-secondary" onClick={() => navigator.clipboard.writeText(detail)}>
+                <Copy className="h-4 w-4" />复制路径
+              </button>
+            )}
+          </div>
         )}
       </div>
-    </div>
-  );
-}
-
-// ============================================================
-// Compact Item Row (ok items, lightweight)
-// ============================================================
-
-function CompactItemRow({ item }: { item: DiagnosticItem }) {
-  return (
-    <div
-      className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors ${
-        item.status !== "ok" ? statusBg(item.status) : "hover:bg-card-hover"
-      }`}
-    >
-      <StatusIcon status={item.status} size="h-3.5 w-3.5" />
-      <span className="flex-1 min-w-0 truncate text-foreground">{item.name}</span>
-      <span className="truncate text-xs text-muted max-w-[50%]">{item.message}</span>
     </div>
   );
 }

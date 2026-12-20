@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "{{DESKTOP_APP}}": {
+      "title": "{{DISPLAY_NAME}}",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "{{SERVICE_PORT}}",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

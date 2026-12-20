@@ -35,13 +35,6 @@ func TranslatePageImage(cfg AIConfig, imageData []byte, sourceLang, targetLang s
 		return nil, fmt.Errorf("cloud AI not configured")
 	}
 
-	// 检查 provider 是否支持 Vision
-	if preset, ok := ProviderPresets[cfg.CloudProvider]; ok {
-		if !preset.SupportsVision {
-			return nil, fmt.Errorf("current AI provider does not support vision/image analysis")
-		}
-	}
-
 	targetLangName := "Chinese (简体中文)"
 	if targetLang == "en" {
 		targetLangName = "English"

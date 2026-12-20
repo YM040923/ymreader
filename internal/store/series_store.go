@@ -5,10 +5,27 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const SeriesShelfIDPrefix = "series-"
+
+var (
+	seriesUpdatedAtMu   sync.Mutex
+	lastSeriesUpdatedAt time.Time
+)
+
+func nextSeriesUpdatedAt() time.Time {
+	seriesUpdatedAtMu.Lock()
+	defer seriesUpdatedAtMu.Unlock()
+	now := time.Now().UTC()
+	if !now.After(lastSeriesUpdatedAt) {
+		now = lastSeriesUpdatedAt.Add(time.Nanosecond)
+	}
+	lastSeriesUpdatedAt = now
+	return now
+}
 
 type SeriesSourceItem struct {
 	ID           string
@@ -54,6 +71,8 @@ type SeriesSummary struct {
 	SortTitle               string     `json:"sortTitle"`
 	CoverComicID            string     `json:"coverComicId"`
 	CoverURL                string     `json:"coverUrl"`
+	StoredCoverURL          string     `json:"-"`
+	CoverAspectRatio        float64    `json:"coverAspectRatio"`
 	Author                  string     `json:"author"`
 	Description             string     `json:"description"`
 	Year                    *int       `json:"year"`
@@ -61,6 +80,7 @@ type SeriesSummary struct {
 	Language                string     `json:"language"`
 	Genre                   string     `json:"genre"`
 	Status                  string     `json:"status"`
+	MetadataSource          string     `json:"metadataSource"`
 	ExternalRating          *float64   `json:"externalRating"`
 	ExternalRatingMax       *float64   `json:"externalRatingMax"`
 	ExternalRatingSource    string     `json:"externalRatingSource"`
@@ -190,6 +210,13 @@ func ReplaceDetectedSeries(libraryID string, detected []DetectedSeries) error {
 		if locked[series.RootRelativePath] {
 			continue
 		}
+		var existingCount int
+		if err := tx.QueryRow(`
+			SELECT COUNT(*) FROM "ComicSeries"
+			WHERE "libraryId" = ? AND "rootRelativePath" = ?
+		`, series.LibraryID, series.RootRelativePath).Scan(&existingCount); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`
 			INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title", "sortTitle", "coverComicId", "detectionSource", "manualLocked", "createdAt", "updatedAt")
 			VALUES (?, ?, ?, ?, ?, ?, 'directory', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -205,6 +232,17 @@ func ReplaceDetectedSeries(libraryID string, detected []DetectedSeries) error {
 		var persistedID string
 		if err := tx.QueryRow(`SELECT "id" FROM "ComicSeries" WHERE "libraryId" = ? AND "rootRelativePath" = ?`, series.LibraryID, series.RootRelativePath).Scan(&persistedID); err != nil {
 			return err
+		}
+		if existingCount == 0 {
+			metadataComicID := series.CoverComicID
+			if metadataComicID == "" && len(series.Items) > 0 {
+				metadataComicID = series.Items[0].ComicID
+			}
+			if metadataComicID != "" {
+				if err := seedDetectedSeriesMetadata(tx, persistedID, metadataComicID); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := tx.Exec(`DELETE FROM "ComicSeriesItem" WHERE "seriesId" = ?`, persistedID); err != nil {
 			return err
@@ -268,35 +306,62 @@ func ReplaceDetectedSeries(libraryID string, detected []DetectedSeries) error {
 		}
 	}
 
-	// Directory-created ComicGroup rows represented the old flat workaround.
-	// Remove only groups fully covered by the new series model and scoped to
-	// this library. User-created collections are never touched.
+	return tx.Commit()
+}
+
+func seedDetectedSeriesMetadata(tx *sql.Tx, seriesID, comicID string) error {
 	if _, err := tx.Exec(`
-		DELETE FROM "ComicGroup"
-		WHERE COALESCE("autoCreated", 0) = 1
-		  AND COALESCE("classifyMode", '') = 'directory'
-		  AND EXISTS (
-			SELECT 1 FROM "ComicGroupItem" gi
-			JOIN "Comic" c ON c."id" = gi."comicId"
-			WHERE gi."groupId" = "ComicGroup"."id" AND c."libraryId" = ?
-		  )
-		  AND NOT EXISTS (
-			SELECT 1 FROM "ComicGroupItem" gi
-			JOIN "Comic" c ON c."id" = gi."comicId"
-			WHERE gi."groupId" = "ComicGroup"."id" AND c."libraryId" <> ?
-		  )
-		  AND NOT EXISTS (
-			SELECT 1 FROM "ComicGroupItem" gi
-			JOIN "Comic" c ON c."id" = gi."comicId"
-			WHERE gi."groupId" = "ComicGroup"."id"
-			  AND c."libraryId" = ?
-			  AND NOT EXISTS (SELECT 1 FROM "ComicSeriesItem" si WHERE si."comicId" = gi."comicId")
-		  )
-	`, libraryID, libraryID, libraryID); err != nil {
+		UPDATE "ComicSeries"
+		SET "title" = CASE
+		        WHEN COALESCE((SELECT "metadataSource" FROM "Comic" WHERE "id" = ?), '') != ''
+		             AND COALESCE((SELECT "title" FROM "Comic" WHERE "id" = ?), '') != ''
+		        THEN (SELECT "title" FROM "Comic" WHERE "id" = ?)
+		        ELSE "title"
+		    END,
+		    "sortTitle" = CASE
+		        WHEN COALESCE((SELECT "metadataSource" FROM "Comic" WHERE "id" = ?), '') != ''
+		             AND COALESCE((SELECT "title" FROM "Comic" WHERE "id" = ?), '') != ''
+		        THEN (SELECT COALESCE(NULLIF("titleSortKey", ''), LOWER("title")) FROM "Comic" WHERE "id" = ?)
+		        ELSE "sortTitle"
+		    END,
+		    "author" = COALESCE(NULLIF("author", ''), (SELECT NULLIF("author", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "description" = COALESCE(NULLIF("description", ''), (SELECT NULLIF("description", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "year" = COALESCE("year", (SELECT "year" FROM "Comic" WHERE "id" = ?)),
+		    "publisher" = COALESCE(NULLIF("publisher", ''), (SELECT NULLIF("publisher", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "language" = COALESCE(NULLIF("language", ''), (SELECT NULLIF("language", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "genre" = COALESCE(NULLIF("genre", ''), (SELECT NULLIF("genre", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "metadataSource" = COALESCE(NULLIF("metadataSource", ''), (SELECT NULLIF("metadataSource", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "coverUrl" = COALESCE(NULLIF("coverUrl", ''), (SELECT NULLIF("coverImageUrl", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "coverAspectRatio" = CASE
+		        WHEN "coverAspectRatio" > 0 THEN "coverAspectRatio"
+		        ELSE COALESCE((SELECT NULLIF("coverAspectRatio", 0) FROM "Comic" WHERE "id" = ?), 0)
+		    END,
+		    "externalRating" = COALESCE("externalRating", (SELECT "externalRating" FROM "Comic" WHERE "id" = ?)),
+		    "externalRatingMax" = COALESCE("externalRatingMax", (SELECT NULLIF("externalRatingMax", 0) FROM "Comic" WHERE "id" = ?)),
+		    "externalRatingSource" = COALESCE(NULLIF("externalRatingSource", ''), (SELECT NULLIF("externalRatingSource", '') FROM "Comic" WHERE "id" = ?), ''),
+		    "externalRatingUpdatedAt" = COALESCE("externalRatingUpdatedAt", (SELECT NULLIF("externalRatingUpdatedAt", '') FROM "Comic" WHERE "id" = ?)),
+		    "metadataLocked" = CASE
+		        WHEN COALESCE((SELECT "metadataSource" FROM "Comic" WHERE "id" = ?), '') != '' THEN 1
+		        ELSE "metadataLocked"
+		    END
+		WHERE "id" = ?
+	`,
+		comicID, comicID, comicID,
+		comicID, comicID, comicID,
+		comicID, comicID, comicID, comicID, comicID, comicID,
+		comicID, comicID, comicID,
+		comicID, comicID, comicID, comicID,
+		comicID, seriesID,
+	); err != nil {
 		return err
 	}
-
-	return tx.Commit()
+	_, err := tx.Exec(`
+		INSERT OR IGNORE INTO "ComicSeriesTag" ("seriesId", "tagId")
+		SELECT ?, relation."tagId"
+		FROM "ComicTag" relation
+		WHERE relation."comicId" = ?
+	`, seriesID, comicID)
+	return err
 }
 
 func seriesSummaryByID(id, userID string) (*SeriesSummary, error) {
@@ -325,7 +390,11 @@ func seriesSummaryByID(id, userID string) (*SeriesSummary, error) {
 		         ELSE 'comic'
 		       END,
 		       s."rootRelativePath", s."title", s."sortTitle", s."coverComicId", s."coverUrl",
-		       s."author", s."description", s."year", s."publisher", s."language", s."genre", s."status",
+		       CASE
+		         WHEN s."coverUrl" != '' THEN s."coverAspectRatio"
+		         ELSE COALESCE(MAX(CASE WHEN c."id" = s."coverComicId" THEN c."coverAspectRatio" END), s."coverAspectRatio", 0)
+		       END,
+		       s."author", s."description", s."year", s."publisher", s."language", s."genre", s."status", s."metadataSource",
 		       s."externalRating", s."externalRatingMax", s."externalRatingSource", s."externalRatingUpdatedAt",
 		       s."metadataLocked", s."manualLocked",
 		       COUNT(DISTINCT si."comicId"), COUNT(DISTINCT sec."id"),
@@ -349,8 +418,8 @@ func seriesSummaryByID(id, userID string) (*SeriesSummary, error) {
 	var createdAt, updatedAt time.Time
 	if err := db.QueryRow(query, args...).Scan(
 		&summary.ID, &summary.LibraryID, &summary.ContentType, &summary.RootRelativePath, &summary.Title, &summary.SortTitle,
-		&summary.CoverComicID, &storedCoverURL, &summary.Author, &summary.Description, &summary.Year,
-		&summary.Publisher, &summary.Language, &summary.Genre, &summary.Status,
+		&summary.CoverComicID, &storedCoverURL, &summary.CoverAspectRatio, &summary.Author, &summary.Description, &summary.Year,
+		&summary.Publisher, &summary.Language, &summary.Genre, &summary.Status, &summary.MetadataSource,
 		&summary.ExternalRating, &summary.ExternalRatingMax, &summary.ExternalRatingSource, &summary.ExternalRatingUpdatedAt,
 		&summary.MetadataLocked, &summary.ManualLocked, &summary.ItemCount, &summary.SectionCount,
 		&summary.CompletedItemCount, &summary.TotalReadTime, &summary.FileSize, &lastRead, &favorite,
@@ -376,6 +445,7 @@ func seriesSummaryByID(id, userID string) (*SeriesSummary, error) {
 		_ = db.QueryRow(`SELECT "comicId" FROM "ComicSeriesItem" WHERE "seriesId" = ? ORDER BY "sortIndex", "comicId" LIMIT 1`, id).Scan(&summary.CoverComicID)
 	}
 	if storedCoverURL != "" {
+		summary.StoredCoverURL = storedCoverURL
 		summary.CoverURL = BuildSeriesCoverURL(id)
 	} else if summary.CoverComicID != "" {
 		summary.CoverURL = BuildComicCoverURL(summary.CoverComicID)
@@ -674,8 +744,8 @@ func ListSeriesSummaries(libraryIDs []string, userID, search string) ([]SeriesSu
 }
 
 func UpdateSeries(id, title, coverComicID string, manualLocked *bool) error {
-	sets := []string{`"updatedAt" = CURRENT_TIMESTAMP`}
-	args := []interface{}{}
+	sets := []string{`"updatedAt" = ?`}
+	args := []interface{}{nextSeriesUpdatedAt()}
 	if strings.TrimSpace(title) != "" {
 		sets = append(sets, `"title" = ?`, `"sortTitle" = ?`)
 		args = append(args, strings.TrimSpace(title), strings.ToLower(strings.TrimSpace(title)))
@@ -696,6 +766,7 @@ func UpdateSeries(id, title, coverComicID string, manualLocked *bool) error {
 type SeriesMetadataUpdate struct {
 	Title                   *string
 	CoverURL                *string
+	CoverAspectRatio        *float64
 	Author                  *string
 	Description             *string
 	Year                    *int
@@ -703,6 +774,7 @@ type SeriesMetadataUpdate struct {
 	Language                *string
 	Genre                   *string
 	Status                  *string
+	MetadataSource          *string
 	ExternalRating          *float64
 	ExternalRatingMax       *float64
 	ExternalRatingSource    *string
@@ -712,8 +784,8 @@ type SeriesMetadataUpdate struct {
 }
 
 func UpdateSeriesMetadata(id string, update SeriesMetadataUpdate) error {
-	sets := []string{`"updatedAt" = CURRENT_TIMESTAMP`}
-	args := []interface{}{}
+	sets := []string{`"updatedAt" = ?`}
+	args := []interface{}{nextSeriesUpdatedAt()}
 	appendValue := func(column string, value interface{}) {
 		sets = append(sets, `"`+column+`" = ?`)
 		args = append(args, value)
@@ -725,6 +797,9 @@ func UpdateSeriesMetadata(id string, update SeriesMetadataUpdate) error {
 	}
 	if update.CoverURL != nil {
 		appendValue("coverUrl", *update.CoverURL)
+	}
+	if update.CoverAspectRatio != nil {
+		appendValue("coverAspectRatio", *update.CoverAspectRatio)
 	}
 	if update.Author != nil {
 		appendValue("author", *update.Author)
@@ -746,6 +821,9 @@ func UpdateSeriesMetadata(id string, update SeriesMetadataUpdate) error {
 	}
 	if update.Status != nil {
 		appendValue("status", *update.Status)
+	}
+	if update.MetadataSource != nil {
+		appendValue("metadataSource", *update.MetadataSource)
 	}
 	if update.ExternalRating != nil {
 		appendValue("externalRating", *update.ExternalRating)

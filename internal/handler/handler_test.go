@@ -3,7 +3,6 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +22,7 @@ func init() {
 }
 
 // setupTestRouter creates a test router with a temporary database.
-func setupTestRouter(t *testing.T) *gin.Engine {
+func setupTestRouter(t testing.TB) *gin.Engine {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -42,7 +41,7 @@ func setupTestRouter(t *testing.T) *gin.Engine {
 }
 
 // registerAndLogin registers an admin user and returns the session cookie.
-func registerAndLogin(t *testing.T, r *gin.Engine) string {
+func registerAndLogin(t testing.TB, r *gin.Engine) string {
 	t.Helper()
 
 	// Register
@@ -124,6 +123,12 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	if _, ok := resp["uptime"]; !ok {
 		t.Error("Expected 'uptime' field in response")
+	}
+	if seconds, ok := resp["uptimeSeconds"].(float64); !ok || seconds < 0 || seconds != float64(int64(seconds)) {
+		t.Errorf("Expected whole uptime seconds, got %v", resp["uptimeSeconds"])
+	}
+	if resp["buildTime"] != AppBuildTime {
+		t.Errorf("Expected build time %q, got %v", AppBuildTime, resp["buildTime"])
 	}
 	if _, ok := resp["runtime"]; !ok {
 		t.Error("Expected 'runtime' field in response")
@@ -273,66 +278,6 @@ func TestManagedLibraryScanAllowsCanManageUser(t *testing.T) {
 		t.Fatalf("managed scan: %d %s", w.Code, w.Body.String())
 	}
 }
-
-func TestGroupDetailRejectsUserWithoutSeriesLibraryAccess(t *testing.T) {
-	r := setupTestRouter(t)
-	if err := store.RunMigrations(); err != nil {
-		t.Fatalf("RunMigrations failed: %v", err)
-	}
-	_ = registerAndLogin(t, r)
-
-	library := &model.Library{
-		ID:            "private-series-library",
-		Name:          "Private Series",
-		Type:          "comic",
-		RootPath:      t.TempDir(),
-		Enabled:       true,
-		DefaultAccess: "private",
-		ScanEnabled:   true,
-	}
-	if err := store.CreateLibrary(library); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().Exec(`
-		INSERT INTO "Comic" ("id", "filename", "title", "type", "libraryId", "relativePath") VALUES
-			('private-series-1', 'private/01.cbz', 'Private 01', 'comic', ?, 'private/01.cbz'),
-			('private-series-2', 'private/02.cbz', 'Private 02', 'comic', ?, 'private/02.cbz')
-	`, library.ID, library.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().Exec(`
-		INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title", "sortTitle")
-		VALUES ('private-series', ?, 'private', 'Private', 'private')
-	`, library.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().Exec(`
-		INSERT INTO "ComicSeriesItem" ("seriesId", "comicId", "sortIndex") VALUES
-			('private-series', 'private-series-1', 0),
-			('private-series', 'private-series-2', 1)
-	`); err != nil {
-		t.Fatal(err)
-	}
-	groupID, err := store.CreateGroupWithItems("Private Group", "", nil, []string{"private-series"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	user := &model.User{ID: "group-no-access", Username: "group-no-access", Password: "hash", Role: "user"}
-	if err := store.CreateUser(user); err != nil {
-		t.Fatal(err)
-	}
-	token := "group-no-access-session"
-	if err := store.CreateSession(&model.UserSession{ID: token, UserID: user.ID, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-
-	w := performAuthedRequest(r, "GET", fmt.Sprintf("/api/groups/%d", groupID), nil, token)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("group detail without library access = %d %s", w.Code, w.Body.String())
-	}
-}
-
 func TestCatalogItemsRespectLibraryAccess(t *testing.T) {
 	r := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
@@ -611,6 +556,126 @@ func TestStatsEndpoints(t *testing.T) {
 	}
 }
 
+func TestReadingActivityAcceptsAndReturnsCanonicalWorkCursor(t *testing.T) {
+	r := setupTestRouter(t)
+	cookie := registerAndLogin(t, r)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatalf("run Work migrations: %v", err)
+	}
+
+	if _, err := store.DB().Exec(`
+		INSERT INTO "Library" ("id", "name", "type", "rootPath", "defaultAccess")
+		VALUES ('activity-library', 'Activity', 'comic', '/activity', 'public');
+		INSERT INTO "Comic" (
+			"id", "filename", "title", "pageCount", "libraryId", "relativePath"
+		) VALUES
+			('activity-ch1', '作品/第001话.cbz', '第001话', 20, 'activity-library', '作品/第001话.cbz'),
+			('activity-ch2', '作品/第002话.cbz', '第002话', 30, 'activity-library', '作品/第002话.cbz');
+	`); err != nil {
+		t.Fatalf("seed activity Work: %v", err)
+	}
+
+	w := performAuthedRequest(r, "GET", "/api/works", nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("load works failed: %d %s", w.Code, w.Body.String())
+	}
+	var worksResponse struct {
+		Works []struct {
+			ID       string `json:"id"`
+			RootPath string `json:"rootPath"`
+			Units    []struct {
+				ID        string `json:"id"`
+				ComicID   string `json:"comicId"`
+				StartPage int    `json:"startPage"`
+				PageCount int    `json:"pageCount"`
+			} `json:"units"`
+		} `json:"works"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &worksResponse); err != nil {
+		t.Fatal(err)
+	}
+	if len(worksResponse.Works) != 1 || len(worksResponse.Works[0].Units) != 2 {
+		t.Fatalf("unexpected Work response: %s", w.Body.String())
+	}
+	work := worksResponse.Works[0]
+	unit := work.Units[1]
+	if _, err := store.DB().Exec(`
+		INSERT INTO "LogicalWork" ("id", "libraryId", "rootPath", "title", "sortTitle")
+		VALUES (?, 'activity-library', ?, '作品', '作品')
+	`, work.ID, work.RootPath); err != nil {
+		t.Fatalf("persist test Work: %v", err)
+	}
+
+	w = performAuthedRequest(r, "POST", "/api/reading/"+unit.ComicID+"/activity", map[string]interface{}{
+		"clientSessionId": "handler-work-session",
+		"page":            1,
+		"totalPages":      unit.PageCount,
+		"activeSeconds":   5,
+		"sequence":        1,
+		"workId":          work.ID,
+		"unitId":          unit.ID,
+		"relativePage":    4,
+	}, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("record Work activity failed: %d %s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Success  bool                   `json:"success"`
+		Progress store.UserWorkProgress `json:"progress"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Success || response.Progress.WorkID != work.ID ||
+		response.Progress.UnitID != unit.ID || response.Progress.RelativePage != 4 ||
+		response.Progress.AbsolutePage != unit.StartPage+4 {
+		t.Fatalf("canonical response = %s", w.Body.String())
+	}
+	if _, err := store.DB().Exec(`
+		UPDATE "UserComicState"
+		SET "lastReadPage" = 1, "lastReadAt" = ?
+		WHERE "userId" = (SELECT "id" FROM "User" WHERE "username" = 'admin')
+		  AND "comicId" = ?
+	`, time.Now().UTC().Add(time.Minute), unit.ComicID); err != nil {
+		t.Fatalf("seed conflicting physical cursor: %v", err)
+	}
+
+	w = performAuthedRequest(r, "GET", "/api/works", nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("reload works failed: %d %s", w.Code, w.Body.String())
+	}
+	var refreshed struct {
+		Works []struct {
+			ID              string `json:"id"`
+			ContinueComicID string `json:"continueComicId"`
+			ContinueUnitID  string `json:"continueUnitId"`
+			ContinuePage    int    `json:"continuePage"`
+		} `json:"works"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	if len(refreshed.Works) != 1 || refreshed.Works[0].ContinueComicID != unit.ComicID ||
+		refreshed.Works[0].ContinueUnitID != unit.ID ||
+		refreshed.Works[0].ContinuePage != unit.StartPage+4 {
+		t.Fatalf("Work query did not use explicit cursor: %s", w.Body.String())
+	}
+
+	w = performAuthedRequest(r, "POST", "/api/reading/"+unit.ComicID+"/activity", map[string]interface{}{
+		"clientSessionId": "handler-invalid-unit",
+		"page":            1,
+		"totalPages":      unit.PageCount,
+		"activeSeconds":   5,
+		"sequence":        1,
+		"workId":          work.ID,
+		"unitId":          "unit-not-in-work",
+		"relativePage":    4,
+	}, cookie)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid Work unit returned %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestSiteSettingsEndpoints(t *testing.T) {
 	r := setupTestRouter(t)
 
@@ -695,7 +760,6 @@ func TestAuthRequired(t *testing.T) {
 		{"GET", "/api/tags"},
 		{"GET", "/api/categories"},
 		{"GET", "/api/stats"},
-		{"GET", "/api/groups"},
 		{"GET", "/api/goals"},
 		{"GET", "/api/recommendations"},
 		{"GET", "/api/site-settings"}, // public — should return 200
@@ -796,7 +860,6 @@ func TestNoUnprotectedEndpoints(t *testing.T) {
 		"/api/tags",
 		"/api/categories",
 		"/api/stats",
-		"/api/groups",
 		"/api/goals",
 		"/api/export/json",
 		"/api/recommendations",
@@ -967,11 +1030,17 @@ func TestDataQAHandler_Issues_AdminOK(t *testing.T) {
 		t.Errorf("Expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 
-	var resp map[string]interface{}
+	var resp struct {
+		Issues  []json.RawMessage `json:"issues"`
+		Summary *struct {
+			TotalIssues int `json:"totalIssues"`
+			Info        int `json:"info"`
+		} `json:"summary"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("Failed to parse response: %v", err)
 	}
-	if _, ok := resp["issues"]; !ok {
-		t.Error("Expected 'issues' field")
+	if resp.Issues == nil || resp.Summary == nil || resp.Summary.TotalIssues+resp.Summary.Info != len(resp.Issues) {
+		t.Errorf("Inconsistent issue summary: %+v for %d rows", resp.Summary, len(resp.Issues))
 	}
 }

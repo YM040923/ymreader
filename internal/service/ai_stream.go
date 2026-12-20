@@ -3,290 +3,170 @@ package service
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
 	"io"
-	"net/http"
 	"strings"
 	"time"
 )
 
-// ============================================================
-// SSE Streaming Support (0-4)
-// ============================================================
-
-// StreamChunk SSE 流式返回的单个数据块
 type StreamChunk struct {
-	Content string `json:"content"` // 增量文本
-	Done    bool   `json:"done"`    // 是否结束
+	Content string `json:"content"`
+	Done    bool   `json:"done"`
 	Error   string `json:"error,omitempty"`
 }
 
-// StreamCallback 流式回调函数，返回 false 可中止流
+// StreamCallback returns false to stop reading without emitting a done event.
 type StreamCallback func(chunk StreamChunk) bool
 
-// CallCloudLLMStream 流式调用云端 LLM（SSE），通过回调逐块返回内容。
-// 注意：流式模式不支持重试，也不支持多模态（可后续扩展）。
-func CallCloudLLMStream(cfg AIConfig, systemPrompt, userPrompt string, opts *LLMCallOptions, callback StreamCallback) error {
-	if !cfg.EnableCloudAI || cfg.CloudAPIKey == "" {
-		return fmt.Errorf("cloud AI not configured")
-	}
+// Streaming remains cloud-only. Never replay a partial stream on another service.
+func CallCloudLLMStream(cfg AIConfig, system, user string, opts *LLMCallOptions, callback StreamCallback) error {
 	if opts == nil {
 		opts = &LLMCallOptions{}
 	}
-
-	provider := cfg.CloudProvider
-	apiURL := cfg.CloudAPIURL
-	if apiURL == "" {
-		if p, ok := ProviderPresets[provider]; ok {
-			apiURL = p.APIURL
-		}
+	cfg, err := cfg.forCall(opts)
+	if err != nil {
+		return err
 	}
-
-	maxTokens := cfg.MaxTokens
-	if opts.MaxTokens > 0 {
-		maxTokens = opts.MaxTokens
+	if err := validateCloudCall(cfg); err != nil {
+		return err
 	}
-	if maxTokens <= 0 {
-		maxTokens = 2000
-	}
-
-	temp := 0.3
-	if opts.Temperature != nil {
-		temp = *opts.Temperature
-	}
-
 	start := time.Now()
-	var err error
-
-	switch provider {
-	case "anthropic":
-		err = streamAnthropic(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, callback)
-	case "google":
-		err = streamGemini(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, callback)
-	default:
-		err = streamOpenAICompatible(cfg, apiURL, systemPrompt, userPrompt, maxTokens, temp, callback)
+	resp, protocol, err := generateAI(cfg, system, user, opts, true)
+	if err == nil {
+		defer resp.Body.Close()
+		err = readAIStream(resp.Body, protocol, cfg.CloudAPIKey, callback)
 	}
-
-	// 记录使用量（流式模式 token 数量设为 0，因为不一定能拿到）
-	duration := time.Since(start).Milliseconds()
-	record := AIUsageRecord{
-		Timestamp:  time.Now(),
-		Provider:   cfg.CloudProvider,
-		Model:      cfg.CloudModel,
-		Scenario:   opts.Scenario,
-		Success:    err == nil,
-		DurationMs: duration,
-	}
-	recordUsage(record)
-
+	recordAICall(cfg, opts, start, tokenUsage{Protocol: string(protocol)}, err)
 	return err
 }
 
-// streamOpenAICompatible OpenAI 兼容的 SSE 流式调用
-func streamOpenAICompatible(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, callback StreamCallback) error {
-	reqURL := apiURL + "/chat/completions"
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"model": cfg.CloudModel,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-		"max_tokens":  maxTokens,
-		"temperature": temperature,
-		"stream":      true,
-	})
-
-	client := &http.Client{Timeout: 300 * time.Second}
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.CloudAPIKey)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		errMsg := string(respBody)
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
-		return fmt.Errorf("OpenAI stream API error %d: %s", resp.StatusCode, errMsg)
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
+func readAIStream(r io.Reader, protocol AIProtocol, key string, callback StreamCallback) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	hasText := false
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		line, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok || strings.TrimSpace(line) == "" {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
-		if data == "[DONE]" {
+		text, done, err := aiStreamEvent(protocol, strings.TrimSpace(line))
+		if err != nil {
+			return safeAIError(err, key)
+		}
+		if text != "" {
+			hasText = hasText || strings.TrimSpace(text) != ""
+			if !callback(StreamChunk{Content: safeAIText(text, key)}) {
+				return nil
+			}
+		}
+		if done {
+			if !hasText {
+				return &AIProviderError{Kind: AIErrorInvalidResponse, Message: "流式响应未返回有效正文"}
+			}
 			callback(StreamChunk{Done: true})
 			return nil
 		}
-
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
-		}
-		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-			if !callback(StreamChunk{Content: chunk.Choices[0].Delta.Content}) {
-				return nil // 客户端中止
-			}
-		}
 	}
-
-	callback(StreamChunk{Done: true})
-	return scanner.Err()
+	if scanner.Err() != nil {
+		return &AIProviderError{Kind: AIErrorInvalidResponse, Message: "读取 AI 流失败"}
+	}
+	return &AIProviderError{Kind: AIErrorInvalidResponse, Message: "未收到流式完成事件，请检查协议与模型"}
 }
 
-// streamAnthropic Anthropic 的 SSE 流式调用
-func streamAnthropic(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, callback StreamCallback) error {
-	reqURL := apiURL + "/v1/messages"
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"model":       cfg.CloudModel,
-		"max_tokens":  maxTokens,
-		"temperature": temperature,
-		"system":      systemPrompt,
-		"messages":    []map[string]interface{}{{"role": "user", "content": userPrompt}},
-		"stream":      true,
-	})
-
-	client := &http.Client{Timeout: 300 * time.Second}
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", cfg.CloudAPIKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+func aiStreamEvent(protocol AIProtocol, line string) (string, bool, *AIProviderError) {
+	if line == "[DONE]" && (protocol == AIProtocolChatCompletions || protocol == AIProtocolResponses) {
+		return "", true, nil
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		errMsg := string(respBody)
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
-		return fmt.Errorf("Anthropic stream API error %d: %s", resp.StatusCode, errMsg)
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		data := strings.TrimPrefix(line, "data: ")
-
-		var event struct {
-			Type  string `json:"type"`
+	var event struct {
+		Type    string          `json:"type"`
+		Delta   json.RawMessage `json:"delta"`
+		Error   json.RawMessage `json:"error"`
+		Message json.RawMessage `json:"message"`
+		Choices []struct {
 			Delta struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Content string `json:"content"`
 			} `json:"delta"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Candidates []geminiCandidate `json:"candidates"`
+		Response   struct {
+			Status            string `json:"status"`
+			IncompleteDetails struct {
+				Reason string `json:"reason"`
+			} `json:"incomplete_details"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	invalid := &AIProviderError{Kind: AIErrorInvalidResponse, Message: "无法解析流式响应，请检查协议"}
+	if json.Unmarshal([]byte(line), &event) != nil {
+		return "", false, invalid
+	}
+	if event.Type == "error" || event.Type == "response.failed" || event.Response.Status == "failed" || (len(event.Error) > 0 && string(event.Error) != "null") {
+		var detail struct {
+			Message string `json:"message"`
 		}
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
-			continue
+		_ = json.Unmarshal(event.Error, &detail)
+		if event.Response.Error != nil {
+			detail.Message = event.Response.Error.Message
 		}
-
+		var message string
+		_ = json.Unmarshal(event.Message, &message)
+		return "", false, &AIProviderError{Kind: AIErrorProvider, Message: firstNonEmptyAI(detail.Message, message, "AI 流式请求失败")}
+	}
+	switch protocol {
+	case AIProtocolChatCompletions:
+		if len(event.Choices) > 0 {
+			choice := event.Choices[0]
+			return choice.Delta.Content, false, aiFinishError(choice.FinishReason)
+		}
+	case AIProtocolResponses:
 		switch event.Type {
-		case "content_block_delta":
-			if event.Delta.Text != "" {
-				if !callback(StreamChunk{Content: event.Delta.Text}) {
-					return nil
-				}
+		case "response.output_text.delta":
+			var text string
+			if json.Unmarshal(event.Delta, &text) != nil {
+				return "", false, invalid
+			}
+			return text, false, nil
+		case "response.completed":
+			if event.Response.Status != "" && event.Response.Status != "completed" {
+				return "", false, invalid
+			}
+			return "", true, nil
+		case "response.incomplete":
+			if strings.Contains(event.Response.IncompleteDetails.Reason, "max") {
+				return "", false, aiFinishError("length")
+			}
+			return "", false, invalid
+		}
+	case AIProtocolAnthropic:
+		switch event.Type {
+		case "content_block_delta", "message_delta":
+			var delta struct {
+				Type       string `json:"type"`
+				Text       string `json:"text"`
+				StopReason string `json:"stop_reason"`
+			}
+			if json.Unmarshal(event.Delta, &delta) != nil {
+				return "", false, invalid
+			}
+			if delta.Type == "text_delta" || delta.Type == "" {
+				return delta.Text, false, aiFinishError(delta.StopReason)
 			}
 		case "message_stop":
-			callback(StreamChunk{Done: true})
-			return nil
+			return "", true, nil
 		}
-	}
-
-	callback(StreamChunk{Done: true})
-	return scanner.Err()
-}
-
-// streamGemini Google Gemini 的 SSE 流式调用
-func streamGemini(cfg AIConfig, apiURL, systemPrompt, userPrompt string, maxTokens int, temperature float64, callback StreamCallback) error {
-	model := cfg.CloudModel
-	if model == "" {
-		model = "gemini-2.0-flash"
-	}
-	reqURL := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse&key=%s", apiURL, model, cfg.CloudAPIKey)
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"contents": []map[string]interface{}{
-			{"parts": []map[string]string{{"text": systemPrompt + "\n\n" + userPrompt}}},
-		},
-		"generationConfig": map[string]interface{}{
-			"temperature":     temperature,
-			"maxOutputTokens": maxTokens,
-		},
-	})
-
-	client := &http.Client{Timeout: 300 * time.Second}
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		errMsg := string(respBody)
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
-		return fmt.Errorf("Gemini stream API error %d: %s", resp.StatusCode, errMsg)
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		data := strings.TrimPrefix(line, "data: ")
-
-		var chunk struct {
-			Candidates []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-			} `json:"candidates"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
-		}
-		if len(chunk.Candidates) > 0 && len(chunk.Candidates[0].Content.Parts) > 0 {
-			text := chunk.Candidates[0].Content.Parts[0].Text
-			if text != "" {
-				if !callback(StreamChunk{Content: text}) {
-					return nil
+	case AIProtocolGemini:
+		if len(event.Candidates) > 0 {
+			c := event.Candidates[0]
+			var text strings.Builder
+			for _, part := range c.Content.Parts {
+				if !part.Thought && (part.Type == "" || part.Type == "text") {
+					text.WriteString(part.Text)
 				}
 			}
+			return text.String(), c.FinishReason == "STOP", aiFinishError(c.FinishReason)
 		}
 	}
-
-	callback(StreamChunk{Done: true})
-	return scanner.Err()
+	return "", false, nil
 }

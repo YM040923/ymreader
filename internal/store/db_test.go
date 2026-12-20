@@ -37,6 +37,9 @@ func TestInitDB(t *testing.T) {
 	if DB() == nil {
 		t.Fatal("DB() returned nil after InitDB")
 	}
+	if got := DB().Stats().MaxOpenConnections; got < 4 {
+		t.Fatalf("SQLite connection pool max open connections = %d, want concurrent read pool", got)
+	}
 
 	// Verify tables exist by querying them
 	tables := []string{"User", "UserSession", "Comic", "Tag", "ComicTag", "Category", "ComicCategory", "ReadingSession"}
@@ -45,6 +48,45 @@ func TestInitDB(t *testing.T) {
 		if err != nil {
 			t.Errorf("Table %s does not exist: %v", table, err)
 		}
+	}
+}
+
+func TestDatabaseWriterReservation(t *testing.T) {
+	setupTestDB(t)
+	if writeDB == DB() || writeDB.Stats().MaxOpenConnections != 1 {
+		t.Fatal("file-backed databases should have a dedicated single writer")
+	}
+	var writerPath string
+	if err := writeDB.QueryRow(`PRAGMA database_list`).Scan(new(int), new(string), &writerPath); err != nil || writerPath == "" || writerPath != GetDBStats().Path {
+		t.Fatalf("writer %q differs from reader %+v: %v", writerPath, GetDBStats(), err)
+	}
+	var enabled bool
+	if err := writeDB.QueryRow(`PRAGMA foreign_keys`).Scan(&enabled); err != nil || !enabled {
+		t.Fatalf("writer foreign keys: %t %v", enabled, err)
+	}
+	tx, err := writeDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var readerTables, writerTables int
+	if err := DB().QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&readerTables); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&writerTables); err != nil || writerTables != readerTables {
+		t.Fatalf("%s: %d on writer vs %d on reader: %v", writerPath, writerTables, readerTables, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO Comic(id,filename,title) VALUES('reservation','file.cbz','Test')`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := CountComics(); err != nil || n != 0 {
+		t.Fatalf("reader saw pending writes: %d %v", n, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := CountComics(); err != nil || n != 1 {
+		t.Fatalf("reader missed committed writes: %d %v", n, err)
 	}
 }
 
@@ -656,191 +698,5 @@ func TestSortOrders(t *testing.T) {
 	}
 	if result.Comics[0].ID != "sort-2" {
 		t.Errorf("Expected sort-2 first (sortOrder=1), got %s", result.Comics[0].ID)
-	}
-}
-
-func TestComicGroupSeriesCRUD(t *testing.T) {
-	setupTestDB(t)
-
-	// Create dummy library and series
-	if _, err := db.Exec(`INSERT INTO "Library" ("id", "name", "rootPath") VALUES ('lib-1', 'Lib 1', '/tmp')`); err != nil {
-		t.Fatalf("Failed to insert library: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title") VALUES ('series-1', 'lib-1', 'dragonball_z', 'Dragon Ball Z')`); err != nil {
-		t.Fatalf("Failed to insert series: %v", err)
-	}
-
-	groupID, err := CreateGroup("Dragon Ball Universe")
-	if err != nil {
-		t.Fatalf("CreateGroup failed: %v", err)
-	}
-
-	if err := AddSeriesToGroup(int(groupID), []string{"series-1"}); err != nil {
-		t.Fatalf("AddSeriesToGroup failed: %v", err)
-	}
-
-	detail, err := GetGroupByID(int(groupID))
-	if err != nil {
-		t.Fatalf("GetGroupByID failed: %v", err)
-	}
-	if len(detail.SeriesList) != 1 {
-		t.Fatalf("Expected 1 series in group, got %d", len(detail.SeriesList))
-	}
-	if detail.SeriesList[0].SeriesID != "series-1" {
-		t.Errorf("Expected series-1, got %s", detail.SeriesList[0].SeriesID)
-	}
-
-	if err := RemoveSeriesFromGroup(int(groupID), "series-1"); err != nil {
-		t.Fatalf("RemoveSeriesFromGroup failed: %v", err)
-	}
-
-	detail2, err := GetGroupByID(int(groupID))
-	if err != nil {
-		t.Fatalf("GetGroupByID failed after remove: %v", err)
-	}
-	if detail2 != nil {
-		t.Errorf("Expected group to be auto-deleted when empty, but still exists")
-	}
-}
-
-func TestReorderGroupSeries(t *testing.T) {
-	setupTestDB(t)
-
-	if _, err := db.Exec(`INSERT INTO "Library" ("id", "name", "rootPath") VALUES ('series-order-lib', 'Series Order', '/tmp')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`
-		INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title") VALUES
-			('series-order-1', 'series-order-lib', 'one', 'One'),
-			('series-order-2', 'series-order-lib', 'two', 'Two'),
-			('series-order-3', 'series-order-lib', 'three', 'Three')
-	`); err != nil {
-		t.Fatal(err)
-	}
-	groupID, err := CreateGroup("Ordered Series")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := AddSeriesToGroup(int(groupID), []string{"series-order-1", "series-order-2", "series-order-3"}); err != nil {
-		t.Fatal(err)
-	}
-
-	want := []string{"series-order-3", "series-order-1", "series-order-2"}
-	if err := ReorderGroupSeries(int(groupID), want); err != nil {
-		t.Fatal(err)
-	}
-	detail, err := GetGroupByID(int(groupID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(detail.SeriesList) != len(want) {
-		t.Fatalf("series count = %d, want %d", len(detail.SeriesList), len(want))
-	}
-	for index, series := range detail.SeriesList {
-		if series.SeriesID != want[index] || series.SortIndex != index {
-			t.Fatalf("series[%d] = %#v, want id=%q sortIndex=%d", index, series, want[index], index)
-		}
-	}
-
-	if err := ReorderGroupSeries(int(groupID), want[:2]); err == nil {
-		t.Fatal("expected incomplete series list to fail")
-	}
-	if err := ReorderGroupSeries(int(groupID), []string{want[0], want[0], want[2]}); err == nil {
-		t.Fatal("expected duplicate series ID to fail")
-	}
-	if err := ReorderGroupSeries(int(groupID), []string{want[0], want[1], "series-outside-group"}); err == nil {
-		t.Fatal("expected series outside group to fail")
-	}
-	detail, err = GetGroupByID(int(groupID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for index, series := range detail.SeriesList {
-		if series.SeriesID != want[index] {
-			t.Fatalf("failed reorder changed series[%d] to %q", index, series.SeriesID)
-		}
-	}
-}
-
-func TestCreateGroupWithItemsRollsBackInvalidMembership(t *testing.T) {
-	setupTestDB(t)
-
-	if _, err := CreateGroupWithItems("Broken Group", "", nil, []string{"missing-series"}); err == nil {
-		t.Fatal("expected invalid series membership to fail")
-	}
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM "ComicGroup" WHERE "name" = 'Broken Group'`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("group count = %d, want rollback", count)
-	}
-}
-
-func TestGroupSeriesMembersParticipateInListAndPermissionFilters(t *testing.T) {
-	setupTestDB(t)
-
-	if _, err := db.Exec(`
-		INSERT INTO "Library" ("id", "name", "rootPath", "type") VALUES
-			('visible-library', 'Visible', '/visible', 'comic'),
-			('hidden-library', 'Hidden', '/hidden', 'comic')
-	`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`
-		INSERT INTO "Comic" ("id", "filename", "title", "type", "libraryId", "relativePath") VALUES
-			('visible-1', 'work/01.cbz', 'Work 01', 'comic', 'visible-library', 'work/01.cbz'),
-			('visible-2', 'work/02.cbz', 'Work 02', 'comic', 'visible-library', 'work/02.cbz'),
-			('hidden-1', 'private/01.cbz', 'Private 01', 'comic', 'hidden-library', 'private/01.cbz')
-	`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`
-		INSERT INTO "ComicSeries" ("id", "libraryId", "rootRelativePath", "title", "sortTitle", "coverComicId") VALUES
-			('visible-series', 'visible-library', 'work', 'Work', 'work', 'visible-2'),
-			('hidden-series', 'hidden-library', 'private', 'Private', 'private', 'hidden-1')
-	`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`
-		INSERT INTO "ComicSeriesItem" ("seriesId", "comicId", "sortIndex") VALUES
-			('visible-series', 'visible-1', 0),
-			('visible-series', 'visible-2', 1),
-			('hidden-series', 'hidden-1', 0)
-	`); err != nil {
-		t.Fatal(err)
-	}
-	groupID, err := CreateGroupWithItems("Series Group", "", nil, []string{"visible-series", "hidden-series"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	groups, err := GetAllGroupsWithOptions(GroupListOptions{
-		ContentType:      "comic",
-		FilterLibraryIDs: true,
-		LibraryIDs:       []string{"visible-library"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(groups) != 1 || groups[0].ComicCount != 2 || groups[0].CoverURL != BuildComicCoverURL("visible-2") {
-		t.Fatalf("visible series-only group = %#v", groups)
-	}
-
-	detail, err := GetGroupByIDWithOptions(int(groupID), GroupDetailOptions{
-		FilterLibraryIDs: true,
-		LibraryIDs:       []string{"visible-library"},
-		ContentType:      "comic",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if detail == nil || detail.ComicCount != 2 || len(detail.SeriesList) != 1 || detail.SeriesList[0].SeriesID != "visible-series" {
-		t.Fatalf("filtered group detail = %#v", detail)
-	}
-	for _, series := range detail.SeriesList {
-		if series.SeriesID == "hidden-series" {
-			t.Fatal("hidden series leaked through group detail")
-		}
 	}
 }

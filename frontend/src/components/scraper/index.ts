@@ -9,5 +9,3 @@ export { AIChatPanel } from "./AIChatPanel";
 export { BatchEditPanel } from "./BatchEditPanel";
 export { DetailInlineEditField } from "./DetailInlineEditField";
 export { DetailPanel } from "./DetailPanel";
-export { CollectionPanel } from "./CollectionPanel";
-export { AddToCollectionDialog } from "./AddToCollectionDialog";

@@ -42,7 +42,7 @@ func (h *GoalHandler) SetGoal(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "goalType must be 'daily' or 'weekly'"})
 		return
 	}
-	if req.TargetMins <= 0 && req.TargetBooks <= 0 {
+	if req.TargetMins < 0 || req.TargetBooks < 0 || (req.TargetMins == 0 && req.TargetBooks == 0) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one of targetMins or targetBooks must be positive"})
 		return
 	}
@@ -57,8 +57,11 @@ func (h *GoalHandler) SetGoal(c *gin.Context) {
 
 // DeleteGoal 删除阅读目标。
 func (h *GoalHandler) DeleteGoal(c *gin.Context) {
-	goalType := c.Query("goalType")
+	goalType := c.Param("goalType")
 	if goalType == "" {
+		goalType = c.Query("goalType")
+	}
+	if goalType != "daily" && goalType != "weekly" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "goalType is required"})
 		return
 	}

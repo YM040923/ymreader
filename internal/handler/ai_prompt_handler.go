@@ -1,21 +1,129 @@
 package handler
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
+type recommendationReasonInput struct {
+	ID      string   `json:"id"`
+	WorkID  string   `json:"workId"`
+	Reasons []string `json:"reasons"`
+}
+
+// Resolve metadata server-side. A client-supplied work ID is never proof of
+// access to a file, and an accessible but unrelated file cannot stand in for it.
+func recommendationReasonItems(c *gin.Context, inputs []recommendationReasonInput) ([]service.RecommendationItem, []string, bool) {
+	uid := getUserID(c)
+	if uid == "" {
+		c.JSON(401, gin.H{"error": "Unauthorized"})
+		return nil, nil, false
+	}
+	libraryIDs, err := recommendationLibraryIDs(c)
+	if err != nil {
+		writeWorkReadError(c, err)
+		return nil, nil, false
+	}
+	query := store.ComicListOptions{UserID: uid, LibraryIDs: libraryIDs, FilterLibraryIDs: true}
+	ids := make([]string, len(inputs))
+	for i, input := range inputs {
+		ids[i] = input.ID
+	}
+	if len(ids) == 0 || len(ids) > 10 || len(uniqueStrings(ids)) != len(ids) {
+		c.JSON(400, gin.H{"error": "Expected 1 to 10 distinct comic IDs"})
+		return nil, nil, false
+	}
+	// Batch-check every physical ID against the same enabled, accessible
+	// libraries as GET. Missing and inaccessible files are indistinguishable.
+	files, err := store.GetWorkPageComics(query, ids)
+	if err != nil {
+		writeWorkReadError(c, err)
+		return nil, nil, false
+	}
+	byID := make(map[string]*store.ComicListItem, len(files))
+	for i := range files {
+		byID[files[i].ID] = &files[i]
+	}
+	var catalog *workCatalog
+	items := make([]service.RecommendationItem, len(inputs))
+	for i, input := range inputs {
+		file := byID[input.ID]
+		if file == nil {
+			c.JSON(403, gin.H{"error": "Recommendation not accessible"})
+			return nil, nil, false
+		}
+		// Short, unique slots avoid fuzzy matching of long, overlapping file
+		// IDs in the provider response. Never map reasons by map iteration order.
+		items[i] = service.RecommendationItem{
+			ID: strconv.Itoa(i), Title: file.Title, Author: file.Author, Genre: file.Genre, Reasons: input.Reasons,
+		}
+		if input.WorkID == "" {
+			continue // novels and existing file clients
+		}
+		if catalog == nil {
+			catalog, err = readScopedWorkCatalog(uid, libraryIDs, true, nil)
+			if err != nil {
+				writeWorkReadError(c, err)
+				return nil, nil, false
+			}
+		}
+		work := catalog.ByID[input.WorkID]
+		if work == nil || work.LibraryID != file.LibraryID {
+			c.JSON(403, gin.H{"error": "Recommendation not accessible"})
+			return nil, nil, false
+		}
+		view := service.ProjectEditions(*work, "", "")
+		rep := service.RecommendationRepresentative(&view)
+		if rep == nil || rep.ComicID != input.ID {
+			c.JSON(409, gin.H{"error": "Recommendation changed; refresh and retry"})
+			return nil, nil, false
+		}
+		items[i].Title, items[i].Author, items[i].Genre = work.Title, work.Author, work.Genre
+	}
+
+	var favorites []string
+	if catalog != nil {
+		for _, work := range catalog.visibleWorks() {
+			if work.IsFavorite {
+				favorites = append(favorites, work.Title)
+				if len(favorites) == 5 {
+					break
+				}
+			}
+		}
+		query.ContentType = "novel"
+	}
+	if len(favorites) < 5 {
+		query.FavoritesOnly, query.PageSize = true, 5-len(favorites)
+		query.SortBy, query.SortOrder = "lastReadAt", "desc"
+		if result, err := store.GetAllComics(query); err == nil {
+			for _, file := range result.Comics {
+				favorites = append(favorites, file.Title)
+			}
+		}
+	}
+	return items, favorites, true
+}
+
+func recommendationReasonMap(inputs []recommendationReasonInput, slots map[string]string) map[string]string {
+	reasons := make(map[string]string, len(inputs))
+	for i, input := range inputs {
+		if reason := strings.TrimSpace(slots[strconv.Itoa(i)]); reason != "" {
+			reasons[input.ID] = reason
+		}
+	}
+	return reasons
+}
+
 func (h *AIHandler) GenerateRecommendationReasons(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	var body struct {
-		TargetLang string `json:"targetLang"`
-		Items      []struct {
-			ID      string   `json:"id"`
-			Title   string   `json:"title"`
-			Reasons []string `json:"reasons"`
-			Genre   string   `json:"genre"`
-			Author  string   `json:"author"`
-		} `json:"items"`
+		TargetLang string                      `json:"targetLang"`
+		Items      []recommendationReasonInput `json:"items"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(400, gin.H{"error": "invalid request body"})
@@ -24,54 +132,22 @@ func (h *AIHandler) GenerateRecommendationReasons(c *gin.Context) {
 	if body.TargetLang == "" {
 		body.TargetLang = "zh"
 	}
-
+	items, favorites, ok := recommendationReasonItems(c, body.Items)
+	if !ok {
+		return
+	}
 	cfg := service.LoadAIConfig()
 	if !cfg.EnableCloudAI || cfg.CloudAPIKey == "" {
 		c.JSON(400, gin.H{"error": "AI not configured"})
 		return
 	}
-
-	// 校验用户对每个推荐项的漫画是否有访问权限
-	uid := getUserID(c)
-	for _, item := range body.Items {
-		if uid != "" {
-			ok, err := store.UserCanViewComic(uid, item.ID)
-			if err != nil || !ok {
-				c.JSON(403, gin.H{"error": "Access denied for comic " + item.ID})
-				return
-			}
-		}
-	}
-
-	// 转换为 service 层结构
-	var items []service.RecommendationItem
-	for _, item := range body.Items {
-		items = append(items, service.RecommendationItem{
-			ID:      item.ID,
-			Title:   item.Title,
-			Reasons: item.Reasons,
-			Genre:   item.Genre,
-			Author:  item.Author,
-		})
-	}
-
-	// 获取用户收藏作品名称
-	var userFavorites []string
-	favs, err := store.GetFavoriteComicTitles(5)
-	if err == nil {
-		userFavorites = favs
-	}
-
-	reasons, err := service.GenerateRecommendationReasons(cfg, items, userFavorites, body.TargetLang)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+	slots, err := service.GenerateRecommendationReasons(cfg, items, favorites, body.TargetLang)
+	reasons := recommendationReasonMap(body.Items, slots)
+	if err != nil || len(reasons) == 0 {
+		c.JSON(502, gin.H{"error": "Failed to generate recommendation reasons"})
 		return
 	}
-
-	c.JSON(200, gin.H{
-		"success": true,
-		"reasons": reasons,
-	})
+	c.JSON(200, gin.H{"success": true, "reasons": reasons})
 }
 
 // ============================================================

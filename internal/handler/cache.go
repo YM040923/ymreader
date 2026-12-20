@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/archive"
 	"github.com/nowen-reader/nowen-reader/internal/config"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 )
@@ -31,7 +32,7 @@ func (h *CacheHandler) ClearCache(c *gin.Context) {
 	switch body.Action {
 	case "clear-thumbnails":
 		service.InvalidateAllCaches()
-		count := clearFilesInDir(config.GetThumbnailsDir())
+		count := archive.ClearComicThumbnails(nil)
 		c.JSON(http.StatusOK, gin.H{"success": true, "deleted": count})
 
 	case "clear-pages":
@@ -46,20 +47,21 @@ func (h *CacheHandler) ClearCache(c *gin.Context) {
 		service.InvalidateAllCaches()
 		count := 0
 		// Clear thumbnails
-		count += clearFilesInDir(config.GetThumbnailsDir())
+		count += archive.ClearComicThumbnails(nil)
 		// Clear pages
 		count += clearDirRecursive(config.GetPagesCacheDir())
 		// Clear other caches (preserve site-config and ai-config)
 		preserve := map[string]bool{
-			"site-config.json": true,
-			"ai-config.json":   true,
-			"thumbnails":       true,
-			"pages":            true,
+			"site-config.json":      true,
+			"ai-config.json":        true,
+			"metadata-sources.json": true,
+			"thumbnails":            true,
+			"pages":                 true,
 		}
 		dataDir := config.DataDir()
 		if entries, err := os.ReadDir(dataDir); err == nil {
 			for _, e := range entries {
-				if preserve[e.Name()] {
+				if preserve[e.Name()] || managedDriveDirectory(e.Name()) {
 					continue
 				}
 				fp := filepath.Join(dataDir, e.Name())
@@ -80,21 +82,9 @@ func (h *CacheHandler) ClearCache(c *gin.Context) {
 	}
 }
 
-// clearFilesInDir deletes all files in a directory (not subdirectories).
-func clearFilesInDir(dirPath string) int {
-	count := 0
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			if os.Remove(filepath.Join(dirPath, e.Name())) == nil {
-				count++
-			}
-		}
-	}
-	return count
+// Credentials and the managed block cache are not disposable generic files.
+func managedDriveDirectory(name string) bool {
+	return name == "private" || name == ".ymreader-115-v1"
 }
 
 // clearDirRecursive recursively deletes all files and subdirectories.

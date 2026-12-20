@@ -59,12 +59,11 @@ import { useTranslation, useLocale } from "@/lib/i18n";
 import ForbiddenPage from "@/components/ForbiddenPage";
 import { useToast } from "@/components/Toast";
 import { MetadataSearch } from "@/components/MetadataSearch";
+import { usePlatformCoverSearch } from "@/hooks/useMetadataSources";
 import { SimilarComics } from "@/components/Recommendations";
 import { useAIStatus } from "@/hooks/useAIStatus";
-import { fetchGroupedComicMap, fetchGroupDetail } from "@/api/groups";
 import { getComicTagsWithSource } from "@/api/comics";
 import type { ComicTagWithSource } from "@/api/comics";
-import type { ComicGroupDetail, GroupComicItem } from "@/hooks/useComicTypes";
 import { invalidateSwCache } from "@/lib/pwa";
 import { invalidateComicsCache } from "@/hooks/useComicList";
 import { useSyncEvent } from "@/hooks/useSyncEvent";
@@ -97,6 +96,7 @@ export default function ComicDetailPage() {
   }
 
   const { comic, loading, error: comicError, statusCode, refetch } = useComicDetail(comicId);
+  const libraryId = comic && "libraryId" in comic && typeof comic.libraryId === "string" ? comic.libraryId : undefined;
   const canManage = isAdmin || !!(comic as any)?.canManage; // use as any to suppress TS error for now, since it might not be in ComicData yet
   const { categories: allCategories, refetch: refetchCategories, initCategories } = useCategories();
 
@@ -110,40 +110,7 @@ export default function ComicDetailPage() {
   }, { ignoreSource: "detail" });
 
   // 查询当前漫画所属的合集
-  useEffect(() => {
-    if (!comicId) return;
-    let cancelled = false;
-    const loadGroups = async () => {
-      setGroupsLoading(true);
-      try {
-        const map = await fetchGroupedComicMap();
-        const groupIds = map[comicId];
-        if (!groupIds || groupIds.length === 0) {
-          setComicGroups([]);
-          return;
-        }
-        // 并行获取所有分组详情
-        const details = await Promise.all(groupIds.map(id => fetchGroupDetail(id)));
-        if (!cancelled) {
-          setComicGroups(
-            details.filter((d): d is ComicGroupDetail => d !== null).map(d => ({
-              id: d.id,
-              name: d.name,
-              coverUrl: d.coverUrl,
-              comicCount: d.comicCount,
-              comics: d.comics,
-            }))
-          );
-        }
-      } catch {
-        // ignore
-      } finally {
-        if (!cancelled) setGroupsLoading(false);
-      }
-    };
-    loadGroups();
-    return () => { cancelled = true; };
-  }, [comicId]);
+
 
   // 加载标签来源信息
   useEffect(() => {
@@ -175,8 +142,6 @@ export default function ComicDetailPage() {
   const { aiConfigured } = useAIStatus();
 
   // 合集信息 state
-  const [comicGroups, setComicGroups] = useState<{ id: number; name: string; coverUrl: string; comicCount: number; comics: GroupComicItem[] }[]>([]);
-  const [groupsLoading, setGroupsLoading] = useState(false);
   const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
   const [aiParseLoading, setAiParseLoading] = useState(false);
   const [aiParsedResult, setAiParsedResult] = useState<Record<string, unknown> | null>(null);
@@ -526,46 +491,28 @@ export default function ComicDetailPage() {
     }
   }, [comicId, t]);
 
+  const searchPlatformCover = usePlatformCoverSearch(comicId, libraryId, isNovelComic(comic ?? {}), locale);
   const handleCoverFromPlatform = useCallback(async () => {
     if (!comic) return;
     setCoverLoading(true);
     setShowCoverMenu(false);
     try {
-      // Use metadata search to find cover from platforms
-      const res = await fetch(apiPath("/api/metadata/search"), {
+      const saved = await searchPlatformCover(comic.title, url => fetch(apiPath(`/api/comics/${comicId}/cover`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query: comic.title,
-          sources: ["anilist", "bangumi", "mangadex", "kitsu"],
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const results = data.results || [];
-        // Find the first result with a cover URL
-        for (const r of results) {
-          if (r.coverUrl) {
-            const coverRes = await fetch(apiPath(`/api/comics/${comicId}/cover`), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ url: r.coverUrl }),
-            });
-            if (coverRes.ok) {
-              invalidateSwCache(`/api/comics/${comicId}/thumbnail`);
-              invalidateComicsCache();
-              setCoverKey(Date.now());
-              break;
-            }
-          }
-        }
+        body: JSON.stringify({ url }),
+      }));
+      if (saved) {
+        invalidateSwCache(`/api/comics/${comicId}/thumbnail`);
+        invalidateComicsCache();
+        setCoverKey(Date.now());
       }
     } catch (err) {
-      console.error("Platform cover fetch failed:", err);
+      toast.warning(err instanceof Error ? err.message : "未取得在线封面");
     } finally {
       setCoverLoading(false);
     }
-  }, [comic, comicId]);
+  }, [comic, comicId, searchPlatformCover, toast]);
 
   // AI 生成简介
   const handleAiSummary = useCallback(async () => {
@@ -1272,97 +1219,6 @@ export default function ComicDetailPage() {
               )}
             </div>
 
-            {/* Collection / 合集信息 */}
-            {comicGroups.length > 0 && comicGroups.map((group) => {
-              // 当前漫画在合集中的位置
-              const currentIdx = group.comics.findIndex(c => c.id === comicId);
-              const totalComics = group.comics.length;
-              const completedCount = group.comics.filter(c => isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus)).length;
-              const overallProgress = totalComics > 0 ? Math.round((completedCount / totalComics) * 100) : 0;
-              // 上一卷/下一卷
-              const prevComic = currentIdx > 0 ? group.comics[currentIdx - 1] : null;
-              const nextComic = currentIdx >= 0 && currentIdx < totalComics - 1 ? group.comics[currentIdx + 1] : null;
-              // 继续阅读的下一未读卷
-              const nextUnread = group.comics.find(c => c.id !== comicId && !isStoredReadingFinished(c.lastReadPage, c.pageCount, c.lastReadAt, c.readingStatus));
-
-              return (
-                <div key={group.id} className="surface-card rounded-xl overflow-hidden min-w-0">
-                  {/* 合集头部 */}
-                  <Link
-                    href={`/group/${group.id}${comic?.type ? `?contentType=${comic.type}` : ''}`}
-                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-card-hover"
-                  >
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent/10">
-                      <Layers className="h-5 w-5 text-accent" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <h3 className="text-sm font-semibold text-foreground truncate">{group.name}</h3>
-                      <div className="flex items-center gap-2 mt-0.5">
-                        <span className="text-xs text-muted">{totalComics} {t.comicGroup?.volumes || "卷"}</span>
-                        {currentIdx >= 0 && (
-                          <span className="text-xs text-accent font-medium">
-                            #{currentIdx + 1}
-                          </span>
-                        )}
-                        <span className="text-xs text-muted">·</span>
-                        <span className={`text-xs font-medium ${overallProgress >= 100 ? "text-emerald-400" : "text-muted"}`}>
-                          {overallProgress}%
-                        </span>
-                      </div>
-                    </div>
-                    <ArrowLeft className="h-4 w-4 text-muted rotate-180" />
-                  </Link>
-
-                  {/* 合集进度条 */}
-                  <div className="px-4 pb-3">
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/15">
-                      <div
-                        className={`h-full rounded-full transition-all ${overallProgress >= 100 ? "bg-emerald-400" : "bg-accent"}`}
-                        style={{ width: `${Math.min(overallProgress, 100)}%` }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* 前后卷快捷导航 */}
-                  {(prevComic || nextComic) && (
-                    <div className="flex items-center gap-2 border-t border-border/30 px-4 py-2.5">
-                      {prevComic ? (
-                        <Link
-                          href={getDetailUrl(prevComic)}
-                          className="flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-card-hover"
-                        >
-                          <ArrowLeft className="h-3 w-3 text-muted flex-shrink-0" />
-                          <span className="truncate text-muted hover:text-foreground">{prevComic.title}</span>
-                        </Link>
-                      ) : <div className="flex-1" />}
-                      {nextComic ? (
-                        <Link
-                          href={getDetailUrl(nextComic)}
-                          className="flex flex-1 items-center justify-end gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-card-hover"
-                        >
-                          <span className="truncate text-muted hover:text-foreground text-right">{nextComic.title}</span>
-                          <ArrowLeft className="h-3 w-3 text-muted rotate-180 flex-shrink-0" />
-                        </Link>
-                      ) : <div className="flex-1" />}
-                    </div>
-                  )}
-
-                  {/* 连续阅读提示 */}
-                  {nextUnread && nextUnread.id !== (nextComic?.id) && (
-                    <div className="border-t border-border/30 px-4 py-2.5">
-                      <Link
-                        href={getReaderUrl(nextUnread)}
-                        className="flex items-center gap-2 text-xs text-accent transition-colors hover:text-accent-hover"
-                      >
-                        <Play className="h-3 w-3" />
-                        <span className="truncate">{t.comicGroup?.continueReading || "继续阅读"}: {nextUnread.title}</span>
-                      </Link>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
             {/* Tags — 仅管理员可编辑 */}
             {canManage && (
             <div>
@@ -1938,10 +1794,13 @@ export default function ComicDetailPage() {
               </h3>
               <MetadataSearch
                 comicId={comic.id}
+                libraryId={libraryId}
                 comicTitle={comic.title}
                 filename={comic.filename}
                 comicType={comic.type}
-                onApplied={() => {
+                onApplied={warning => {
+                  if (warning) toast.warning(warning);
+                  else toast.success("资料已更新");
                   invalidateSwCache(`/api/comics/${comic.id}/thumbnail`);
                   invalidateComicsCache();
                   setCoverKey(Date.now());

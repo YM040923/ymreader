@@ -352,6 +352,11 @@ export default function TagManagerPage() {
     setLoading(false);
   }, []);
 
+  const announceTagsChanged = useCallback(() => {
+    try { localStorage.setItem("nowen-tags-updated", String(Date.now())); } catch { /* ignore */ }
+    window.dispatchEvent(new Event("nowen-tags-updated"));
+  }, []);
+
   useEffect(() => {
     if (!authLoading) {
       loadData();
@@ -444,6 +449,7 @@ export default function TagManagerPage() {
     renamingRef.current = false;
     setEditingTag(null);
     if (result.ok) {
+      announceTagsChanged();
       showToast(t.tagManager?.rename || "重命名成功", "success");
       await loadData();
     } else {
@@ -459,6 +465,7 @@ export default function TagManagerPage() {
         setConfirmAction(null);
         const result = await apiDeleteTag(name);
         if (result.ok) {
+          announceTagsChanged();
           setSelectedTags((prev) => { const next = new Set(prev); next.delete(name); return next; });
           showToast(`${t.common?.delete || "删除"}成功`, "success");
           await loadData();
@@ -486,6 +493,7 @@ export default function TagManagerPage() {
         }
         setBatchLoading(false);
         setSelectedTags(new Set());
+        if (successCount > 0) announceTagsChanged();
         if (failCount > 0) {
           showToast(`${t.tagManager?.batchDeletePartial || "删除完成"}：${successCount} ${t.tagManager?.success || "成功"}, ${failCount} ${t.tagManager?.failed || "失败"}`, "error");
         } else {
@@ -514,6 +522,7 @@ export default function TagManagerPage() {
     if (!mergeTarget.trim() || selectedTags.size < 2) return;
     const result = await apiMergeTags(Array.from(selectedTags), mergeTarget.trim());
     if (result.ok) {
+      announceTagsChanged();
       setSelectedTags(new Set());
       setShowMerge(false);
       setMergeTarget("");
@@ -568,6 +577,7 @@ export default function TagManagerPage() {
     if (!newTagName.trim()) return;
     const result = await apiCreateTag(newTagName.trim());
     if (result.ok) {
+      announceTagsChanged();
       showToast(t.tagManager?.createSuccess || "标签已创建", "success");
       setNewTagName("");
       setShowNewTagInput(false);

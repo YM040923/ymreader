@@ -5,6 +5,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
 func TestRootCatalogIsNavigationFeedWithOpenSearch(t *testing.T) {
@@ -15,7 +17,8 @@ func TestRootCatalogIsNavigationFeedWithOpenSearch(t *testing.T) {
 		`type="` + OPDSNavigationMIME + `"`,
 		`href="http://example.test/api/opds/search.xml"`,
 		`type="` + OpenSearchMIME + `"`,
-		`href="http://example.test/api/opds/all"`,
+		`href="http://example.test/api/opds/all" type="` + OPDSNavigationMIME + `"`,
+		`href="http://example.test/api/opds/works" type="` + OPDSNavigationMIME + `"`,
 		`href="http://example.test/api/opds/series" type="` + OPDSNavigationMIME + `"`,
 		`href="http://example.test/api/opds/recent"`,
 		`href="http://example.test/api/opds/favorites"`,
@@ -26,18 +29,100 @@ func TestRootCatalogIsNavigationFeedWithOpenSearch(t *testing.T) {
 	}
 }
 
-func TestOpenSearchDescriptionUsesAcquisitionFeedTemplate(t *testing.T) {
+func TestWorkNavigationFeedUsesCanonicalWorkUnitFeedLinks(t *testing.T) {
+	feed := GenerateWorkNavigationFeed(
+		"http://example.test",
+		"Works",
+		"http://example.test/api/opds/works",
+		[]OPDSWork{{
+			Work: Work{
+				ID:          "work-1",
+				Title:       "Work One",
+				Author:      "Author One",
+				Description: "Description One",
+				Language:    "zh-CN",
+				Publisher:   "Publisher One",
+				Genre:       "Action",
+				Tags:        []store.ComicTagInfo{{Name: "Complete"}},
+				Categories:  []store.ComicCategoryInfo{{Name: "Chinese Comics", Slug: "chinese-comics"}},
+				ItemCount:   2,
+			},
+			CoverHref: "/api/opds/work-cover/work-1",
+			AddedAt:   "2025-01-02T03:04:05Z",
+			UpdatedAt: "2025-02-03T04:05:06Z",
+		}},
+		OPDSPagination{
+			SelfHref:     "/api/opds/works?page=1&pageSize=100",
+			FirstHref:    "/api/opds/works?page=1&pageSize=100",
+			LastHref:     "/api/opds/works?page=1&pageSize=100",
+			TotalResults: 1,
+			ItemsPerPage: 100,
+			StartIndex:   1,
+		},
+	)
+	assertValidXML(t, feed)
+
+	for _, expected := range []string{
+		`xmlns:dcterms="` + dctermsNS + `"`,
+		`<id>urn:nowen:work:work-1</id>`,
+		`<summary type="text">Description One</summary>`,
+		`<updated>2025-02-03T04:05:06Z</updated>`,
+		`href="http://example.test/api/opds/work-cover/work-1"`,
+		`<name>Author One</name>`,
+		`<dcterms:language>zh-CN</dcterms:language>`,
+		`term="Complete"`,
+		`term="Chinese Comics"`,
+		`rel="subsection" href="http://example.test/api/opds/works/work-1" type="` + OPDSAcquisitionMIME + `"`,
+	} {
+		if !strings.Contains(feed, expected) {
+			t.Fatalf("work feed missing %q: %s", expected, feed)
+		}
+	}
+}
+
+func TestOpenSearchDescriptionUsesNavigationFeedTemplate(t *testing.T) {
 	description := GenerateOpenSearchDescription("https://reader.example")
 	assertValidXML(t, description)
 
 	for _, expected := range []string{
 		`xmlns="` + openSearchNS + `"`,
-		`type="` + OPDSAcquisitionMIME + `"`,
+		`type="` + OPDSNavigationMIME + `"`,
 		`template="https://reader.example/api/opds/search?q={searchTerms}"`,
 	} {
 		if !strings.Contains(description, expected) {
 			t.Fatalf("OpenSearch description missing %q: %s", expected, description)
 		}
+	}
+}
+
+func TestAcquisitionFeedSupportsUnitCoverAndPSEOnlyPublication(t *testing.T) {
+	feed := GenerateAcquisitionFeed(OPDSAcquisitionFeedOptions{
+		BaseURL: "http://example.test",
+		Title:   "Archive Work",
+		FeedID:  "urn:test:archive",
+		Comics: []OPDSComic{{
+			ID:                  "archive",
+			EntryID:             "unit-2",
+			Title:               "Chapter 2",
+			Filename:            "Archive.cbz",
+			ComicType:           "comic",
+			PageCount:           10,
+			CoverHref:           "/api/opds/unit-cover/archive?page=10",
+			SuppressAcquisition: true,
+			StreamStartPage:     10,
+			StreamPageCount:     10,
+		}},
+		Pagination: OPDSPagination{SelfHref: "/api/opds/works/work-1", TotalResults: 1, ItemsPerPage: 100},
+	})
+	assertValidXML(t, feed)
+	if !strings.Contains(feed, `href="http://example.test/api/opds/unit-cover/archive?page=10"`) {
+		t.Fatalf("custom Unit cover missing: %s", feed)
+	}
+	if strings.Contains(feed, "/api/opds/download/archive") {
+		t.Fatalf("PSE-only Unit advertised duplicate physical acquisition: %s", feed)
+	}
+	if !strings.Contains(feed, "/api/opds/stream/archive?") {
+		t.Fatalf("PSE-only Unit missing stream: %s", feed)
 	}
 }
 
@@ -140,6 +225,40 @@ func TestAcquisitionFeedOnlyAdvertisesPageStreamingForPageBasedComics(t *testing
 	}
 }
 
+func TestAcquisitionFeedKeepsFolderPublicationWithVirtualAcquisition(t *testing.T) {
+	feed := GenerateAcquisitionFeed(OPDSAcquisitionFeedOptions{
+		BaseURL: "http://example.test",
+		Title:   "Folder Work",
+		FeedID:  "urn:test:folder-work",
+		Comics: []OPDSComic{{
+			ID:              "folder-unit",
+			EntryID:         "unit-folder",
+			Title:           "Chapter 001",
+			Filename:        "Folder Work/Chapter 001/",
+			ComicType:       "comic",
+			PageCount:       12,
+			AcquisitionHref: "/api/opds/units/unit-folder/download",
+			AcquisitionType: "application/vnd.comicbook+zip",
+		}},
+		Pagination: OPDSPagination{
+			SelfHref:     "/api/opds/works/work-folder",
+			TotalResults: 1,
+			ItemsPerPage: 100,
+			StartIndex:   1,
+		},
+	})
+	assertValidXML(t, feed)
+
+	if !strings.Contains(feed, `<id>urn:nowen:unit:unit-folder</id>`) ||
+		!strings.Contains(feed, `/api/opds/stream/folder-unit?`) ||
+		!strings.Contains(feed, `/api/opds/units/unit-folder/download`) {
+		t.Fatalf("folder Unit was not retained with PSE and acquisition links: %s", feed)
+	}
+	if strings.Contains(feed, `/api/opds/download/folder-unit`) {
+		t.Fatalf("folder Unit advertised an unavailable raw-file download: %s", feed)
+	}
+}
+
 func TestSeriesNavigationFeedLinksToSeriesAndCover(t *testing.T) {
 	feed := GenerateSeriesNavigationFeed(OPDSSeriesFeedOptions{
 		BaseURL: "http://example.test",
@@ -216,6 +335,39 @@ func TestUnsupportedPublicationIsNotSerialized(t *testing.T) {
 	}
 }
 
+func TestAcquisitionFeedUsesCustomVirtualUnitLinks(t *testing.T) {
+	feed := GenerateAcquisitionFeed(OPDSAcquisitionFeedOptions{
+		BaseURL: "http://example.test",
+		Title:   "作品",
+		FeedID:  "http://example.test/api/opds/works/work-1",
+		Comics: []OPDSComic{{
+			ID:              "comic-1",
+			EntryID:         "unit-1",
+			Title:           "第001话",
+			Filename:        "source.zip",
+			ComicType:       "comic",
+			PageCount:       12,
+			AcquisitionHref: "/api/opds/units/unit-1/download",
+			AcquisitionType: "application/vnd.comicbook+zip",
+		}},
+		Pagination: OPDSPagination{
+			SelfHref: "/api/opds/works/work-1", FirstHref: "/api/opds/works/work-1",
+			LastHref: "/api/opds/works/work-1", TotalResults: 1, ItemsPerPage: 100,
+		},
+	})
+	for _, want := range []string{
+		`rel="http://opds-spec.org/acquisition" href="http://example.test/api/opds/units/unit-1/download" type="application/vnd.comicbook+zip"`,
+		`rel="http://vaemendis.net/opds-pse/stream" href="http://example.test/api/opds/stream/comic-1?page={pageNumber}&amp;width={maxWidth}"`,
+	} {
+		if !strings.Contains(feed, want) {
+			t.Fatalf("feed missing %q: %s", want, feed)
+		}
+	}
+	if strings.Contains(feed, "/api/opds/download/comic-1") {
+		t.Fatalf("custom virtual acquisition was replaced by the physical source: %s", feed)
+	}
+}
+
 func TestOPDSAcquisitionMIMEForFilename(t *testing.T) {
 	tests := map[string]string{
 		"book.cbz":  "application/vnd.comicbook+zip",
@@ -244,6 +396,34 @@ func TestOPDSDownloadPathIncludesEscapedBasename(t *testing.T) {
 	want := "/api/opds/download/comic-1/Comic%2001%20%5B%E4%B8%AD%E6%96%87%5D.cbz"
 	if got != want {
 		t.Fatalf("opdsDownloadPath() = %q, want %q", got, want)
+	}
+}
+
+func TestGenerateNavigationFeedLinksEachUnitToItsDetailFeed(t *testing.T) {
+	xml := GenerateNavigationFeed(NavigationFeedOptions{
+		BaseURL: "http://example.test",
+		Title:   "Demo Work",
+		FeedID:  "http://example.test/api/opds/works/demo",
+		Items: []OPDSNavigationItem{{
+			ID:        "unit-1",
+			Title:     "第 001 话",
+			Href:      "/api/opds/works/demo/units/unit-1",
+			CoverHref: "/api/opds/unit-cover/comic-1?page=0",
+		}},
+		Pagination: OPDSPagination{
+			SelfHref:     "/api/opds/works/demo",
+			TotalResults: 1,
+			ItemsPerPage: 100,
+		},
+	})
+	if !strings.Contains(xml, `rel="subsection"`) {
+		t.Fatalf("navigation feed missing subsection link: %s", xml)
+	}
+	if !strings.Contains(xml, `/api/opds/works/demo/units/unit-1`) {
+		t.Fatalf("navigation feed missing unit detail link: %s", xml)
+	}
+	if strings.Contains(xml, `rel="http://opds-spec.org/acquisition"`) {
+		t.Fatalf("navigation feed must not expose acquisition links directly: %s", xml)
 	}
 }
 

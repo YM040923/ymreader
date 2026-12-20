@@ -305,7 +305,14 @@ const en: Translations = {
     bookmarkLabel: "Bookmarks",
     noBookmarks: "No bookmarks yet",
     addBookmarkHint: "Tap the bookmark icon to add",
+    addBookmark: "Add Bookmark",
+    editBookmark: "Edit Bookmark",
     removeBookmark: "Remove bookmark",
+    bookmarkName: "Name",
+    bookmarkNamePlaceholder: "For example: Battle scene",
+    bookmarkNote: "Note",
+    bookmarkNotePlaceholder: "Record what matters here",
+    bookmarkProgress: "Position {n}%",
     copy: "Copy",
     highlight: "Highlight",
     note: "Note",
@@ -391,6 +398,7 @@ const en: Translations = {
   readerOptions: {
     title: "Reader Options",
     autoSaveHint: "Options auto-saved",
+    scopedHint: "Layout and filters apply to this work. Other settings sync across your account.",
     groupDisplay: "Display",
     groupAdvanced: "Advanced",
     groupBehavior: "Behavior",
@@ -471,7 +479,7 @@ const en: Translations = {
 
   // Metadata
   metadata: {
-    searchPlaceholder: "Search metadata...",
+    searchPlaceholder: "Search metadata, or paste a Tencent Comic link / ID...",
     search: "Search",
     scanArchive: "Scan archive for ComicInfo.xml",
     scanNovel: "Scan novel metadata (EPUB OPF + online)",
@@ -499,6 +507,8 @@ const en: Translations = {
       mangadex: "MangaDex",
       mangaupdates: "MangaUpdates",
       kitsu: "Kitsu",
+      tencent: "Tencent Comic",
+      bilibili: "Bilibili Manga",
       googlebooks: "Google Books",
       comicinfo: "ComicInfo (Local)",
       epub_opf: "EPUB OPF (Local)",
@@ -835,7 +845,7 @@ const en: Translations = {
   // Data Export
   dataExport: {
     title: "Export",
-    jsonFull: "JSON Full Backup",
+    jsonFull: "JSON Reading Data",
     csvComics: "CSV Comics Library",
     csvSessions: "CSV Reading Sessions",
     uploadFiles: "Upload Files",
@@ -1017,7 +1027,7 @@ const en: Translations = {
     modeStandard: "Standard",
     modeStandardDesc: "Search & match metadata from AniList, Bangumi and other online sources",
     modeAI: "AI Smart Scrape",
-    modeAIDesc: "AI content recognition → online search → AI completion, with fallback",
+    modeAIDesc: "When all sources return no results, AI can read the cover and first two pages of local comics to retry. Charges may apply. 115 comics use title search only.",
     scopeLabel: "Scrape Scope",
     scopeMissing: "Missing Only",
     scopeAll: "Re-scrape All",
@@ -1071,8 +1081,8 @@ const en: Translations = {
     detailNoMeta: "Missing metadata",
     detailSearchTitle: "Precise Scrape",
     detailSearchDesc: "Search online sources and select the best match to apply",
-    modeStandardShort: "Online source search",
-    modeAIShort: "AI recognize + search + complete",
+    modeStandardShort: "Match titles in source order",
+    modeAIShort: "AI fallback for local comics",
     aiNotConfiguredHint: "Please configure AI service in Settings first",
     aiNotConfiguredShort: "AI not configured",
     rightPanelHint: "Click a book to view details",
@@ -1261,7 +1271,7 @@ const en: Translations = {
     // Issue type display names
     pageCountZero: "Page Count Zero",
     pageCountNegative: "Page Count Negative",
-    sessionOrphan: "Orphan Session",
+    sessionOrphan: "Unfinished session",
     sessionZeroDuration: "Zero Duration Session",
     totalTimeZero: "Total Read Time Zero",
     ucsTotalTimeZero: "User State Read Time Zero",
@@ -1270,7 +1280,7 @@ const en: Translations = {
     // Settings panel
     settingsTitle: "Data QA",
     settingsDesc: "Check pageCount, read time, orphan tags/categories, and abnormal sessions.",
-    settingsHint: "To run real scans, preview fix plans, or execute safe fixes, go to the dedicated Data QA management page.",
+    settingsHint: "Review the issues and preview fixes before confirming any changes.",
     capabilitiesTitle: "Capabilities",
     capReadOnly: "Read-only scan: check pageCount, read time, orphan tags/categories, and abnormal sessions",
     capDryRun: "Dry-run preview: review fix plans without modifying data",

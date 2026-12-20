@@ -84,25 +84,19 @@ Rules:
 
 	// 如果有图片上下文（漫画当前页），使用多模态
 	if contextImage != nil {
-		// 多模态流式尚不支持，回退到非流式调用后逐字模拟
 		opts.Images = []ImageContent{*contextImage}
-		result, err := CallCloudLLM(cfg, systemPrompt, fullUserMsg, opts)
-		if err != nil {
-			return err
-		}
-		// 逐段返回（模拟流式体验）
-		chunkSize := 20 // 每次返回约 20 字符
-		for i := 0; i < len(result); i += chunkSize {
-			end := i + chunkSize
-			if end > len(result) {
-				end = len(result)
+		// Keep the existing local-first path for page images. A cloud-only
+		// reader can now use real multimodal SSE rather than slicing UTF-8.
+		if cfg.EnableLocalAI && LocalAI.IsRunning() {
+			result, err := CallCloudLLM(cfg, systemPrompt, fullUserMsg, opts)
+			if err != nil {
+				return err
 			}
-			if !callback(StreamChunk{Content: result[i:end]}) {
-				return nil
+			if callback(StreamChunk{Content: result}) {
+				callback(StreamChunk{Done: true})
 			}
+			return nil
 		}
-		callback(StreamChunk{Done: true})
-		return nil
 	}
 
 	return CallCloudLLMStream(cfg, systemPrompt, fullUserMsg, opts, callback)

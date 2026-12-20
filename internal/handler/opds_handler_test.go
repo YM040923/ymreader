@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nowen-reader/nowen-reader/internal/middleware"
 	"github.com/nowen-reader/nowen-reader/internal/model"
 	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
@@ -51,6 +52,78 @@ func TestOPDSBasicAPIKeyAuthentication(t *testing.T) {
 	}
 }
 
+func TestOPDSBasicAPIKeyCanFetchSeriesWorkCoverDirectly(t *testing.T) {
+	setupTestRouter(t)
+	if err := store.RunMigrations(); err != nil {
+		t.Fatalf("RunMigrations failed: %v", err)
+	}
+	user, token := createOPDSTestUserAndKey(t, "opds-series-cover-user", "opds-series-cover-user")
+	libraryDir := t.TempDir()
+	library := &model.Library{
+		ID: "opds-series-cover-lib", Name: "opds-series-cover-lib", Type: "comic",
+		RootPath: libraryDir, Enabled: true, DefaultAccess: "private", ScanEnabled: true,
+	}
+	if err := store.CreateLibrary(library); err != nil {
+		t.Fatalf("CreateLibrary failed: %v", err)
+	}
+	const comicID = "opds-series-cover-comic"
+	const filename = "Series Cover/Chapter 001.cbz"
+	archivePath := filepath.Join(libraryDir, filepath.FromSlash(filename))
+	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
+		t.Fatalf("create series cover directory: %v", err)
+	}
+	if err := os.WriteFile(archivePath, createImageCBZ(t), 0o600); err != nil {
+		t.Fatalf("write series cover CBZ: %v", err)
+	}
+	t.Cleanup(func() { service.InvalidateContentFileCaches(comicID, archivePath) })
+	createOPDSHandlerComic(t, comicID, filename, "comic", library.ID)
+	if _, err := store.DB().Exec(`UPDATE "Comic" SET "pageCount" = 1 WHERE "id" = ?`, comicID); err != nil {
+		t.Fatalf("update series cover comic: %v", err)
+	}
+	if err := store.SetUserLibraryAccess(user.ID, []store.LibraryAccessReq{{
+		LibraryID: library.ID, CanDownload: true,
+	}}); err != nil {
+		t.Fatalf("SetUserLibraryAccess failed: %v", err)
+	}
+
+	handler := NewOPDSHandler()
+	handler.workLoader = func(c *gin.Context) ([]opdsWorkCatalogItem, error) {
+		return []opdsWorkCatalogItem{{
+			Work: service.Work{
+				ID: "opds-series-cover-work", LibraryID: library.ID,
+				SeriesID: "opds-series-cover", CoverComicID: comicID,
+			},
+		}}, nil
+	}
+	router := gin.New()
+	opds := router.Group("/api/opds")
+	opds.Use(middleware.OPDSAuthRequired())
+	opds.GET("/work-cover/:id", handler.WorkCover)
+
+	cover := performOPDSBasicRequest(
+		router,
+		"/api/opds/work-cover/opds-series-cover-work",
+		user.Username,
+		token,
+	)
+	if cover.Code != http.StatusOK {
+		t.Fatalf("Basic-auth Work cover returned %d: %s", cover.Code, cover.Body.String())
+	}
+	if location := cover.Header().Get("Location"); location != "" {
+		t.Fatalf("OPDS Work cover redirected to %q instead of returning image bytes", location)
+	}
+	if cacheControl := cover.Header().Get("Cache-Control"); !strings.HasPrefix(cacheControl, "private,") {
+		t.Fatalf("Work cover Cache-Control = %q, want private cache", cacheControl)
+	}
+	vary := cover.Header().Get("Vary")
+	if !strings.Contains(vary, "Authorization") || !strings.Contains(vary, "Cookie") {
+		t.Fatalf("Work cover Vary = %q, want Authorization and Cookie", vary)
+	}
+	if contentType := cover.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "image/") {
+		t.Fatalf("Work cover Content-Type = %q, want image", contentType)
+	}
+}
+
 func TestOPDSFeedRequiresDownloadAccessAndExcludesNovelLibraries(t *testing.T) {
 	router := setupTestRouter(t)
 	if err := store.RunMigrations(); err != nil {
@@ -79,35 +152,42 @@ func TestOPDSFeedRequiresDownloadAccessAndExcludesNovelLibraries(t *testing.T) {
 		t.Fatalf("SetUserLibraryAccess failed: %v", err)
 	}
 
-	response := performOPDSBasicRequest(router, "/api/opds/all?page=1&pageSize=10", user.Username, token)
+	response := performOPDSBasicRequest(router, "/api/opds/recent?page=1&pageSize=10", user.Username, token)
 	if response.Code != http.StatusOK {
-		t.Fatalf("OPDS all returned %d: %s", response.Code, response.Body.String())
+		t.Fatalf("OPDS recent returned %d: %s", response.Code, response.Body.String())
 	}
-	if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, service.OPDSAcquisitionMIME) {
-		t.Fatalf("acquisition Content-Type = %q, want %q", contentType, service.OPDSAcquisitionMIME)
+	if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, service.OPDSNavigationMIME) {
+		t.Fatalf("recent Content-Type = %q, want Work navigation %q", contentType, service.OPDSNavigationMIME)
 	}
 	if cacheControl := response.Header().Get("Cache-Control"); cacheControl != "private, no-store" {
-		t.Fatalf("acquisition Cache-Control = %q, want private, no-store", cacheControl)
+		t.Fatalf("recent Cache-Control = %q, want private, no-store", cacheControl)
 	}
 	body := response.Body.String()
-	for _, expected := range []string{"opds-download-comic", "opds-download-ebook"} {
-		if !strings.Contains(body, expected) {
-			t.Fatalf("downloadable comic-library publication %q missing from feed: %s", expected, body)
-		}
+	if strings.Count(body, "<entry>") != 1 || !strings.Contains(body, "/api/opds/works/") {
+		t.Fatalf("recent did not return one downloadable comic Work: %s", body)
 	}
-	for _, forbidden := range []string{"opds-view-comic", "opds-novel"} {
+	for _, forbidden := range []string{"opds-view-comic", "opds-novel", "opds-download-ebook"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("forbidden publication %q leaked into feed: %s", forbidden, body)
 		}
 	}
-	if !strings.Contains(body, `<opensearch:totalResults>2</opensearch:totalResults>`) {
+	if !strings.Contains(body, `<opensearch:totalResults>1</opensearch:totalResults>`) {
 		t.Fatalf("feed total does not reflect permission and type filters: %s", body)
 	}
-	if !strings.Contains(body, `/api/opds/stream/opds-download-comic?`) {
-		t.Fatalf("comic is missing OPDS-PSE link: %s", body)
+
+	works, err := loadOPDSWorksFromResponseFixture(user.ID, "opds-download-lib")
+	if err != nil || len(works) != 1 {
+		t.Fatalf("build recent Work fixture: %v, count=%d", err, len(works))
 	}
-	if strings.Contains(body, `/api/opds/stream/opds-download-ebook?`) {
-		t.Fatalf("text novel advertised OPDS-PSE: %s", body)
+	detail := performOPDSBasicRequest(router, "/api/opds/works/"+works[0].ID, user.Username, token)
+	if detail.Code != http.StatusOK {
+		t.Fatalf("recent Work detail returned %d: %s", detail.Code, detail.Body.String())
+	}
+	if contentType := detail.Header().Get("Content-Type"); !strings.HasPrefix(contentType, service.OPDSAcquisitionMIME) {
+		t.Fatalf("Work detail Content-Type = %q, want acquisition", contentType)
+	}
+	if !strings.Contains(detail.Body.String(), `/api/opds/stream/opds-download-comic?`) {
+		t.Fatalf("comic Unit is missing OPDS-PSE link: %s", detail.Body.String())
 	}
 
 	novelDownload := performOPDSBasicRequest(router, "/api/opds/download/opds-novel", user.Username, token)
@@ -139,9 +219,13 @@ func TestOPDSPSEStreamsJPEGWithDownloadPermission(t *testing.T) {
 	}
 
 	filename := "PSE Comic.cbz"
-	if err := os.WriteFile(filepath.Join(libraryDir, filename), createImageCBZ(t), 0o600); err != nil {
+	archivePath := filepath.Join(libraryDir, filename)
+	if err := os.WriteFile(archivePath, createImageCBZ(t), 0o600); err != nil {
 		t.Fatalf("write PSE CBZ failed: %v", err)
 	}
+	t.Cleanup(func() {
+		service.InvalidateContentFileCaches("opds-pse-comic", archivePath)
+	})
 	createOPDSHandlerComic(t, "opds-pse-comic", filename, "comic", library.ID)
 	readAt := time.Now().UTC().Truncate(time.Second)
 	if _, err := store.DB().Exec(`
@@ -162,9 +246,20 @@ func TestOPDSPSEStreamsJPEGWithDownloadPermission(t *testing.T) {
 		t.Fatalf("set PSE view access failed: %v", err)
 	}
 
-	feed := performOPDSBasicRequest(router, "/api/opds/all", user.Username, token)
+	feed := performOPDSBasicRequest(router, "/api/opds/recent", user.Username, token)
 	if feed.Code != http.StatusOK {
 		t.Fatalf("PSE feed returned %d: %s", feed.Code, feed.Body.String())
+	}
+	if contentType := feed.Header().Get("Content-Type"); !strings.HasPrefix(contentType, service.OPDSNavigationMIME) {
+		t.Fatalf("PSE recent Content-Type = %q, want Work navigation", contentType)
+	}
+	works, err := loadOPDSWorksFromResponseFixture(user.ID, library.ID)
+	if err != nil || len(works) != 1 {
+		t.Fatalf("build PSE Work fixture: %v, count=%d", err, len(works))
+	}
+	feed = performOPDSBasicRequest(router, "/api/opds/works/"+works[0].ID, user.Username, token)
+	if feed.Code != http.StatusOK {
+		t.Fatalf("PSE Work detail returned %d: %s", feed.Code, feed.Body.String())
 	}
 	for _, expected := range []string{
 		`xmlns:pse="http://vaemendis.net/opds-pse/ns"`,
@@ -326,10 +421,10 @@ func TestOPDSSeriesFeedsAreDownloadScopedAndFlattenSections(t *testing.T) {
 	user, token := createOPDSTestUserAndKey(t, "opds-series-user", "opds-series-user")
 	createOPDSHandlerLibrary(t, "opds-series-download", "comic", true)
 	createOPDSHandlerLibrary(t, "opds-series-view", "comic", true)
-	createOPDSHandlerComic(t, "opds-series-v1", "Work/Work 01.cbz", "comic", "opds-series-download")
-	createOPDSHandlerComic(t, "opds-series-v2", "Work/Season 1/Work 02.pdf", "comic", "opds-series-download")
-	createOPDSHandlerComic(t, "opds-view-v1", "Private/Private 01.cbz", "comic", "opds-series-view")
-	createOPDSHandlerComic(t, "opds-view-v2", "Private/Private 02.cbz", "comic", "opds-series-view")
+	createOPDSHandlerComic(t, "opds-series-v1", "Work/Chapter 01.cbz", "comic", "opds-series-download")
+	createOPDSHandlerComic(t, "opds-series-v2", "Work/Chapter 02.pdf", "comic", "opds-series-download")
+	createOPDSHandlerComic(t, "opds-view-v1", "Private/Chapter 01.cbz", "comic", "opds-series-view")
+	createOPDSHandlerComic(t, "opds-view-v2", "Private/Chapter 02.cbz", "comic", "opds-series-view")
 
 	if err := store.SetUserLibraryAccess(user.ID, []store.LibraryAccessReq{
 		{LibraryID: "opds-series-download", CanDownload: true},
@@ -359,8 +454,10 @@ func TestOPDSSeriesFeedsAreDownloadScopedAndFlattenSections(t *testing.T) {
 	if contentType := list.Header().Get("Content-Type"); !strings.HasPrefix(contentType, service.OPDSNavigationMIME) {
 		t.Fatalf("series Content-Type = %q, want navigation feed", contentType)
 	}
-	if !strings.Contains(list.Body.String(), "opds-series-visible") || strings.Contains(list.Body.String(), "opds-series-private") {
-		t.Fatalf("series list did not enforce download access: %s", list.Body.String())
+	if strings.Count(list.Body.String(), "<entry>") != 1 ||
+		!strings.Contains(list.Body.String(), "<title>Work</title>") ||
+		strings.Contains(list.Body.String(), "<title>Private</title>") {
+		t.Fatalf("series compatibility catalog did not expose one download-scoped Work: %s", list.Body.String())
 	}
 
 	detail := performOPDSBasicRequest(router, "/api/opds/series/opds-series-visible", user.Username, token)
@@ -378,8 +475,8 @@ func TestOPDSSeriesFeedsAreDownloadScopedAndFlattenSections(t *testing.T) {
 	}
 
 	all := performOPDSBasicRequest(router, "/api/opds/all", user.Username, token)
-	if !strings.Contains(all.Body.String(), `rel="collection" href="http://example.com/api/opds/series/opds-series-visible"`) {
-		t.Fatalf("flat feed entries are missing collection relation: %s", all.Body.String())
+	if strings.Count(all.Body.String(), "<entry>") != 1 || !strings.Contains(all.Body.String(), "<title>Work</title>") {
+		t.Fatalf("all and series did not expose the same unified Work catalog: %s", all.Body.String())
 	}
 	denied := performOPDSBasicRequest(router, "/api/opds/series/opds-series-private", user.Username, token)
 	if denied.Code != http.StatusNotFound {

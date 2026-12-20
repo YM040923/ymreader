@@ -17,6 +17,7 @@ export interface ApiComic {
   fileSize: number;
   addedAt: string;
   lastReadPage: number;
+  positionRatio?: number;
   lastReadAt: string | null;
   isFavorite: boolean;
   rating: number | null;
@@ -58,79 +59,4 @@ export interface ApiCategory {
   slug: string;
   icon: string;
   count: number;
-}
-
-// ============================================================
-// Comic Groups (自定义合并合集)
-// ============================================================
-
-export interface ComicGroup {
-  id: number;
-  name: string;
-  coverUrl: string;
-  sortOrder: number;
-  author: string;
-  description: string;
-  tags: string;
-  year: number | null;
-  publisher: string;
-  language: string;
-  genre: string;
-  status: string;
-  createdAt: string;
-  updatedAt: string;
-  comicCount: number;
-}
-
-export interface GroupComicItem {
-  id: string;
-  filename: string;
-  title: string;
-  pageCount: number;
-  fileSize: number;
-  lastReadPage: number;
-  totalReadTime: number;
-  coverUrl: string;
-  sortIndex: number;
-  readingStatus: string;
-  lastReadAt: string | null;
-  type?: string; // "comic" | "novel"
-}
-
-export interface GroupSeriesItem {
-  id: string;
-  title: string;
-  rootRelativePath: string;
-  coverComicId: string;
-  coverUrl: string;
-  sortIndex: number;
-  comics: GroupComicItem[];
-}
-
-export interface ComicGroupDetail {
-  id: number;
-  name: string;
-  coverUrl: string;
-  sortOrder: number;
-  author: string;
-  description: string;
-  tags: string;
-  year: number | null;
-  publisher: string;
-  language: string;
-  genre: string;
-  status: string;
-  createdAt: string;
-  updatedAt: string;
-  comicCount: number;
-  seriesList?: GroupSeriesItem[];
-  comics: GroupComicItem[];
-}
-
-export interface AutoDetectGroup {
-  name: string;
-  comicIds: string[];
-  titles: string[];
-  reason?: string;  // AI 分析理由
-  source?: "local" | "ai"; // 检测来源
 }

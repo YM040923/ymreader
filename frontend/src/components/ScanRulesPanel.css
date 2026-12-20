@@ -1,0 +1,132 @@
+.ym-scan-rules {
+  container: scan-rules / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.15rem;
+  color: var(--theme-foreground);
+  font: 500 1rem/1.55 "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.ym-scan-rules :where(.sr-card, .sr-grouping, .sr-exclusions > section) {
+  padding: clamp(1rem, 3cqi, 1.45rem);
+  min-width: 0;
+  border-radius: 1.15rem;
+  background: var(--theme-card);
+  box-shadow: 0 4px 20px rgb(40 26 12 / 6%), 0 1px 3px rgb(40 26 12 / 5%);
+}
+.ym-scan-rules :where(.sr-card, .sr-card fieldset, .sr-divider, .sr-options, .sr-result, .sr-field, .sr-grid) {
+  display: grid;
+  min-width: 0;
+  gap: .95rem;
+  align-items: start;
+}
+.ym-scan-rules .sr-card fieldset { border: 0; margin: 0; padding: 0; }
+.ym-scan-rules :where(.sr-card, .sr-grouping) :where(h3, h4, strong) {
+  font-weight: 650;
+  color: var(--theme-foreground);
+}
+.ym-scan-rules :where(.sr-grouping, .sr-actions, .sr-progress, .sr-counts, .sr-switch, h3, .sr-grouping a, .sr-card button) {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+}
+.ym-scan-rules :where(.sr-grouping, .sr-actions, .sr-progress, .sr-counts) { flex-wrap: wrap; gap: .75rem; }
+.ym-scan-rules .sr-grouping {
+  justify-content: space-between;
+  gap: 1rem 1.5rem;
+  background: color-mix(in srgb, var(--color-accent) 6%, var(--theme-card));
+}
+.ym-scan-rules .sr-grouping > div { flex: 1 1 22rem; }
+.ym-scan-rules .sr-grouping p { margin-top: .35rem; }
+.ym-scan-rules .sr-grouping a, .ym-scan-rules .sr-card button.sr-link {
+  color: var(--color-accent);
+  font-weight: 650;
+  min-height: 2.65rem;
+  border: 0;
+  padding-inline: .25rem;
+}
+.ym-scan-rules .sr-grouping a:hover { text-decoration: underline; }
+.ym-scan-rules :where(.sr-card, .sr-grouping) svg { width: 1.12rem; height: 1.12rem; flex: none; }
+.ym-scan-rules h3 svg, .ym-scan-rules .sr-counts b { color: var(--color-accent); }
+.ym-scan-rules :is(.sr-card, .sr-grouping) h3, .ym-scan-rules .sr-exclusions > section > div:first-child h3 { font-size: 1.1rem; }
+.ym-scan-rules :is(.sr-card, .sr-grouping) :is(p, small), .ym-scan-rules .sr-exclusions > section > :is(p, label) {
+  color: var(--theme-muted);
+  font-size: .93rem;
+  line-height: 1.6;
+}
+.ym-scan-rules :is(.sr-card, .sr-grouping) small { display: block; }
+.ym-scan-rules :where(.sr-card button, .sr-field select, .sr-field input) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 2.75rem;
+  padding: .5rem .85rem;
+  background-color: var(--theme-card);
+  border: 1px solid var(--theme-border);
+  color: var(--theme-foreground);
+  border-radius: .78rem;
+  font: inherit;
+}
+.ym-scan-rules .sr-card button { justify-content: center; cursor: pointer; font-weight: 600; font-size: .95rem; }
+.ym-scan-rules .sr-card button:not(:disabled):hover { background: var(--theme-card-hover); }
+.ym-scan-rules .sr-card button:disabled, .ym-scan-rules .sr-card :is(input, select):disabled { cursor: not-allowed; opacity: .55; }
+.ym-scan-rules :where(button, input, select, a, summary):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
+.ym-scan-rules .sr-card button.sr-primary, .ym-scan-rules .sr-exclusions button.bg-accent {
+  border-color: transparent;
+  color: var(--ym-on-action);
+  background: var(--ym-action);
+}
+.ym-scan-rules .sr-card button.sr-primary:not(:disabled):hover, .ym-scan-rules .sr-exclusions button.bg-accent:not(:disabled):hover {
+  color: var(--ym-on-action);
+  background: var(--ym-action-hover);
+}
+.ym-scan-rules .sr-exclusions > section { border: none; }
+.ym-scan-rules .sr-exclusions > section > div > button { min-height: 2.6rem; font-size: .93rem; border-radius: .75rem; }
+.ym-scan-rules .sr-divider { padding-top: .85rem; }
+.ym-scan-rules .sr-options, .ym-scan-rules .sr-result {
+  padding: 1rem;
+  background: color-mix(in srgb, var(--color-accent) 5%, var(--theme-card));
+  border-radius: .9rem;
+}
+.ym-scan-rules .sr-switch { cursor: pointer; justify-content: space-between; gap: 1rem; min-height: 2.75rem; }
+.ym-scan-rules .sr-switch small { margin-top: .18rem; }
+.ym-scan-rules .sr-switch input {
+  appearance: none;
+  cursor: pointer;
+  flex: none;
+  width: 2.9rem;
+  height: 1.65rem;
+  border-radius: 1rem;
+  padding: .22rem;
+  background: var(--theme-border);
+}
+.ym-scan-rules .sr-switch input::before {
+  content: "";
+  display: block;
+  width: 1.21rem;
+  height: 1.21rem;
+  border-radius: 50%;
+  background: var(--theme-card);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 18%);
+}
+.ym-scan-rules .sr-switch input:checked { background: var(--ym-action); }
+.ym-scan-rules .sr-switch input:checked::before { transform: translateX(1.25rem); background: var(--ym-on-action); }
+.ym-scan-rules .sr-field { gap: .35rem; }
+.ym-scan-rules .sr-field :where(input, select) { width: 100%; }
+.ym-scan-rules .sr-field:has(select) { grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr); align-items: center; }
+.ym-scan-rules .sr-grid { grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); }
+.ym-scan-rules details.sr-divider { display: block; }
+.ym-scan-rules details.sr-divider > * + * { margin-top: .85rem; }
+.ym-scan-rules summary { font-weight: 600; cursor: pointer; padding-block: .4rem; }
+.ym-scan-rules .sr-card .sr-feedback { font-weight: 600; color: var(--color-accent); }
+.ym-scan-rules .sr-card :is([role="alert"], .sr-warning, .sr-danger) { color: var(--color-danger); }
+.ym-scan-rules .sr-counts { gap: .6rem 1.25rem; }
+.ym-scan-rules .sr-list { max-height: 20rem; overflow-y: auto; }
+.ym-scan-rules .sr-list > div { display: grid; gap: .25rem; padding: .7rem 0; border-bottom: 1px solid var(--theme-border); }
+.ym-scan-rules .sr-list code { font-size: .9rem; white-space: pre-wrap; }
+.ym-scan-rules .sr-progress progress { width: 100%; height: .6rem; accent-color: var(--ym-action); }
+@container scan-rules (max-width: 34rem) {
+  .ym-scan-rules .sr-field:has(select) { grid-template-columns: minmax(0, 1fr); }
+  .ym-scan-rules .sr-actions > button { flex: 1 1 auto; }
+  .ym-scan-rules .sr-options { padding: .8rem; }
+}

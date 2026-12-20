@@ -140,13 +140,13 @@ export default function UploadDialog({
 
   // Upload can target any manageable library; the selected library type controls file validation.
   const uploadableLibs = useMemo(
-    () => libraries.filter((lib) => lib.enabled && lib.canManage),
+    () => libraries.filter((lib) => lib.enabled && lib.canManage && !lib.id.startsWith("d115_")),
     [libraries]
   );
 
   const selectedLibrary = useMemo(
-    () => libraries.find((lib) => lib.id === selectedLibraryId),
-    [libraries, selectedLibraryId]
+    () => uploadableLibs.find((lib) => lib.id === selectedLibraryId),
+    [uploadableLibs, selectedLibraryId]
   );
   const effectiveLibraryType: LibraryType = selectedLibrary?.type ?? contentType;
   const uploadCategory: "comic" | "novel" =
@@ -230,7 +230,7 @@ export default function UploadDialog({
   // Upload all
   const handleUploadAll = useCallback(async () => {
     const pending = queue.filter((item) => item.status === "waiting");
-    if (pending.length === 0) return;
+    if (!selectedLibrary || pending.length === 0) return;
 
     const uploadable = pending.filter((item) => !getInvalidFileMessage(item.file, effectiveLibraryType));
     const blocked = pending.filter((item) => getInvalidFileMessage(item.file, effectiveLibraryType));
@@ -301,7 +301,7 @@ export default function UploadDialog({
     } finally {
       setUploading(false);
     }
-  }, [queue, selectedLibraryId, uploadCategory, effectiveLibraryType, onUploaded]);
+  }, [queue, selectedLibrary, selectedLibraryId, uploadCategory, effectiveLibraryType, onUploaded]);
 
   // Clear completed
   const clearCompleted = useCallback(() => {
@@ -495,7 +495,7 @@ export default function UploadDialog({
           </button>
           <button
             onClick={handleUploadAll}
-            disabled={uploading || pendingCount === 0 || !selectedLibraryId}
+            disabled={uploading || pendingCount === 0 || !selectedLibrary}
             className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
           >
             {uploading ? (

@@ -110,6 +110,9 @@ func NewLibraryOwnershipWithRootOwners(libraries []model.Library, rootOwners map
 }
 
 func libraryRootPaths(lib model.Library) []string {
+	if !store.IsLocalLibrary(lib) {
+		return nil
+	}
 	paths := lib.RootPaths
 	if len(paths) == 0 {
 		paths = []string{lib.RootPath}
@@ -265,7 +268,7 @@ func ValidateLibraryRootUniqueness(libraryID string, paths []string) ([]LibraryR
 
 func canonicalPath(path string) string {
 	path = strings.TrimSpace(path)
-	if path == "" {
+	if path == "" || store.IsDrive115Root(path) {
 		return ""
 	}
 	cleaned := filepath.Clean(path)

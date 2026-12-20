@@ -8,7 +8,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nowen-reader/nowen-reader/internal/middleware"
-	"github.com/nowen-reader/nowen-reader/internal/service"
 	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
@@ -57,12 +56,15 @@ func (h *CatalogHandler) ListItems(c *gin.Context) {
 	}
 	filterLibraryIDs := user.Role != "admin" || strings.TrimSpace(c.Query("libraryIds")) != ""
 
-	if contentType == "comic" && !(filterLibraryIDs && len(libraryIDs) == 0) {
-		if err := service.EnsureComicSeriesFresh(); err != nil {
-			log.Printf("[catalog] refresh before item list failed: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to refresh comic series"})
+	if contentType == "comic" {
+		result, err := h.listWorkCatalogItems(c, page, pageSize)
+		if err != nil {
+			log.Printf("[catalog] list Work items failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list catalog items"})
 			return
 		}
+		c.JSON(http.StatusOK, result)
+		return
 	}
 
 	result, err := store.GetCatalogItems(store.CatalogItemQueryOptions{
@@ -80,4 +82,33 @@ func (h *CatalogHandler) ListItems(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func (h *CatalogHandler) listWorkCatalogItems(
+	c *gin.Context,
+	page, pageSize int,
+) (*store.CatalogItemResult, error) {
+	works, total, err := NewWorkHandler().listPage(c, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]store.CatalogItem, 0, len(works))
+	for _, work := range works {
+		items = append(items, store.CatalogItem{
+			ID:        work.ID,
+			Kind:      store.CatalogItemComic,
+			Title:     work.Title,
+			CoverURL:  work.CoverURL,
+			ItemCount: work.ItemCount,
+			LibraryID: work.LibraryID,
+		})
+	}
+	totalPages := 1
+	if total > 0 {
+		totalPages = 1 + (total-1)/pageSize
+	}
+	return &store.CatalogItemResult{
+		Items: items, Page: page, PageSize: pageSize,
+		Total: total, TotalPages: totalPages,
+	}, nil
 }

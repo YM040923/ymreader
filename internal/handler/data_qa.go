@@ -32,7 +32,8 @@ func (h *DataQAHandler) GetIssues(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Scan failed: " + err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"issues": issues})
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{"issues": issues, "summary": service.BuildSummary(issues)})
 }
 
 // FixPreview returns a dry-run fix preview without modifying any data.
@@ -44,6 +45,11 @@ func (h *DataQAHandler) FixPreview(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
+		return
+	}
+
+	if !body.FixAll && len(body.IssueTypes) == 0 && len(body.IssueIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Select issues or explicitly request fixAll"})
 		return
 	}
 
@@ -73,6 +79,11 @@ func (h *DataQAHandler) Fix(c *gin.Context) {
 		return
 	}
 
+	if !body.FixAll && len(body.IssueTypes) == 0 && len(body.IssueIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Select issues or explicitly request fixAll"})
+		return
+	}
+
 	result, err := service.ExecuteFix(body.IssueTypes, body.IssueIDs, body.FixAll)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Fix execution failed: " + err.Error()})
@@ -81,7 +92,7 @@ func (h *DataQAHandler) Fix(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-// PageCountRescan returns comics needing page count rescan.
+// PageCountRescan synchronously counts a bounded batch of local CBZ/ZIP files.
 func (h *DataQAHandler) PageCountRescan(c *gin.Context) {
 	var body struct {
 		Confirm         bool `json:"confirm"`

@@ -4,28 +4,16 @@ import Image from "next/image";
 import Link from "next/link";
 import { memo, useState } from "react";
 import { Comic } from "@/types/comic";
-import { BookOpen, Heart, Star, Info, GripVertical, Globe } from "lucide-react";
+import { BookOpen, Heart, Star, Info, GripVertical, Globe, Check, Loader2 } from "lucide-react";
 import NSFWCoverGuard from "@/components/NSFWCoverGuard";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
 import { isNSFW } from "@/lib/nsfw";
 import { useTranslation } from "@/lib/i18n";
 import type { ApiComicTag } from "@/hooks/useComicTypes";
+import "./shelf-work-card.css";
 
-// Check if file is a novel type: prioritize DB type field, fallback to filename extension
-function isNovelFile(filename?: string): boolean {
-  if (!filename) return false;
-  const ext = filename.toLowerCase();
-  return ext.endsWith(".txt") || ext.endsWith(".epub") || ext.endsWith(".mobi") || ext.endsWith(".azw3") || ext.endsWith(".html") || ext.endsWith(".htm");
-}
-
-function getReaderUrl(comic: Comic): string {
-  // 优先使用数据库中的 type 字段判断（支持 mobi 漫画等特殊情况）
-  if (comic.type === "comic") return `/reader/${comic.id}`;
-  if (comic.type === "novel") return `/novel/${comic.id}`;
-  // fallback: 按文件后缀判断
-  return isNovelFile(comic.filename)
-    ? `/novel/${comic.id}`
-    : `/reader/${comic.id}`;
+function getDetailUrl(comic: Comic): string {
+  return comic.detailHref || `/comic/${comic.id}`;
 }
 
 const tagStyleMap: Record<string, string> = {
@@ -61,11 +49,15 @@ function getTagStyle(tag: string | ApiComicTag): { className?: string; style?: R
   return { className: cls };
 }
 
+export type ShelfView = "grid" | "flat" | "list";
+
 interface ComicCardProps {
   comic: Comic;
+  fileBadge?: string;
+  shelf?: { cloud?: boolean; unitCount: number; unitLabel: string; formats: string[]; onFavorite: (id: string) => Promise<void> };
   onClick?: (comic: Comic) => void;
   isReal?: boolean;
-  viewMode?: "grid" | "list";
+  viewMode?: ShelfView;
   batchMode?: boolean;
   isSelected?: boolean;
   onSelect?: (id: string) => void;
@@ -96,6 +88,10 @@ interface ComicCardProps {
   showProgress?: boolean;
   /** Hide metadata (tags, badges) */
   hideMeta?: boolean;
+  /** 是否显示标签 chips（封面墙可关闭，保证卡片等高） */
+  showTags?: boolean;
+  /** 强制统一 5/7 封面比例，忽略每本作品的封面比例 */
+  uniformAspect?: boolean;
 }
 
 /** 渲染标签chip */
@@ -115,6 +111,8 @@ function TagChip({ tag, tagObj }: { tag: string; tagObj?: ApiComicTag }) {
 
 const ComicCard = memo(function ComicCard({
   comic,
+  fileBadge,
+  shelf,
   onClick,
   isReal,
   viewMode = "grid",
@@ -132,6 +130,8 @@ const ComicCard = memo(function ComicCard({
   animationIndex,
   isRemoving,
   posterAspect,
+  showTags = true,
+  uniformAspect = false,
   compact = false,
   titleMaxLines = 2,
   showRating = false,
@@ -149,11 +149,13 @@ const ComicCard = memo(function ComicCard({
   const t = useTranslation();
   const { enabled: privacyEnabled, blurNSFW } = usePrivacyMode();
   const [coverLoaded, setCoverLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   // Detect landscape cover: aspect ratio > 1.3 means wide cover
   const isLandscape = (comic.coverAspectRatio ?? 0) > 1.3;
-  const coverAspectClass = `aspect-[${posterAspect || "5/7"}]`;
-  const coverObjectFit = "object-cover"; // Use cover to fill container properly
+  const coverAspectClass = posterAspect ? "" : "aspect-[5/7]";
+  const dynamicAspect = posterAspect || (uniformAspect ? undefined : (comic.coverAspectRatio && comic.coverAspectRatio > 0 ? String(comic.coverAspectRatio) : undefined));
+  const coverObjectFit = "object-cover"; // 封面一律填满，避免两侧留白
 
   const handleClick = (e: React.MouseEvent) => {
     if (batchMode) {
@@ -171,6 +173,112 @@ const ComicCard = memo(function ComicCard({
     e.stopPropagation();
     onContextMenu(e, comic);
   };
+
+  if (shelf) {
+    const list = viewMode === "list";
+    const flat = viewMode === "flat";
+    const author = flat ? comic.author?.trim() : undefined;
+    const finished = comic.readingStatus === "finished";
+    const rawProgress = Number.isFinite(comic.progress) ? comic.progress ?? 0 : 0;
+    const progress = finished ? 100 : Math.min(99, Math.max(0, Math.round(rawProgress)));
+    const started = finished || !!comic.lastReadAt || comic.readingStatus === "reading" || rawProgress > 0;
+    const progressLabel = finished ? t.home.statusFinished : started ? `${progress}%` : t.dashboard.unread;
+    const meter = list && (
+      <div className={`shelf-work-meter ${started ? "" : "is-unread"}`} role="progressbar"
+        aria-label={t.comicDetail.readProgress} aria-valuenow={progress} aria-valuetext={progressLabel} title={progressLabel}>
+        <span className="shelf-work-rail"><span style={{ width: `${progress}%` }} /></span>
+        <span>{progressLabel}</span>
+      </div>
+    );
+
+    const unit = shelf.unitCount === 1 && shelf.unitLabel === "chapters" ? "chapter" : shelf.unitLabel;
+    const quantity = shelf.unitCount > 0 && (
+      <span className="shelf-work-quantity"><BookOpen aria-hidden="true" /><span><b>{shelf.unitCount}</b> {unit}</span></span>
+    );
+    const external = (comic.externalRating ?? 0) > 0;
+    const rating = external ? comic.externalRating : comic.rating;
+    const score = rating && rating > 0 ? (
+      <span className="shelf-work-score" title={external ? comic.externalRatingSource : t.comicDetail.rating}>
+        <Star fill="currentColor" aria-hidden="true" /><span className="sr-only">{t.comicDetail.rating} </span>{rating}
+      </span>
+    ) : null;
+    const tags = list && showTags ? comic.tags?.filter(tag => tag?.trim()).slice(0, 2) : undefined;
+    const description = list && comic.description?.trim();
+    const detail = getDetailUrl(comic);
+    const detailLabel = `${t.comicCard.detail} ${comic.title}`;
+    const title = (
+      <h3 className="shelf-work-title" title={comic.title}>
+        {batchMode ? <span>{comic.title}</span> : <Link href={detail} aria-label={detailLabel}>{comic.title}</Link>}
+      </h3>
+    );
+    const favoriteLabel = comic.isFavorite ? t.batch.unfavorite : t.batch.favorite;
+    const action = batchMode ? (
+      <button type="button" className="shelf-work-select" aria-pressed={!!isSelected} aria-label={comic.title} onClick={handleClick}>
+        <span>{isSelected && <Check size={16} />}</span>
+      </button>
+    ) : list && (
+      <button type="button" className="shelf-work-favorite" title={favoriteLabel} aria-label={`${favoriteLabel} ${comic.title}`}
+        disabled={saving} aria-pressed={!!comic.isFavorite}
+        onClick={async () => { setSaving(true); try { await shelf.onFavorite(comic.id); } finally { setSaving(false); } }}>
+        <span>{saving ? <Loader2 className="animate-spin" /> : <Heart fill={comic.isFavorite ? "currentColor" : "none"} />}</span>
+      </button>
+    );
+    const cover = (
+      <NSFWCoverGuard src={comic.coverUrl} alt={comic.title} isNSFW={isNSFW(comic)} blurEnabled={privacyEnabled && blurNSFW}
+        fill unoptimized={isReal} className={`object-contain transition-opacity ${coverLoaded ? "opacity-100" : "opacity-0"}`}
+        sizes={list ? "(max-width: 550px) 128px, 174px" : "(max-width: 639px) 50vw, 300px"}
+        onLoad={() => setCoverLoaded(true)} onError={() => setCoverLoaded(true)} />
+    );
+    const volume = (
+      <div className="shelf-work-volume">
+        {viewMode === "grid" && <div className="shelf-work-binding" aria-hidden="true"><span /></div>}
+        <div className="shelf-work-leaf">
+          {batchMode ? <div className="shelf-work-cover">{cover}</div> : (
+            <Link className="shelf-work-cover" href={detail} onClick={() => onClick?.(comic)} aria-label={detailLabel}>{cover}</Link>
+          )}
+          {draggable && !batchMode && <GripVertical className="shelf-work-grip" aria-hidden="true" />}
+        </div>
+      </div>
+    );
+    return (
+      <article className={`shelf-work shelf-work--${viewMode} ${isSelected && batchMode ? "is-selected" : ""} ${isDragOver ? "drag-over-target" : ""} ${isDragging ? "drag-active" : ""} ${isRemoving ? "animate-item-remove" : ""}`}
+        draggable={draggable} onContextMenu={handleContextMenu}
+        onDragStart={e => { e.dataTransfer.effectAllowed = "move"; onDragStart?.(comic.id); }}
+        onDragOver={e => { if (draggable) { e.preventDefault(); onDragOver?.(comic.id); } }}
+        onDrop={e => { e.preventDefault(); onDragEnd?.(); }}>
+        {list ? (
+          <div className="shelf-work-row">
+            {volume}
+            <div className="shelf-work-copy">
+              <div>
+                <div className="shelf-work-heading">{title}{action}</div>
+                {(score || !!tags?.length) && (
+                  <div className="shelf-work-bits">
+                    {score}
+                    {!!tags?.length && <div className="shelf-work-tags">
+                      {tags.map((tag, index) => <span key={index} title={tag}>{tag}</span>)}
+                    </div>}
+                  </div>
+                )}
+              </div>
+              {description && <p className="shelf-work-synopsis">{description}</p>}
+              <div className="shelf-work-reading">{quantity}{meter}</div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {volume}
+            {batchMode && action}
+            <div className="shelf-work-caption">
+              {title}
+              {author && <p className="shelf-work-author" title={author}>{author}</p>}
+              {!flat && (quantity || score) && <div className="shelf-work-facts">{quantity}{score}</div>}
+            </div>
+          </>
+        )}
+      </article>
+    );
+  }
 
   if (viewMode === "list") {
     return (
@@ -225,13 +333,13 @@ const ComicCard = memo(function ComicCard({
             <div className="min-w-0 flex-1">
               <h3 className="truncate text-sm font-medium text-foreground/90">{comic.title}</h3>
               <div className="mt-1 flex items-center gap-2">
-                {comic.rating && comic.rating > 0 && (
+                {showRating && comic.rating && comic.rating > 0 && (
                   <div className="flex items-center gap-0.5">
                     <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
                     <span className="text-[10px] text-amber-400">{comic.rating}</span>
                   </div>
                 )}
-                {comic.externalRating != null && (
+                {showRating && comic.externalRating != null && (
                   <div
                     className="flex items-center gap-0.5"
                     aria-label={`External rating: ${comic.externalRating}${comic.externalRatingMax ? ` out of ${comic.externalRatingMax}` : ""} from ${comic.externalRatingSource || "unknown"}`}
@@ -255,7 +363,7 @@ const ComicCard = memo(function ComicCard({
               </div>
             )}
             <Link
-              href={getReaderUrl(comic)}
+              href={getDetailUrl(comic)}
               className="flex flex-1 min-w-0 items-center gap-3 sm:gap-4 rounded-xl bg-card/70 backdrop-blur-sm border border-white/[0.04] p-2.5 sm:p-3 transition-all duration-200 group-hover:bg-card-hover group-hover:border-white/[0.08] group-hover:shadow-lg group-hover:shadow-accent/5"
             >
               {/* Thumbnail */}
@@ -277,18 +385,19 @@ const ComicCard = memo(function ComicCard({
               {/* Info */}
               <div className="min-w-0 flex-1">
                 <h3 className="truncate text-sm font-medium text-foreground/90 group-hover:text-foreground text-balance">{comic.title}</h3>
+                {fileBadge && <p className="mt-1 truncate text-xs text-muted" title={fileBadge}>{fileBadge}</p>}
                 {/* 作者（如果有） */}
                 {comic.author && (
                   <p className="mt-0.5 truncate text-[11px] text-muted/60 sm:hidden">{comic.author}</p>
                 )}
                 <div className="mt-1 flex items-center gap-2 overflow-hidden">
-                  {comic.rating && comic.rating > 0 && (
+                  {showRating && comic.rating && comic.rating > 0 && (
                     <div className="flex-shrink-0 flex items-center gap-0.5">
                       <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
                       <span className="text-[10px] text-amber-400">{comic.rating}</span>
                     </div>
                   )}
-                  {comic.externalRating != null && (
+                  {showRating && comic.externalRating != null && (
                     <div
                       className="flex-shrink-0 flex items-center gap-0.5"
                       aria-label={`External rating: ${comic.externalRating}${comic.externalRatingMax ? ` out of ${comic.externalRatingMax}` : ""} from ${comic.externalRatingSource || "unknown"}`}
@@ -297,7 +406,7 @@ const ComicCard = memo(function ComicCard({
                       <span className="text-[10px] text-blue-400 dark:text-blue-300">{comic.externalRating}</span>
                     </div>
                   )}
-                  <div className="flex items-center gap-1 overflow-hidden">
+                  {showTags && <div className="flex items-center gap-1 overflow-hidden">
                     {(comic.tags || []).slice(0, 2).map((tag) => (
                       <span key={tag} className="flex-shrink-0">
                         <TagChip tag={tag} tagObj={tagMap.get(tag)} />
@@ -314,7 +423,7 @@ const ComicCard = memo(function ComicCard({
                         <TagChip tag={(comic.tags || [])[2]} tagObj={tagMap.get((comic.tags || [])[2])} />
                       </span>
                     )}
-                  </div>
+                  </div>}
                 </div>
               </div>
 
@@ -329,7 +438,7 @@ const ComicCard = memo(function ComicCard({
             {/* Detail link — 移动端始终显示 */}
             {isReal && (
               <Link
-                href={`/comic/${comic.id}`}
+                href={getDetailUrl(comic)}
                 className="flex-shrink-0 rounded-lg p-2 text-muted/60 sm:text-muted/40 transition-colors hover:bg-card hover:text-muted"
                 title={t.comicCard.detail}
                 onClick={(e) => e.stopPropagation()}
@@ -388,21 +497,21 @@ const ComicCard = memo(function ComicCard({
               </div>
             </div>
 
-            <div className={`relative ${coverAspectClass} w-full overflow-hidden`}>
+            <div className={`relative ${coverAspectClass} w-full overflow-hidden`} style={dynamicAspect ? { aspectRatio: dynamicAspect } : undefined}>
               <NSFWCoverGuard src={comic.coverUrl} alt={comic.title} isNSFW={isNSFW(comic)} blurEnabled={privacyEnabled && blurNSFW} fill unoptimized={isReal} className={coverObjectFit} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 20vw" />
-              {comic.progress !== undefined && comic.progress > 0 && (
+              {showProgress && comic.progress !== undefined && comic.progress > 0 && (
                 <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/40">
                   <div className="h-full bg-accent transition-all duration-300" style={{ width: `${comic.progress}%` }} />
                 </div>
               )}
             </div>
             <div className="p-3">
-              <h3 className={`mb-2 text-sm font-medium text-foreground/90 ${titleMaxLines === 1 ? "truncate" : `line-clamp-${titleMaxLines}`}`}>{comic.title}</h3>
-<div className="flex flex-wrap items-center gap-1.5">
+              <h3 className={`mb-2 min-h-[2.5rem] text-sm font-medium text-foreground/90 ${titleMaxLines === 1 ? "truncate" : `line-clamp-${titleMaxLines}`}`}>{comic.title}</h3>
+              {showTags && <div className="flex flex-wrap items-center gap-1.5">
                 {(comic.tags || []).slice(0, 3).map((tag) => (
                   <TagChip key={tag} tag={tag} tagObj={tagMap.get(tag)} />
                 ))}
-              </div>
+              </div>}
             </div>
           </div>
         </div>
@@ -416,13 +525,12 @@ const ComicCard = memo(function ComicCard({
           )}
 
           <div className={`motion-cover relative overflow-hidden rounded-xl bg-card/70 backdrop-blur-sm border border-white/[0.04] group-hover:shadow-accent/10 group-hover:border-white/[0.08] ${compact ? "shadow-sm" : ""}`}>
-            {/* Cover Image — 点击进入阅读 */}
             <Link
-              href={getReaderUrl(comic)}
+              href={getDetailUrl(comic)}
               className="block"
               onClick={() => onClick?.(comic)}
             >
-              <div className={`relative ${coverAspectClass} w-full overflow-hidden ${isLandscape ? "bg-black/5 dark:bg-white/5" : ""}`}>
+              <div className={`relative ${coverAspectClass} w-full overflow-hidden ${isLandscape ? "bg-black/5 dark:bg-white/5" : ""}`} style={dynamicAspect ? { aspectRatio: dynamicAspect } : undefined}>
                 {/* 骨架屏加载占位 */}
                 {!coverLoaded && (
                   <div className="absolute inset-0 animate-pulse bg-gradient-to-b from-muted/30 to-muted/10" />
@@ -444,13 +552,14 @@ const ComicCard = memo(function ComicCard({
 
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
 
+                {fileBadge && <span title={fileBadge} className="absolute bottom-2 left-2 max-w-[90%] truncate rounded-md bg-black/65 px-1.5 py-1 text-[10px] text-white">{fileBadge}</span>}
                 {comic.isFavorite && (
                   <div className="absolute top-2 right-2 z-10">
                     <Heart className="h-4 w-4 fill-rose-500 text-rose-500 drop-shadow-lg" />
                   </div>
                 )}
 
-                {comic.externalRating != null && (
+                {showRating && comic.externalRating != null && (
                   <div
                     className={`absolute ${comic.isFavorite ? "top-10" : "top-2"} right-2 z-10 flex items-center gap-0.5 rounded-md bg-black/60 px-1.5 py-0.5 backdrop-blur-sm`}
                     aria-label={`External rating: ${comic.externalRating}${comic.externalRatingMax ? ` out of ${comic.externalRatingMax}` : ""} from ${comic.externalRatingSource || "unknown"}`}
@@ -462,7 +571,7 @@ const ComicCard = memo(function ComicCard({
                   </div>
                 )}
 
-                {comic.rating && comic.rating > 0 && (
+                {showRating && comic.rating && comic.rating > 0 && (
                   <div className="absolute top-2 left-2 z-10 flex items-center gap-0.5 rounded-md bg-black/60 px-1.5 py-0.5 backdrop-blur-sm">
                     <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
                     <span className="text-[10px] font-medium text-amber-400">{comic.rating}</span>
@@ -476,7 +585,7 @@ const ComicCard = memo(function ComicCard({
                   </div>
                 </div>
 
-                {comic.progress !== undefined && comic.progress > 0 && (
+                {showProgress && comic.progress !== undefined && comic.progress > 0 && (
                   <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/40">
                     <div className="h-full bg-accent transition-all duration-300" style={{ width: `${comic.progress}%` }} />
                   </div>
@@ -488,21 +597,21 @@ const ComicCard = memo(function ComicCard({
             <div className="p-3">
               {isReal ? (
                 <Link
-                  href={`/comic/${comic.id}`}
-                  className="mb-2 block truncate text-sm font-medium text-foreground/90 transition-colors hover:text-accent text-balance"
+                  href={getDetailUrl(comic)}
+                  className="mb-2 block min-h-[2.5rem] truncate text-sm font-medium text-foreground/90 transition-colors hover:text-accent text-balance"
                   onClick={(e) => e.stopPropagation()}
                   title={comic.title}
                 >
                   {comic.title}
                 </Link>
               ) : (
-                <h3 className={`mb-2 text-sm font-medium text-foreground/90 text-balance ${titleMaxLines === 1 ? "truncate" : `line-clamp-${titleMaxLines}`}`}>{comic.title}</h3>
+                <h3 className={`mb-2 min-h-[2.5rem] text-sm font-medium text-foreground/90 text-balance ${titleMaxLines === 1 ? "truncate" : `line-clamp-${titleMaxLines}`}`}>{comic.title}</h3>
               )}
-              <div className="flex flex-wrap items-center gap-1.5">
+              {showTags && <div className="flex flex-wrap items-center gap-1.5">
                 {(comic.tags || []).slice(0, 3).map((tag) => (
                   <TagChip key={tag} tag={tag} tagObj={tagMap.get(tag)} />
                 ))}
-              </div>
+              </div>}
             </div>
           </div>
 

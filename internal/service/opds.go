@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nowen-reader/nowen-reader/internal/store"
 )
 
 const (
@@ -25,25 +27,43 @@ const (
 
 // OPDSComic holds comic data for OPDS feed generation.
 type OPDSComic struct {
-	ID           string
-	Title        string
-	Author       string
-	Description  string
-	Language     string
-	Genre        string
-	Publisher    string
-	Year         int
-	PageCount    int
-	FileSize     int64
-	AddedAt      string
-	UpdatedAt    string
-	Tags         []string
-	Filename     string
-	ComicType    string
-	SeriesID     string
-	SeriesTitle  string
-	LastReadPage int
-	LastReadAt   string
+	ID                  string
+	EntryID             string
+	Title               string
+	Author              string
+	Description         string
+	Language            string
+	Genre               string
+	Publisher           string
+	Year                int
+	PageCount           int
+	FileSize            int64
+	AddedAt             string
+	UpdatedAt           string
+	Tags                []string
+	Filename            string
+	ComicType           string
+	SeriesID            string
+	SeriesTitle         string
+	LastReadPage        int
+	LastReadAt          string
+	StreamStartPage     int
+	StreamPageCount     int
+	CoverHref           string
+	SuppressAcquisition bool
+	Alternates          []OPDSComic
+	AcquisitionHref     string
+	AcquisitionType     string
+	StreamHref          string
+	SuppressStream      bool
+}
+
+type OPDSWork struct {
+	Work      Work
+	CoverHref string
+	AddedAt   string
+	UpdatedAt string
+	Direct    *OPDSComic
 }
 
 type OPDSSeries struct {
@@ -65,10 +85,37 @@ type OPDSPagination struct {
 }
 
 type OPDSAcquisitionFeedOptions struct {
+	BaseURL       string
+	Title         string
+	FeedID        string
+	FeedCoverHref string
+	Comics        []OPDSComic
+	Pagination    OPDSPagination
+	FeedType      string
+	ExtraLinks    []OPDSLink
+}
+
+type OPDSLink struct {
+	Rel   string
+	Href  string
+	Type  string
+	Title string
+}
+
+type OPDSNavigationItem struct {
+	ID        string
+	Title     string
+	Href      string
+	CoverHref string
+	Summary   string
+	UpdatedAt string
+}
+
+type NavigationFeedOptions struct {
 	BaseURL    string
 	Title      string
 	FeedID     string
-	Comics     []OPDSComic
+	Items      []OPDSNavigationItem
 	Pagination OPDSPagination
 }
 
@@ -90,6 +137,8 @@ type atomFeed struct {
 	ID           string      `xml:"id"`
 	Title        string      `xml:"title"`
 	Updated      string      `xml:"updated"`
+	Icon         string      `xml:"icon,omitempty"`
+	Logo         string      `xml:"logo,omitempty"`
 	Author       *atomAuthor `xml:"author,omitempty"`
 	Links        []atomLink  `xml:"link"`
 	TotalResults *int        `xml:"opensearch:totalResults,omitempty"`
@@ -171,10 +220,11 @@ func GenerateRootCatalog(baseURL string) string {
 			{Rel: "search", Href: absoluteOPDSURL(baseURL, "/api/opds/search.xml"), Type: OpenSearchMIME},
 		},
 		Entries: []atomEntry{
-			newNavigationEntry(baseURL, now, "All Comics", "/api/opds/all", "Browse all downloadable comics", "subsection", OPDSAcquisitionMIME),
-			newNavigationEntry(baseURL, now, "Series", "/api/opds/series", "Browse comics grouped by series", "subsection", OPDSNavigationMIME),
-			newNavigationEntry(baseURL, now, "Recently Added", "/api/opds/recent", "Recently added comics", "http://opds-spec.org/sort/new", OPDSAcquisitionMIME),
-			newNavigationEntry(baseURL, now, "Favorites", "/api/opds/favorites", "Your favorite comics", "http://opds-spec.org/shelf", OPDSAcquisitionMIME),
+			newNavigationEntry(baseURL, now, "All Comics", "/api/opds/all", "Browse all downloadable works", "subsection", OPDSNavigationMIME),
+			newNavigationEntry(baseURL, now, "Works", "/api/opds/works", "Browse the unified work catalog", "subsection", OPDSNavigationMIME),
+			newNavigationEntry(baseURL, now, "Series", "/api/opds/series", "Compatibility alias for the unified work catalog", "subsection", OPDSNavigationMIME),
+			newNavigationEntry(baseURL, now, "Recently Added", "/api/opds/recent", "Recently added works", "http://opds-spec.org/sort/new", OPDSNavigationMIME),
+			newNavigationEntry(baseURL, now, "Favorites", "/api/opds/favorites", "Your favorite works", "http://opds-spec.org/shelf", OPDSNavigationMIME),
 		},
 	}
 
@@ -241,6 +291,114 @@ func GenerateSeriesNavigationFeed(opts OPDSSeriesFeedOptions) string {
 	return marshalOPDSXML(feed)
 }
 
+// GenerateWorkNavigationFeed creates an OPDS navigation feed for logical works.
+func GenerateWorkNavigationFeed(baseURL, title, feedID string, works []OPDSWork, pagination OPDSPagination) string {
+	return GenerateWorkNavigationFeedWithCover(baseURL, title, feedID, "", works, pagination)
+}
+
+func GenerateWorkNavigationFeedWithCover(baseURL, title, feedID, feedCoverHref string, works []OPDSWork, pagination OPDSPagination) string {
+	now := time.Now().UTC().Format(time.RFC3339)
+	feedUpdated := ""
+	entries := make([]atomEntry, 0, len(works))
+	for _, item := range works {
+		work := item.Work
+		workTitle := strings.TrimSpace(work.Title)
+		if workTitle == "" {
+			workTitle = "Untitled Work"
+		}
+		links := make([]atomLink, 0, 4)
+		if item.Direct != nil {
+			direct := item.Direct
+			if mimeType, ok := OPDSAcquisitionMIMEForFilename(direct.Filename); ok {
+				acquisitionHref := direct.AcquisitionHref
+				if acquisitionHref == "" {
+					acquisitionHref = opdsDownloadPath(direct.ID, "")
+				}
+				links = append(links, atomLink{
+					Rel:    "http://opds-spec.org/acquisition",
+					Href:   absoluteOPDSURL(baseURL, acquisitionHref),
+					Type:   mimeType,
+					Length: opdsFileLength(direct.FileSize),
+				})
+				links = appendEditionLinks(links, baseURL, direct.Alternates)
+			}
+		}
+		// Every Work also exposes its canonical unit feed so clients can browse
+		// chapters even when the Work itself is a single physical file.
+		links = append(links, atomLink{
+			Rel:  "subsection",
+			Href: absoluteOPDSURL(baseURL, "/api/opds/works/"+work.ID),
+			Type: OPDSAcquisitionMIME,
+		})
+		if item.CoverHref != "" {
+			cover := absoluteOPDSURL(baseURL, item.CoverHref)
+			links = append([]atomLink{
+				{Rel: "http://opds-spec.org/image", Href: cover},
+				{Rel: "http://opds-spec.org/image/thumbnail", Href: cover},
+			}, links...)
+		}
+		updated := validAtomDate(item.UpdatedAt, now)
+		if feedUpdated == "" || updated > feedUpdated {
+			feedUpdated = updated
+		}
+		entry := atomEntry{
+			Title:     workTitle,
+			ID:        "urn:nowen:work:" + work.ID,
+			Updated:   updated,
+			Published: validAtomDate(item.AddedAt, ""),
+			Summary:   &atomContent{Type: "text", Text: fmt.Sprintf("%d units", work.ItemCount)},
+			Links:     links,
+			Language:  strings.TrimSpace(work.Language),
+			Publisher: strings.TrimSpace(work.Publisher),
+			Categories: opdsCategories(work.Genre, append(
+				comicTagNamesForOPDS(work.Tags),
+				comicCategoryNamesForOPDS(work.Categories)...,
+			)),
+		}
+		if author := strings.TrimSpace(work.Author); author != "" {
+			entry.Author = &atomAuthor{Name: author}
+		}
+		if description := strings.TrimSpace(work.Description); description != "" {
+			entry.Summary = &atomContent{Type: "text", Text: description}
+		}
+		if work.Year != nil && *work.Year > 0 {
+			entry.Issued = strconv.Itoa(*work.Year)
+		}
+		entries = append(entries, entry)
+	}
+	if feedUpdated == "" {
+		feedUpdated = now
+	}
+	total := pagination.TotalResults
+	itemsPerPage := pagination.ItemsPerPage
+	startIndex := pagination.StartIndex
+	feed := atomFeed{
+		XMLNS:        opdsNS,
+		OPDS:         opdsCatalogNS,
+		DCTerms:      dctermsNS,
+		OpenSearch:   openSearchNS,
+		ID:           feedID,
+		Title:        title,
+		Updated:      feedUpdated,
+		Author:       &atomAuthor{Name: "NowenReader", URI: baseURL},
+		TotalResults: &total,
+		ItemsPerPage: &itemsPerPage,
+		StartIndex:   &startIndex,
+		Links: []atomLink{
+			{Rel: "self", Href: absoluteOPDSURL(baseURL, pagination.SelfHref), Type: OPDSNavigationMIME},
+			{Rel: "start", Href: absoluteOPDSURL(baseURL, "/api/opds"), Type: OPDSNavigationMIME},
+			{Rel: "search", Href: absoluteOPDSURL(baseURL, "/api/opds/search.xml"), Type: OpenSearchMIME},
+		},
+		Entries: entries,
+	}
+	if feedCoverHref != "" {
+		feed.Icon = absoluteOPDSURL(baseURL, feedCoverHref)
+		feed.Logo = feed.Icon
+	}
+	appendOPDSPaginationLinks(&feed, baseURL, pagination, OPDSNavigationMIME)
+	return marshalOPDSXML(feed)
+}
+
 // GenerateOpenSearchDescription publishes the OPDS search template.
 func GenerateOpenSearchDescription(baseURL string) string {
 	description := openSearchDescription{
@@ -249,7 +407,7 @@ func GenerateOpenSearchDescription(baseURL string) string {
 		Description:   "Search the NowenReader comic catalog",
 		InputEncoding: "UTF-8",
 		URL: openSearchURL{
-			Type:     OPDSAcquisitionMIME,
+			Type:     OPDSNavigationMIME,
 			Template: absoluteOPDSURL(baseURL, "/api/opds/search?q={searchTerms}"),
 		},
 	}
@@ -259,10 +417,22 @@ func GenerateOpenSearchDescription(baseURL string) string {
 // GenerateAcquisitionFeed creates a paginated OPDS 1.2 acquisition feed.
 func GenerateAcquisitionFeed(opts OPDSAcquisitionFeedOptions) string {
 	now := time.Now().UTC().Format(time.RFC3339)
+	feedType := opts.FeedType
+	if feedType == "" {
+		feedType = OPDSAcquisitionMIME
+	}
 	entries := make([]atomEntry, 0, len(opts.Comics))
 	for _, comic := range opts.Comics {
-		mimeType, ok := OPDSAcquisitionMIMEForFilename(comic.Filename)
-		if !ok {
+		mimeType, canAcquire := OPDSAcquisitionMIMEForFilename(comic.Filename)
+		if comic.AcquisitionType != "" {
+			mimeType = comic.AcquisitionType
+		}
+		if comic.AcquisitionHref != "" {
+			canAcquire = true
+		}
+		canStream := !comic.SuppressStream &&
+			OPDSPSESupported(comic.Filename, comic.ComicType, comic.PageCount)
+		if !canAcquire && !canStream {
 			continue
 		}
 
@@ -275,28 +445,48 @@ func GenerateAcquisitionFeed(opts OPDSAcquisitionFeedOptions) string {
 			title = strings.TrimSuffix(filepath.Base(comic.Filename), filepath.Ext(comic.Filename))
 		}
 
+		entryID := "urn:nowen:comic:" + comic.ID
+		if comic.EntryID != "" {
+			entryID = "urn:nowen:unit:" + comic.EntryID
+		}
+		coverHref := comic.CoverHref
+		if coverHref == "" {
+			coverHref = "/api/opds/cover/" + comic.ID
+		}
+		links := []atomLink{
+			{Rel: "http://opds-spec.org/image", Href: absoluteOPDSURL(opts.BaseURL, coverHref)},
+			{Rel: "http://opds-spec.org/image/thumbnail", Href: absoluteOPDSURL(opts.BaseURL, coverHref)},
+		}
+		if canAcquire && !comic.SuppressAcquisition {
+			acquisitionHref := comic.AcquisitionHref
+			if acquisitionHref == "" {
+				acquisitionHref = opdsDownloadPath(comic.ID, comic.Filename)
+			}
+			links = append(links, atomLink{
+				Rel:    "http://opds-spec.org/acquisition",
+				Href:   absoluteOPDSURL(opts.BaseURL, acquisitionHref),
+				Type:   mimeType,
+				Length: opdsFileLength(comic.FileSize),
+			})
+			links = appendEditionLinks(links, opts.BaseURL, comic.Alternates)
+		}
 		entry := atomEntry{
 			Title:     title,
-			ID:        "urn:nowen:comic:" + comic.ID,
+			ID:        entryID,
 			Updated:   validAtomDate(comic.UpdatedAt, now),
 			Published: validAtomDate(comic.AddedAt, ""),
-			Links: []atomLink{
-				{Rel: "http://opds-spec.org/image", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds/cover/"+comic.ID)},
-				{Rel: "http://opds-spec.org/image/thumbnail", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds/cover/"+comic.ID)},
-				{
-					Rel:    "http://opds-spec.org/acquisition",
-					Href:   absoluteOPDSURL(opts.BaseURL, opdsDownloadPath(comic.ID, comic.Filename)),
-					Type:   mimeType,
-					Length: opdsFileLength(comic.FileSize),
-				},
-			},
+			Links:     links,
 			Language:  strings.TrimSpace(comic.Language),
 			Publisher: strings.TrimSpace(comic.Publisher),
 		}
-		if OPDSPSESupported(comic.Filename, comic.ComicType, comic.PageCount) {
+		if canStream {
+			streamHref := comic.StreamHref
+			if streamHref == "" {
+				streamHref = opdsPSEStreamPath(comic.ID, comic.StreamStartPage, comic.StreamPageCount)
+			}
 			streamLink := atomLink{
 				Rel:   opdsPSEStream,
-				Href:  absoluteOPDSURL(opts.BaseURL, opdsPSEStreamPath(comic.ID)),
+				Href:  absoluteOPDSURL(opts.BaseURL, streamHref),
 				Type:  "image/jpeg",
 				Count: comic.PageCount,
 			}
@@ -354,23 +544,119 @@ func GenerateAcquisitionFeed(opts OPDSAcquisitionFeedOptions) string {
 		ItemsPerPage: &itemsPerPage,
 		StartIndex:   &startIndex,
 		Links: []atomLink{
-			{Rel: "self", Href: absoluteOPDSURL(opts.BaseURL, opts.Pagination.SelfHref), Type: OPDSAcquisitionMIME},
+			{Rel: "self", Href: absoluteOPDSURL(opts.BaseURL, opts.Pagination.SelfHref), Type: feedType},
 			{Rel: "start", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds"), Type: OPDSNavigationMIME},
 			{Rel: "search", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds/search.xml"), Type: OpenSearchMIME},
 		},
 		Entries: entries,
 	}
-	appendOPDSPaginationLinks(&feed, opts.BaseURL, opts.Pagination, OPDSAcquisitionMIME)
+	if opts.FeedCoverHref != "" {
+		feed.Icon = absoluteOPDSURL(opts.BaseURL, opts.FeedCoverHref)
+		feed.Logo = feed.Icon
+	}
+	for _, extra := range opts.ExtraLinks {
+		feed.Links = append(feed.Links, atomLink{
+			Rel:   extra.Rel,
+			Href:  absoluteOPDSURL(opts.BaseURL, extra.Href),
+			Type:  extra.Type,
+			Title: extra.Title,
+		})
+	}
+	appendOPDSPaginationLinks(&feed, opts.BaseURL, opts.Pagination, feedType)
 
 	return marshalOPDSXML(feed)
+}
+
+// GenerateNavigationFeed creates a strict OPDS navigation feed. Entries only
+// advertise subsection links; actual acquisitions are exposed by the linked
+// detail feed. This shape is accepted by clients that do not parse mixed
+// navigation/acquisition feeds.
+func GenerateNavigationFeed(opts NavigationFeedOptions) string {
+	now := time.Now().UTC().Format(time.RFC3339)
+	entries := make([]atomEntry, 0, len(opts.Items))
+	for _, item := range opts.Items {
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			title = "Untitled"
+		}
+		links := []atomLink{
+			{Rel: "subsection", Href: absoluteOPDSURL(opts.BaseURL, item.Href), Type: OPDSAcquisitionMIME},
+		}
+		if cover := strings.TrimSpace(item.CoverHref); cover != "" {
+			links = append(links,
+				atomLink{Rel: "http://opds-spec.org/image", Href: absoluteOPDSURL(opts.BaseURL, cover)},
+				atomLink{Rel: "http://opds-spec.org/image/thumbnail", Href: absoluteOPDSURL(opts.BaseURL, cover)},
+			)
+		}
+		entry := atomEntry{
+			Title:   title,
+			ID:      "urn:nowen:navigation:" + item.ID,
+			Updated: validAtomDate(item.UpdatedAt, now),
+			Links:   links,
+		}
+		if summary := strings.TrimSpace(item.Summary); summary != "" {
+			entry.Summary = &atomContent{Type: "text", Text: summary}
+		}
+		entries = append(entries, entry)
+	}
+	total := opts.Pagination.TotalResults
+	itemsPerPage := opts.Pagination.ItemsPerPage
+	startIndex := opts.Pagination.StartIndex
+	feed := atomFeed{
+		XMLNS:        opdsNS,
+		OPDS:         opdsCatalogNS,
+		DCTerms:      dctermsNS,
+		OpenSearch:   openSearchNS,
+		ID:           opts.FeedID,
+		Title:        opts.Title,
+		Updated:      now,
+		Author:       &atomAuthor{Name: "NowenReader", URI: opts.BaseURL},
+		TotalResults: &total,
+		ItemsPerPage: &itemsPerPage,
+		StartIndex:   &startIndex,
+		Links: []atomLink{
+			{Rel: "self", Href: absoluteOPDSURL(opts.BaseURL, opts.Pagination.SelfHref), Type: OPDSNavigationMIME},
+			{Rel: "start", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds"), Type: OPDSNavigationMIME},
+			{Rel: "search", Href: absoluteOPDSURL(opts.BaseURL, "/api/opds/search.xml"), Type: OpenSearchMIME},
+		},
+		Entries: entries,
+	}
+	appendOPDSPaginationLinks(&feed, opts.BaseURL, opts.Pagination, OPDSNavigationMIME)
+	return marshalOPDSXML(feed)
+}
+
+func comicTagNamesForOPDS(tags []store.ComicTagInfo) []string {
+	result := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		result = append(result, tag.Name)
+	}
+	return result
+}
+
+func comicCategoryNamesForOPDS(categories []store.ComicCategoryInfo) []string {
+	result := make([]string, 0, len(categories))
+	for _, category := range categories {
+		name := strings.TrimSpace(category.Name)
+		if name == "" {
+			name = strings.TrimSpace(category.Slug)
+		}
+		if name != "" {
+			result = append(result, name)
+		}
+	}
+	return result
 }
 
 // OPDSPSESupported reports whether a publication can be represented as
 // zero-based image pages. Text-oriented publications remain downloadable
 // through OPDS but do not advertise page streaming.
 func OPDSPSESupported(filename, comicType string, pageCount int) bool {
-	if comicType != "comic" || pageCount <= 0 {
+	if pageCount <= 0 || (comicType != "" && comicType != "comic") {
 		return false
+	}
+	normalized := strings.TrimSpace(strings.ReplaceAll(filename, "\\", "/"))
+	if strings.HasSuffix(normalized, "/") {
+		return true
 	}
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z", ".pdf",
@@ -381,8 +667,12 @@ func OPDSPSESupported(filename, comicType string, pageCount int) bool {
 	}
 }
 
-func opdsPSEStreamPath(comicID string) string {
-	return "/api/opds/stream/" + comicID + "?page={pageNumber}&width={maxWidth}"
+func opdsPSEStreamPath(comicID string, startPage, pageCount int) string {
+	result := "/api/opds/stream/" + comicID + "?page={pageNumber}&width={maxWidth}"
+	if pageCount > 0 {
+		result += "&startPage=" + strconv.Itoa(startPage) + "&pageCount=" + strconv.Itoa(pageCount)
+	}
+	return result
 }
 
 func opdsDownloadPath(comicID, filename string) string {
@@ -391,6 +681,18 @@ func opdsDownloadPath(comicID, filename string) string {
 		return "/api/opds/download/" + comicID
 	}
 	return "/api/opds/download/" + comicID + "/" + url.PathEscape(name)
+}
+
+func appendEditionLinks(links []atomLink, baseURL string, alternates []OPDSComic) []atomLink {
+	for _, alt := range alternates {
+		if mimeType, ok := OPDSAcquisitionMIMEForFilename(alt.Filename); ok {
+			links = append(links, atomLink{
+				Rel: "http://opds-spec.org/acquisition", Type: mimeType,
+				Href: absoluteOPDSURL(baseURL, opdsDownloadPath(alt.ID, alt.Filename)), Length: opdsFileLength(alt.FileSize),
+			})
+		}
+	}
+	return links
 }
 
 func opdsFileLength(fileSize int64) string {

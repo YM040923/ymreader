@@ -14,6 +14,7 @@ import (
 type ResolvedFile struct {
 	ContentID    string
 	LibraryID    string
+	LibraryType  string
 	RootPath     string
 	RelativePath string
 	AbsolutePath string
@@ -35,15 +36,28 @@ func NewFileResolver() FileResolver {
 
 var GlobalFileResolver = NewFileResolver()
 
+var ErrDrive115ReadOnly = fmt.Errorf("115 书库只读，不能操作源文件，请在书库管理中手动同步")
+
+// The comic ID remains authoritative even if a legacy repair cleared libraryId.
+func isDrive115Source(id, libraryID, path string) bool {
+	return store.IsDrive115Comic(id) || store.IsDrive115Library(libraryID) || store.IsDrive115Root(path)
+}
+
 // ResolveContentPath 根据 contentID (comicID) 解析出文件的真实绝对路径
 // 强制依赖于 Library 的 RootPaths，不再回退到旧的全局目录遍历
 func (r *defaultFileResolver) ResolveContentPath(contentID string) (ResolvedFile, error) {
+	if store.IsDrive115Comic(contentID) {
+		return ResolvedFile{}, ErrDrive115ReadOnly
+	}
 	// 1. 获取书籍记录
 	comic, err := store.GetComicByID(contentID)
 	if err != nil || comic == nil {
 		return ResolvedFile{}, fmt.Errorf("content not found: %s", contentID)
 	}
 
+	if isDrive115Source(comic.ID, comic.LibraryID, comic.Filename) || store.IsDrive115Root(comic.RelativePath) {
+		return ResolvedFile{}, ErrDrive115ReadOnly
+	}
 	isFolder := strings.HasSuffix(comic.Filename, "/")
 
 	// 2. 必须存在 LibraryID，强制基于书库解析
@@ -57,11 +71,10 @@ func (r *defaultFileResolver) ResolveContentPath(contentID string) (ResolvedFile
 		return ResolvedFile{}, fmt.Errorf("library %s not found for content %s", comic.LibraryID, contentID)
 	}
 
-	// 3. 获取书库的所有根路径（主路径 + 额外路径）
-	allRootPaths := []string{lib.RootPath}
-	extraPaths, epErr := store.GetLibraryRootPaths(lib.ID)
-	if epErr == nil {
-		allRootPaths = append(allRootPaths, extraPaths...)
+	// GetLibraryByID already includes the primary and all additional roots.
+	allRootPaths := libraryRootPaths(*lib)
+	if len(allRootPaths) == 0 {
+		return ResolvedFile{}, ErrDrive115ReadOnly
 	}
 
 	// 4. 遍历所有根路径，寻找物理文件
@@ -90,6 +103,7 @@ func (r *defaultFileResolver) ResolveContentPath(contentID string) (ResolvedFile
 				return ResolvedFile{
 					ContentID:    contentID,
 					LibraryID:    comic.LibraryID,
+					LibraryType:  lib.Type,
 					RootPath:     dir,
 					RelativePath: comic.Filename,
 					AbsolutePath: fp,
@@ -101,6 +115,7 @@ func (r *defaultFileResolver) ResolveContentPath(contentID string) (ResolvedFile
 				return ResolvedFile{
 					ContentID:    contentID,
 					LibraryID:    comic.LibraryID,
+					LibraryType:  lib.Type,
 					RootPath:     dir,
 					RelativePath: comic.Filename,
 					AbsolutePath: fp,
@@ -115,7 +130,13 @@ func (r *defaultFileResolver) ResolveContentPath(contentID string) (ResolvedFile
 
 // fallbackResolve 兼容历史遗留的没有 LibraryID 的数据
 func fallbackResolve(contentID, filename string, isFolder bool) (ResolvedFile, error) {
+	if store.IsDrive115Comic(contentID) || store.IsDrive115Root(filename) {
+		return ResolvedFile{}, ErrDrive115ReadOnly
+	}
 	for _, dir := range config.GetAllScanDirs() {
+		if store.IsDrive115Root(dir) {
+			continue
+		}
 		fp := filepath.Join(dir, filename)
 		if isFolder {
 			fp = filepath.Join(dir, strings.TrimSuffix(filename, "/"))

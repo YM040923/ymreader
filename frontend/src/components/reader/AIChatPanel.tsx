@@ -2,6 +2,8 @@
 
 import { useState, useRef, useCallback, useEffect } from "react";
 import { apiPath } from "@/lib/base-path";
+import { useDialogA11y } from "@/lib/dialog-a11y";
+import styles from "./ReaderPanels.module.css";
 import { MessageCircle, Send, X, Loader2, Trash2, Brain } from "lucide-react";
 
 interface ChatMessage {
@@ -18,8 +20,9 @@ interface AIChatPanelProps {
   contextImageUrl?: string;
   /** 当前页/章节标识（变化时提示"上下文已更新"） */
   contextLabel?: string;
-  /** 阅读主题 */
+  /** The novel reader keeps its existing launch button and paper theme. */
   readerTheme?: "day" | "night" | string;
+  comicControls?: { open: boolean; onOpen: () => void; onClose: () => void };
 }
 
 export default function AIChatPanel({
@@ -28,6 +31,7 @@ export default function AIChatPanel({
   contextText,
   contextImageUrl,
   contextLabel,
+  comicControls,
   readerTheme = "night",
 }: AIChatPanelProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -35,6 +39,7 @@ export default function AIChatPanel({
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [streamingContent, setStreamingContent] = useState("");
+  const [comicError, setComicError] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -44,6 +49,14 @@ export default function AIChatPanel({
   const dragStartRef = useRef({ x: 0, y: 0, posX: 0, posY: 0 });
   const panelRef = useRef<HTMLDivElement>(null);
   const [isMobile, setIsMobile] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const comicOpen = comicControls?.open;
+  useDialogA11y(!!comicOpen && isMobile, "comic-chat", () => comicControls?.onClose());
+  useEffect(() => {
+    if (!comicOpen) return;
+    inputRef.current?.focus({ preventScroll: true });
+    return () => trigger.current?.focus({ preventScroll: true });
+  }, [comicOpen]);
 
   // 检测移动端
   useEffect(() => {
@@ -130,8 +143,8 @@ export default function AIChatPanel({
 
   // 自动滚动到底部
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingContent]);
+    messagesEndRef.current?.scrollIntoView(comicOpen ? { behavior: "instant", block: "end" } : { behavior: "smooth" });
+  }, [messages, streamingContent, comicOpen, comicError]);
 
   // 打开时聚焦输入框
   useEffect(() => {
@@ -146,6 +159,7 @@ export default function AIChatPanel({
     if (!question || isLoading) return;
 
     setInput("");
+    setComicError("");
     const userMsg: ChatMessage = { role: "user", content: question };
     setMessages((prev) => [...prev, userMsg]);
     setIsLoading(true);
@@ -248,6 +262,10 @@ export default function AIChatPanel({
         ]);
       }
     } catch (err) {
+      if (comicOpen) {
+        setComicError(err instanceof Error ? err.message : locale === "en" ? "Request failed" : "请求失败");
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -259,12 +277,65 @@ export default function AIChatPanel({
       setIsLoading(false);
       setStreamingContent("");
     }
-  }, [input, isLoading, comicId, locale, messages, contextText, contextImageUrl]);
+  }, [input, isLoading, comicId, locale, messages, contextText, contextImageUrl, comicOpen]);
 
   const handleClear = () => {
+    setComicError("");
     setMessages([]);
     setStreamingContent("");
   };
+
+  if (comicControls) {
+    const en = locale === "en";
+    const title = en ? "AI Reading Assistant" : "AI 阅读助手";
+    const clear = en ? "Clear chat" : "清空对话";
+    const prompt = en ? "Ask a question…" : "输入你的问题…";
+    const suggestions = en ? ["Who is this character?", "What does this part mean?", "Translate this page for me"]
+      : ["这个角色是谁？", "这段文字什么意思？", "帮我翻译这一页"];
+    return <>
+      <button type="button" ref={trigger} className={styles.launch} title={title} aria-label={title} aria-expanded={comicOpen}
+        onClick={comicOpen ? comicControls.onClose : comicControls.onOpen}><Brain /></button>
+      {comicOpen && <div ref={panelRef} id="comic-chat" className={`${styles.panel} ${styles.floating}`} data-reader-panel="chat"
+        role="dialog" aria-modal={isMobile} aria-label={title}
+        onWheel={event => event.stopPropagation()}
+        onKeyDown={event => { if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation(); }}
+        style={isMobile ? undefined : { transform: `translate(clamp(100% - 100vw + 32px, ${position.x}px, 0px), clamp(100% - 100dvh + 32px, ${position.y}px, 0px))` }}>
+        <header className={styles.header}>
+          <div className={`${styles.heading} ${styles.chatDrag}`} onMouseDown={handleMouseDown} onTouchStart={handleTouchStart}>
+            <div className={styles.line}><Brain /><h2>{title}</h2></div>
+            {contextLabel && <p>{contextLabel}</p>}
+          </div>
+          <button type="button" className={styles.iconButton} aria-label={clear} title={clear} onClick={handleClear}><Trash2 /></button>
+          <button type="button" className={styles.iconButton} aria-label={en ? "Close" : "关闭"} onClick={comicControls.onClose}><X /></button>
+        </header>
+        <div className={styles.body}>
+          {!messages.length && !isLoading && <div className={styles.empty}>
+            <MessageCircle />
+            <p>{en ? "Ask about the current page" : "想了解这一页的什么内容？"}</p>
+            {suggestions.map(text => <button type="button" key={text} className={styles.secondary}
+              onClick={() => { setInput(text); inputRef.current?.focus(); }}>{text}</button>)}
+          </div>}
+          <div className={styles.messages} role="log" aria-busy={isLoading}>
+            {messages.map((message, index) => <p key={index} dir="auto" data-role={message.role} className={styles.message}>{message.content}</p>)}
+            {streamingContent && <p className={styles.message} dir="auto">{streamingContent}</p>}
+            {isLoading && !streamingContent && <div className={styles.loading} role="status">
+              <Loader2 className={styles.spinner} />{en ? "Thinking…" : "思考中…"}
+            </div>}
+          </div>
+          {comicError && <p className={styles.warning} role="alert">{comicError}</p>}
+          <div ref={messagesEndRef} />
+        </div>
+        <footer className={styles.footer}>
+          <form className={styles.field} onSubmit={event => { event.preventDefault(); void handleSend(); }}>
+            <input ref={inputRef} data-autofocus type="text" value={input} onChange={event => setInput(event.target.value)}
+              onKeyDown={event => { if (event.key === "Enter" && event.shiftKey) event.preventDefault(); }}
+              aria-label={prompt} placeholder={prompt} readOnly={isLoading} />
+            <button type="submit" className={styles.action} aria-label={en ? "Send" : "发送"} disabled={!input.trim() || isLoading}><Send /></button>
+          </form>
+        </footer>
+      </div>}
+    </>;
+  }
 
   const isDark = readerTheme === "night";
 

@@ -27,7 +27,7 @@ type SiteConfig struct {
 	Theme            string           `json:"theme,omitempty"`
 	ScannerConfig    *ScannerConfig   `json:"scannerConfig,omitempty"`
 	RegistrationMode string           `json:"registrationMode,omitempty"` // "open" | "invite" | "closed"，默认 "open"
-	ScraperEnabled   *bool            `json:"scraperEnabled,omitempty"`   // 是否启用内容刮削功能，默认 false
+	ScraperEnabled   *bool            `json:"scraperEnabled,omitempty"`   // 是否启用内容刮削功能，默认 true
 	ScanRules        *ScanRulesConfig `json:"scanRules,omitempty"`        // 扫描期统一规则（AI 识别 + 自动归类等）
 
 	// PdfRendererPath 指定 PDF 渲染外部工具所在目录或具体可执行文件路径。
@@ -50,9 +50,8 @@ type StorageThresholdConfig struct {
 	DiskFreeMinMB int64 `json:"diskFreeMinMB,omitempty"` // 磁盘剩余下限
 }
 
-// ScanRulesConfig 描述扫描入库后自动执行的"规则流水线"。
-// 设计原则：默认全关，用户主动启用；默认采用安全的数据库归类/硬链接镜像，
-// 只有用户明确选择 move 模式时才会修改当前扫描目录。
+// ScanRulesConfig 仅控制入库后的作品资料和文件整理，不控制扫描排除或书库归组。
+// 自动执行以有新增为前提；all 限于有新增的本地书库，manual 不自动执行。
 type ScanRulesConfig struct {
 	Enabled     bool   `json:"enabled,omitempty"`     // 总开关
 	ApplyOn     string `json:"applyOn,omitempty"`     // newOnly | all | manual（默认 newOnly）
@@ -60,8 +59,6 @@ type ScanRulesConfig struct {
 
 	// AI 标题/作者/扫图组等结构化推断
 	AIInfer *AIInferRule `json:"aiInfer,omitempty"`
-	// 虚拟归类（仅创建/合并 ComicGroup，不动磁盘）
-	Organize *OrganizeRule `json:"organize,omitempty"`
 	// 物理目录整理（可选择硬链接镜像或直接移动/重命名当前目录）
 	DirectoryOrganize *DirectoryOrganizeRule `json:"directoryOrganize,omitempty"`
 
@@ -74,17 +71,9 @@ type AIInferRule struct {
 	Enabled        bool   `json:"enabled,omitempty"`
 	Scope          string `json:"scope,omitempty"`          // file | folderGroup（默认 folderGroup，按目录去重）
 	MinConfidence  string `json:"minConfidence,omitempty"`  // low | medium | high（默认 medium）
-	ApplyToComic   bool   `json:"applyToComic,omitempty"`   // 是否写回单卷字段（默认 true）
-	ApplyToGroup   bool   `json:"applyToGroup,omitempty"`   // 是否同步到分组（默认 true）
+	ApplyToComic   bool   `json:"applyToComic,omitempty"`   // 兼容旧客户端；只写作品资料，不写单卷
 	OverwriteTitle bool   `json:"overwriteTitle,omitempty"` // 是否覆盖已有 title（默认 false，仅在为空时填充）
 	FallbackToRule bool   `json:"fallbackToRule,omitempty"` // AI 失败时回退规则清洗（默认 true）
-}
-
-// OrganizeRule 控制虚拟归类（仅 DB 层面，不动磁盘）。
-type OrganizeRule struct {
-	Enabled        bool `json:"enabled,omitempty"`
-	AutoGroupByDir bool `json:"autoGroupByDir,omitempty"` // 入库后自动按目录创建/合并分组（默认 true）
-	InheritMeta    bool `json:"inheritMeta,omitempty"`    // 创建分组后从首卷继承元数据（默认 true）
 }
 
 // DirectoryOrganizeRule 控制扫描后的物理目录整理。
@@ -114,9 +103,24 @@ type ScanRuleFilters struct {
 
 // ResolvedScanRules 返回 ScanRules 的可用副本（缺省字段填充默认值）。
 func (c *SiteConfig) ResolvedScanRules() *ScanRulesConfig {
-	r := c.ScanRules
-	if r == nil {
-		r = &ScanRulesConfig{}
+	// GetSiteConfig 只浅拷贝顶层。默认值、预览和排队中的规则不能改动缓存。
+	r := &ScanRulesConfig{}
+	if c.ScanRules != nil {
+		*r = *c.ScanRules
+		if r.AIInfer != nil {
+			ai := *r.AIInfer
+			r.AIInfer = &ai
+		}
+		if r.DirectoryOrganize != nil {
+			dir := *r.DirectoryOrganize
+			r.DirectoryOrganize = &dir
+		}
+		if r.Filters != nil {
+			filters := *r.Filters
+			filters.IncludeExt = append([]string(nil), filters.IncludeExt...)
+			filters.ExcludeExt = append([]string(nil), filters.ExcludeExt...)
+			r.Filters = &filters
+		}
 	}
 	if r.ApplyOn == "" {
 		r.ApplyOn = "newOnly"
@@ -132,9 +136,6 @@ func (c *SiteConfig) ResolvedScanRules() *ScanRulesConfig {
 	}
 	if r.AIInfer.MinConfidence == "" {
 		r.AIInfer.MinConfidence = "medium"
-	}
-	if r.Organize == nil {
-		r.Organize = &OrganizeRule{}
 	}
 	if r.DirectoryOrganize == nil {
 		r.DirectoryOrganize = &DirectoryOrganizeRule{}
@@ -156,12 +157,13 @@ func (c *SiteConfig) ResolvedScanRules() *ScanRulesConfig {
 
 // ScannerConfig 保存可配置化的扫描参数。
 type ScannerConfig struct {
-	SyncCooldownSec      int `json:"syncCooldownSec,omitempty"`
-	FSDebounceMs         int `json:"fsDebounceMs,omitempty"`
-	FullSyncBatchSize    int `json:"fullSyncBatchSize,omitempty"`
-	QuickSyncIntervalSec int `json:"quickSyncIntervalSec,omitempty"`
-	FullSyncIntervalSec  int `json:"fullSyncIntervalSec,omitempty"`
-	MD5Workers           int `json:"md5Workers,omitempty"` // MD5 计算并发数，网盘场景建议设为 1-2
+	SyncCooldownSec      int    `json:"syncCooldownSec,omitempty"`
+	FSDebounceMs         int    `json:"fsDebounceMs,omitempty"`
+	FullSyncBatchSize    int    `json:"fullSyncBatchSize,omitempty"`
+	QuickSyncIntervalSec int    `json:"quickSyncIntervalSec,omitempty"`
+	FullSyncIntervalSec  int    `json:"fullSyncIntervalSec,omitempty"`
+	MD5Workers           int    `json:"md5Workers,omitempty"`       // MD5 计算并发数，网盘场景建议设为 1-2
+	ExcludePathRegex     string `json:"excludePathRegex,omitempty"` // 相对书库根目录的路径；仅控制扫描入库
 
 	// EbookTypeAutoDetect 控制电子书（EPUB/MOBI/AZW3）的内容类型自动识别策略：
 	//   "off"       完全关闭，文件类型严格按所在目录决定（漫画目录=comic，小说目录=novel）
@@ -473,13 +475,13 @@ func GetRegistrationMode() string {
 	return "open"
 }
 
-// IsScraperEnabled 返回是否启用内容刮削功能，默认为 false（关闭）。
+// IsScraperEnabled 返回是否启用内容刮削功能，默认为 true（开启）。
 func IsScraperEnabled() bool {
 	cfg := loadSiteConfig()
 	if cfg.ScraperEnabled != nil {
 		return *cfg.ScraperEnabled
 	}
-	return false
+	return true
 }
 
 // GetPdfRendererPath 返回用户配置的 PDF 渲染工具路径（目录或可执行文件）。

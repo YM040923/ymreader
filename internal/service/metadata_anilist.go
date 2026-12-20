@@ -24,24 +24,7 @@ func SearchAniListNovel(query, lang string) []ComicMetadata {
 }
 
 func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMetadata {
-	gql := fmt.Sprintf(`query ($search: String) {
-		Page(page: 1, perPage: 10) {
-			media(search: $search, type: %s, sort: SEARCH_MATCH) {`, mediaType) + `
-				id
-				title { romaji english native }
-				description(asHtml: false)
-				genres
-				startDate { year }
-				countryOfOrigin
-				staff(sort: RELEVANCE, perPage: 5) {
-					edges { role node { name { full } } }
-				}
-				coverImage { large }
-				volumes
-				meanScore
-			}
-		}
-	}` + "}"
+	gql := buildAniListQuery(mediaType)
 
 	body, _ := json.Marshal(map[string]interface{}{
 		"query":     gql,
@@ -59,11 +42,14 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 		Data struct {
 			Page struct {
 				Media []struct {
+					ID    int `json:"id"`
 					Title struct {
 						Romaji  string  `json:"romaji"`
 						English *string `json:"english"`
 						Native  *string `json:"native"`
 					} `json:"title"`
+					Synonyms    []string `json:"synonyms"`
+					Format      string   `json:"format"`
 					Description *string  `json:"description"`
 					Genres      []string `json:"genres"`
 					StartDate   struct {
@@ -93,7 +79,10 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 		return nil
 	}
 
-	var results []ComicMetadata
+	if data.Data.Page.Media == nil {
+		return nil
+	}
+	results := make([]ComicMetadata, 0, len(data.Data.Page.Media))
 	isZh := strings.HasPrefix(lang, "zh")
 
 	for _, m := range data.Data.Page.Media {
@@ -132,7 +121,6 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 			genre = TranslateGenre(genre, lang)
 		}
 
-		// countryOfOrigin → language（AniList 返回的是国家代码如 "JP", "CN", "KR"）
 		mediaLang := ""
 		if m.CountryOfOrigin != nil {
 			switch strings.ToUpper(*m.CountryOfOrigin) {
@@ -151,8 +139,16 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 			}
 		}
 
+		aliases := []string{m.Title.Romaji}
+		for _, alt := range []*string{m.Title.Native, m.Title.English} {
+			if alt != nil {
+				aliases = append(aliases, *alt)
+			}
+		}
 		results = append(results, ComicMetadata{
 			Title:       title,
+			Aliases:     uniqueNonEmptyStrings(append(aliases, m.Synonyms...)),
+			otherMedium: sourceName == "anilist" && m.Format == "NOVEL",
 			Author:      strings.Join(authors, ", "),
 			Year:        m.StartDate.Year,
 			Description: desc,
@@ -160,9 +156,9 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 			Language:    mediaLang,
 			CoverURL:    m.CoverImage.Large,
 			Source:      sourceName,
+			providerID:  fmt.Sprint(m.ID),
 		})
 
-		// Add rating if available (AniList meanScore is 0-100)
 		if m.MeanScore != nil && *m.MeanScore > 0 {
 			maxVal := float64(100)
 			results[len(results)-1].ExternalRating = m.MeanScore
@@ -171,4 +167,27 @@ func searchAniListWithType(query, lang, mediaType, sourceName string) []ComicMet
 		}
 	}
 	return results
+}
+
+func buildAniListQuery(mediaType string) string {
+	return fmt.Sprintf(`query ($search: String) {
+		Page(page: 1, perPage: 10) {
+			media(search: $search, type: %s, sort: SEARCH_MATCH) {`, mediaType) + `
+				id
+				title { romaji english native }
+				synonyms
+				format
+				description(asHtml: false)
+				genres
+				startDate { year }
+				countryOfOrigin
+				staff(sort: RELEVANCE, perPage: 5) {
+					edges { role node { name { full } } }
+				}
+				coverImage { large }
+				volumes
+				meanScore
+			}
+		}
+	}`
 }

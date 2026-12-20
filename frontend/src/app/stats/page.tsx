@@ -88,7 +88,7 @@ export default function StatsPage() {
   useEffect(() => { fetchGoals(); }, []);
 
   useEffect(() => {
-    fetch(apiPath("/api/stats/enhanced"))
+    fetch(apiPath("/api/stats/enhanced?view=work&includeNovels=true"))
       .then((r) => r.json())
       .then((data) => setStats(data))
       .catch(() => {})
@@ -437,7 +437,7 @@ export default function StatsPage() {
                 {stats.recentSessions.slice(0, 8).map((s, i) => (
                   <Link
                     key={s.id}
-                    href={`/comic/${s.comicId}`}
+                    href={`/work/${s.comicId}`}
                     className="group flex items-center gap-3 rounded-xl p-2.5 -mx-1 transition-all hover:bg-background/60"
                   >
                     <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent text-xs font-bold shrink-0">

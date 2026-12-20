@@ -1,4 +1,4 @@
-﻿# API 文档
+# API 文档
 
 NowenReader 提供完整的 RESTful API，所有功能均可通过 API 调用。
 
@@ -120,7 +120,10 @@ Content-Type: application/json
 | 方法 | 路径 | 说明 |
 |:---|:---|:---|
 | GET | `/api/comics` | 列表（按用户可访问书库过滤，搜索/筛选/分页/排序/FTS5 全文搜索）🔒 |
-| GET | `/api/catalog/items` | 合集选择器使用的逻辑作品列表（目录作品与散本统一分页）🔒 |
+| GET | `/api/works` | 统一作品列表：一部作品一条，包含卷/话/内部章节 Units 🔒 |
+| GET | `/api/works/:id` | 统一作品详情及 Units 🔒 |
+| GET | `/api/works/:id/units` | 按自然顺序返回作品目录中的卷、话及压缩包内部章节 Units 🔒 |
+| GET | `/api/catalog/items` | 兼容逻辑作品列表（目录作品与散本统一分页）🔒 |
 | GET | `/api/comics/:id` | 详情（无权限返回 403）🔒 |
 | PUT | `/api/comics/:id/favorite` | 切换收藏 🔒 |
 | PUT | `/api/comics/:id/rating` | 更新评分 🔒 |
@@ -153,29 +156,44 @@ Authorization: Bearer <token>
 | `contentType` | string | 否 | `comic` / `novel` |
 | `readingStatus` | string | 否 | `want` / `reading` / `finished` / `shelved` |
 | `libraryIds` | string | 否 | 逗号分隔的书库 ID。管理员按传入书库过滤；普通用户会与自身可访问书库取交集，不会越权 |
-| `excludeGrouped` | string | 否 | `true` 时排除已加入分组的作品 |
 | `uncategorized` | string | 否 | `true` 时仅返回无分类作品 |
 | `untagged` | string | 否 | `true` 时仅返回无标签作品 |
 | `page` | int | 否 | 页码，默认 `0` |
 | `pageSize` | int | 否 | 每页数量，默认 `0`（不分页） |
-| `seriesView` | string | 否 | `true` 时将目录作品成员折叠为书架兼容的虚拟目录作品条目；其他值或省略时仍返回普通作品记录 |
+| `seriesView` | string | 否 | `true` 时通过统一 Work 模型返回一部作品一条的兼容 DTO；其他值或省略时返回普通物理漫画记录 |
 
 - 需要登录。
 - 普通用户即使不传 `libraryIds`，也只返回自己可访问书库中的作品。
 - 普通用户传入无权限书库 ID 时会被过滤掉；交集为空时返回空列表。
 - 没有任何书库访问权限的普通用户返回空列表，不会退化成全库查询。
 - `sortBy=title` 时会按服务端维护的 `titleSortKey` 排序，效果上 `第2卷` 在 `第10卷` 前，常见中文标题按拼音顺序排列。
-- `seriesView=true` 专供统一书架展示：服务端先执行当前列表的权限和筛选条件，再把命中的目录作品成员折叠为一个虚拟条目。虚拟条目的 ID 为 `series-<seriesId>`，不是真实漫画 ID；`comicCount` 表示目录作品包含的阅读单元数。客户端应从该条目进入 `/api/series/:id`，不要把虚拟 ID 传给漫画详情、阅读或下载接口。
-- 折叠在分页之前完成，响应中的 `total`、`pageSize` 和 `totalPages` 均按折叠后的逻辑作品计算。需要明确区分散本和目录作品的选择器应优先使用 `/api/catalog/items`，避免解析虚拟 ID。
+- `seriesView=true` 是旧客户端兼容入口，响应与 `/api/works` 使用同一统一 Work DTO、权限过滤和分页语义；客户端应使用返回的 `id` 进入 `/api/works/:id`，并通过 Unit 的真实 `comicId` 读取物理内容。
+- 新客户端应直接使用 `/api/works`；需要兼容目录作品与散本选择器的场景可使用 `/api/catalog/items`。
 
-### 合集可选作品列表
+### 统一作品 Work API
+
+`/api/works` 是漫画客户端、书库页面和协议适配层使用的统一作品视图。它不会改变底层物理 `Comic`，而是在读取时建立：
+
+```text
+Work（作品） -> Unit（卷/话/内部章节） -> Page（页）
+```
+
+- 目录多话、多卷压缩包、单 ZIP/CBZ 内部章节和 PDF 都返回 Work。
+- 同一 Work 在列表中只出现一次；`itemCount` 是 Unit 数量。
+- `GET /api/works/:id` 返回同一个 Work 及其自然排序后的 `units`。
+- Unit 的 `comicId` 始终指向真实物理 Comic；`internalPath` 非空表示该 Unit 位于单个 ZIP/CBZ 内部。
+- 内部 Unit 使用 `startPage` 和 `pageCount` 表示其在物理 Comic 页面序列中的窗口。
+- Work ID 和 Unit ID 是稳定逻辑 ID，不能传给旧的 `/api/comics/:id`、下载或页面图片接口；读取物理内容仍使用 Unit 的 `comicId`。
+- Work API 使用普通 `canView` 书库权限；OPDS Work 目录另行要求 `canDownload`，两者不会互相回退。
+
+### 兼容逻辑作品列表
 
 ```http
 GET /api/catalog/items?contentType=comic&search=作品名&page=1&pageSize=12&sortBy=title&sortOrder=asc
 Authorization: Bearer <token>
 ```
 
-该接口用于合集创建等“选择作品”场景，在数据库中先生成逻辑作品，再执行计数、排序和分页：
+该兼容接口返回逻辑作品分页；新客户端应优先使用 `/api/works`：
 
 - 至少包含两个有效漫画阅读单元的目录作品返回一条 `kind=series` 记录，成员不会重复作为散本返回。
 - 单成员目录关系退回普通 `kind=comic` 记录，不会导致作品消失。
@@ -222,7 +240,7 @@ Authorization: Bearer <token>
 }
 ```
 
-`id` 是对应实体的真实 ID。创建合集时，应根据 `kind` 分别提交到 `comicIds` 或 `seriesIds`，不要添加或解析虚拟前缀。
+`id` 是对应实体的真实 ID，不要添加或解析虚拟前缀。
 
 ### 设置阅读状态
 
@@ -433,7 +451,7 @@ Content-Type: application/json
 {"lang":"zh"}
 ```
 
-服务端使用首个阅读单元的封面及前两页识别作品，并返回 `{"success":true,"recognized":...,"metadata":...}`。该接口要求已配置云端 AI。与合集刮削保持一致，三个接口均仅限管理员并要求启用刮削功能。应用接口成功时的 `series` 字段为更新后的 `SeriesSummary`。
+服务端使用首个阅读单元的封面及前两页识别作品，并返回 `{"success":true,"recognized":...,"metadata":...}`。该接口要求已配置云端 AI。三个接口均仅限管理员并要求启用刮削功能。应用接口成功时的 `series` 字段为更新后的 `SeriesSummary`。
 
 调整阅读单元结构：
 
@@ -483,147 +501,49 @@ Content-Type: application/json
 | PUT | `/api/comics/:id/categories` | 设置分类 🔒管理员 |
 | DELETE | `/api/comics/:id/categories` | 移除分类 🔒管理员 |
 
-## 📁 合并分组
+## Unified Works and removed ComicGroup API
 
-| 方法 | 路径 | 说明 |
-|:---|:---|:---|
-| GET | `/api/groups` | 分组列表（目录作品成员参与 contentType/category/tags/favoritesOnly/libraryIds 过滤与计数）🔒 |
-| GET | `/api/groups/comic-map` | 漫画-分组映射关系 |
-| GET | `/api/groups/:id` | 分组详情（分别返回 `seriesList` 与 `comics`）🔒 |
-| POST | `/api/groups` | 创建分组，可提交 `comicIds` 与 `seriesIds` 🔒管理员 |
-| PUT | `/api/groups/:id` | 更新分组 🔒管理员 |
-| DELETE | `/api/groups/:id` | 删除分组 🔒管理员 |
-| POST | `/api/groups/:id/comics` | 添加漫画到分组 🔒管理员 |
-| DELETE | `/api/groups/:id/comics/:comicId` | 从分组移除漫画 🔒管理员 |
-| POST | `/api/groups/:id/series` | 添加目录作品到分组 🔒管理员 |
-| DELETE | `/api/groups/:id/series/:seriesId` | 从分组移除目录作品 🔒管理员 |
-| PUT | `/api/groups/:id/series/reorder` | 合集内目录作品排序 🔒管理员 |
-| PUT | `/api/groups/:id/reorder` | 分组内漫画排序 🔒管理员 |
+The manga collection (`ComicGroup`) feature has been removed. `/api/groups` and all child paths are no longer registered and return `404`. Manga aggregation now uses the Work model. `ComicSeries` remains the directory relationship and stable metadata host; `UserGroup`, `UserGroupMember`, and `GroupLibraryAccess` remain unchanged for permissions.
 
-### 合集与目录作品
+## 可选目录层级（Work 原生）
 
-创建合集时可同时提交散本和目录作品，整个创建过程在同一个数据库事务中完成：
+`GET /api/libraries/:id/directories` 列出书库某一层的子目录。目录直接从 `LogicalWork.rootPath` 推导，不依赖 `ComicSeries`。需要当前用户对书库有查看权限。
 
-```http
-POST /api/groups
-Content-Type: application/json
+| 参数 | 说明 |
+|:---|:---|
+| `parent` | 父目录相对路径，空表示书库根；不接受 `..`、反斜杠或绝对路径 |
+| `page` / `pageSize` | 目录分页，默认 100，最大 500 |
 
-{
-  "name": "合集名称",
-  "comicIds": ["comic_xxx"],
-  "seriesIds": ["ser_xxx"]
-}
-```
-
-`comicIds` 和 `seriesIds` 均可省略或传空数组。目录作品也可以在合集创建后单独添加或移除：
-
-```http
-POST /api/groups/:id/series
-Content-Type: application/json
-
-{"seriesIds": ["ser_xxx"]}
-```
-
-```http
-DELETE /api/groups/:id/series/:seriesId
-```
-
-目录作品的展示顺序可通过完整 ID 列表更新：
-
-```http
-PUT /api/groups/:id/series/reorder
-Content-Type: application/json
-
-{"seriesIds": ["ser_first", "ser_second"]}
-```
-
-`seriesIds` 必须完整包含当前合集的全部目录作品，且不能重复或包含其他合集的目录作品；校验失败返回 `400`，原顺序保持不变。
-
-`GET /api/groups/:id` 将散本和目录作品分开返回：
+每个目录节点包含 `name`、`path`、`workCount`（该目录下所有层级的作品数）、`hasChildren`、`coverUrl`/`coverComicId`。单文件作品如果 `RootPath` 存的是文件名主干，会归回它的父目录，不会显示成文件夹。
 
 ```json
 {
-  "id": 1,
-  "name": "合集名称",
-  "comicCount": 3,
-  "seriesList": [
-    {
-      "id": "ser_xxx",
-      "title": "目录作品",
-      "rootRelativePath": "目录作品",
-      "coverComicId": "comic_001",
-      "coverUrl": "/api/comics/comic_001/thumbnail",
-      "sortIndex": 0,
-      "comics": []
-    }
+  "libraryId": "default",
+  "parent": "作者A",
+  "breadcrumbs": [{"name": "作者A", "path": "作者A"}],
+  "directories": [
+    {"name": "系列一", "path": "作者A/系列一", "workCount": 1, "hasChildren": false,
+     "coverComicId": "85c126f5210d"}
   ],
-  "comics": []
+  "total": 2, "page": 1, "pageSize": 100, "totalPages": 1
 }
 ```
 
-- `comicCount` 是当前用户可见的散本与目录作品成员去重后的阅读单元总数。
-- 普通用户的 `seriesList`、`seriesList[].comics` 和 `comics` 均按可查看书库过滤。
-- 普通用户无法访问合集内任何阅读单元时返回 `403`；管理员请求不存在的合集时返回 `404`。
-- `contentType=comic|novel` 可继续筛选详情；目录作品只参与漫画结果，小说仍以散本返回。
+`GET /api/works` 增加 `dir` 参数：存在该参数时只返回 `RootPath` 恰好等于该目录的作品；`dir=`（空值）表示书库根目录的散本。目录浏览时前端通常同时请求目录列表与这一层作品。
 
-### 分组元数据管理 🔒管理员
+## TXT 小说自定义分章规则
 
 | 方法 | 路径 | 说明 |
 |:---|:---|:---|
-| PUT | `/api/groups/:id/metadata` | 更新分组元数据 |
-| POST | `/api/groups/:id/inherit-metadata` | 从目录作品或首个直属阅读单元继承合集元数据 |
-| POST | `/api/groups/:id/preview-inherit` | 预览继承结果 |
-| POST | `/api/groups/:id/inherit-to-volumes` | 应用继承到卷 |
+| GET | `/api/novel/chapter-rules` | 系统预设与用户规则列表 |
+| POST | `/api/novel/chapter-rules/preview` | 用候选正则预览标题匹配，不落库 |
+| POST | `/api/novel/chapter-rules` | 新建规则 🔒管理员 |
+| PUT | `/api/novel/chapter-rules/:ruleId` | 修改规则 🔒管理员 |
+| DELETE | `/api/novel/chapter-rules/:ruleId` | 删除规则 🔒管理员 |
+| GET | `/api/comics/:id/chapter-rule` | 读取单书当前规则与可选列表 |
+| PUT | `/api/comics/:id/chapter-rule` | 设置单书规则（`auto` 或规则 ID）🔒管理权限 |
 
-### 系列级标签管理 🔒管理员
-
-| 方法 | 路径 | 说明 |
-|:---|:---|:---|
-| GET | `/api/groups/:id/tags` | 获取分组标签 |
-| PUT | `/api/groups/:id/tags` | 设置分组标签 |
-| POST | `/api/groups/:id/sync-tags` | 同步标签到子卷 |
-| POST | `/api/groups/:id/override-tags` | 覆盖标签到子卷 |
-| POST | `/api/groups/:id/ai-suggest-tags` | AI 标签建议 |
-
-### 系列级分类管理 🔒管理员
-
-| 方法 | 路径 | 说明 |
-|:---|:---|:---|
-| GET | `/api/groups/:id/categories` | 获取分组分类 |
-| PUT | `/api/groups/:id/categories` | 设置分组分类 |
-| POST | `/api/groups/:id/sync-categories` | 同步分类到子卷 |
-| POST | `/api/groups/:id/ai-suggest-categories` | AI 分类建议 |
-
-### 系列级元数据刮削 & AI 识别 🔒管理员
-
-| 方法 | 路径 | 说明 |
-|:---|:---|:---|
-| POST | `/api/groups/:id/scrape-metadata` | 刮削元数据 |
-| POST | `/api/groups/:id/apply-metadata` | 应用刮削的元数据 |
-| POST | `/api/groups/:id/ai-recognize` | AI 识别系列 |
-
-合集与目录作品各自维护元数据，规则如下：
-
-- 合集仅包含一个目录作品且没有直属阅读单元时，`POST /api/groups/:id/inherit-metadata` 会用目录作品填充合集的空白作者、简介、年份、出版社、语言、题材、状态、评分和标签；合集名称及已有字段不会被覆盖，封面会动态回退到目录作品封面。
-- 其他包含直属阅读单元的合集仍从首个直属阅读单元继承；没有直属阅读单元且目录作品数量不为 1 时返回 `400`。
-- `POST /api/groups/:id/apply-metadata` 的响应包含 `memberSyncAllowed` 和 `memberSyncSkipped`。纯直属阅读单元合集可使用 `syncTags`、`syncToVolumes`；只要合集包含目录作品，这两个同步选项就会被忽略，刮削结果只更新合集自身，避免覆盖目录作品及其成员。
-- `POST /api/groups/batch-scrape` 遵循相同规则；被跳过成员同步的结果包含 `memberSyncSkipped: true`。
-- AI 识别优先使用直属阅读单元封面；没有直属阅读单元时会使用首个目录作品成员的封面，识别结果仍只属于合集。
-
-### 批量操作 🔒管理员
-
-| 方法 | 路径 | 说明 |
-|:---|:---|:---|
-| POST | `/api/groups/auto-group-by-dir` | 按目录自动分组 |
-| POST | `/api/groups/auto-detect` | 自动检测可合并分组 |
-| POST | `/api/groups/batch-create` | 批量创建分组 |
-| POST | `/api/groups/batch-delete` | 批量删除分组 |
-| POST | `/api/groups/batch-scrape` | 批量刮削 |
-| POST | `/api/groups/merge` | 合并分组 |
-| POST | `/api/groups/export` | 导出分组 |
-| POST | `/api/groups/detect-dirty` | 检测脏数据 |
-| POST | `/api/groups/cleanup` | 清理分组 |
-| POST | `/api/groups/fix-name` | 修复名称 |
+`auto` 表示沿用内置自动识别；系统规则（`preset-*`）不可修改或删除。规则保存后，章节列表与章节内容接口会立即按新规则重新分章。
 
 ## 🖼️ 图片 & 内容
 
@@ -641,6 +561,14 @@ Content-Type: application/json
 | POST | `/api/comics/:id/warmup` | 页面预热 |
 | POST | `/api/comics/:id/warmup-done` | 预热完成 |
 | POST | `/api/thumbnails/manage` | 缩略图管理 🔒管理员 |
+
+### 页面预热与阅读会话
+
+`POST /api/comics/:id/warmup` 接收 `sessionId`、`startPage`（从 0 开始）和 `count`。建议预热接下来的 8 页，最多 30 页；`count: -1` 只续期会话，不执行解压。服务端合并重叠任务，并限制后台解压并发。
+
+客户端每次进入阅读界面生成新的 `sessionId`，阅读期间每 30 秒续期，退出或进入后台时向 `POST /api/comics/:id/warmup-done` 发送同一 `sessionId`。恢复阅读时使用新的 ID。会话按用户、作品和会话 ID 隔离，重复续期/结束不会累加锁；已结束会话的迟到心跳在回收前会被忽略。最后一次心跳满 120 秒后会话自动失效，不再阻止后台扫描。旧客户端不传 `sessionId` 时使用用户与作品对应的兼容会话，也会超时。
+
+`GET /api/comics/:id/page/:pageIndex` 支持 `ETag` 条件请求（304）和字节范围请求。缓存按源文件路径、大小和纳秒修改时间区分版本，响应使用 `Cache-Control: private, no-cache`；命中缓存仍检查访问权限。
 
 ### 页面与小说目录
 
@@ -717,7 +645,6 @@ Content-Type: application/json
 | POST | `/api/ai/batch-suggest-tags` | 批量标签建议 |
 | POST | `/api/ai/suggest-category` | 分类建议 |
 | POST | `/api/ai/batch-suggest-category` | 批量分类建议 |
-| POST | `/api/ai/enhance-group-detect` | AI 增强分组检测 |
 | POST | `/api/ai/verify-duplicates` | AI 重复验证 |
 | POST | `/api/ai/recommend-goal` | AI 推荐阅读目标 |
 
@@ -819,15 +746,19 @@ Content-Type: application/json
 | 方法 | 路径 | 说明 |
 |:---|:---|:---|
 | GET | `/api/opds` | OPDS 根目录 |
-| GET | `/api/opds/all` | 全部漫画 |
+| GET | `/api/opds/all` | 全部可下载 Work，一作品一条 |
+| GET | `/api/opds/works` | 统一 Work 导航（规范入口） |
+| GET | `/api/opds/works/:id` | Work 的 Unit acquisition Feed |
 | GET | `/api/opds/recent` | 最近更新 |
 | GET | `/api/opds/favorites` | 收藏列表 |
-| GET | `/api/opds/series` | 合集导航列表 |
-| GET | `/api/opds/series/:id` | 合集内漫画列表 |
-| GET | `/api/opds/series/:id/cover` | 合集封面 |
+| GET | `/api/opds/series` | 兼容入口，与 Work 导航一致 |
+| GET | `/api/opds/series/:id` | Work ID 优先；旧 ComicSeries ID 兼容 |
+| GET | `/api/opds/series/:id/cover` | 旧 ComicSeries 封面兼容接口 |
 | GET | `/api/opds/search.xml` | OpenSearch 搜索描述 |
 | GET | `/api/opds/search` | OPDS 搜索 |
 | GET | `/api/opds/cover/:id` | OPDS 漫画封面 |
+| GET | `/api/opds/work-cover/:id` | Work 独立封面（与 Work API 元数据封面一致） |
+| GET | `/api/opds/unit-cover/:id?page=N` | 内部 Unit 独立封面（物理 Comic 的绝对页） |
 | GET | `/api/opds/stream/:id` | OPDS-PSE 1.2 逐页 JPEG |
 | GET/HEAD | `/api/opds/download/:id/:filename` | 下载原始文件，支持字节范围请求 |
 | GET/HEAD | `/api/opds/download/:id` | 兼容旧版下载地址 |
@@ -841,24 +772,29 @@ Content-Type: application/json
 ### OPDS 1.2
 
 - **认证**：支持浏览器 Session Cookie、`Authorization: Bearer <API Key>`，以及“用户名 + API Key”形式的 HTTP Basic Auth。
-- **内容范围**：以书库类型为边界，只返回所属 `Library.type=comic` 且书库已启用的内容；`Library.type=novel` 的小说书库整体不接入 OPDS。单本内容的 `Comic.type` 不参与此过滤，因此漫画书库中的 EPUB、MOBI 或 AZW3 仍可进入目录。
+- **统一 Work 目录**：`/api/opds/all`、`/api/opds/works` 和 `/api/opds/series` 都先按 Work 聚合并返回 `kind=navigation`，一部作品只出现一个条目。三个入口使用同一权限范围和同一 Work ID；条目统一链接到 `/api/opds/works/:workId`。
+- **Unit Feed**：`/api/opds/works/:workId` 返回 `kind=acquisition`，每个卷、话、PDF 全文或 ZIP/CBZ 内部章节对应一个 Unit 条目。Unit Atom ID 使用稳定 Unit ID，不会因多个内部章节共用同一个物理 Comic 而重复。
+- **物理内容链接**：Unit 的 acquisition、封面和 PSE stream 继续使用真实 `comicId`，不会把 Work ID 或 Unit ID 伪装成可下载文件 ID。单 ZIP/CBZ 的多个内部 Unit 因而可以共享同一个原文件下载地址，同时拥有不同的逐页窗口。
+- **文件夹 Unit**：散图文件夹没有可直接下载的单一原文件，因此只发布基于真实 `comicId` 的 PSE stream，不伪造 acquisition 下载链接；ZIP、CBZ、PDF 等文件型 Unit 同时发布原文件 acquisition 和 PSE。
+- **内容范围**：`all`、`works`、`series`、`recent`、`favorites` 和 `search` 均使用统一 Work 模型，只聚合所属 `Library.type=comic`、书库已启用且 `Comic.type=comic` 的内容；`Library.type=novel` 的小说书库整体不接入 OPDS。`recent` 按 Work 内最新 `addedAt` 排序，`favorites` 保留“任一 Unit/Series 收藏即收藏 Work”的语义，`search` 可命中 Work 元数据或 Unit 标题。
+- **元数据一致性**：OPDS 与 `/api/works` 使用同一 Work 加载和 `ApplySeriesMetadata` 流程，作品标题、作者、简介、语言、出版社、年份、标签和封面保持一致；Atom `updated` 使用 Comic/ComicSeries 的实际更新时间。
 - **文件格式**：CBZ/ZIP、CBR/RAR、CB7/7Z、PDF、EPUB、MOBI、AZW3、TXT 和 HTML/HTM。文件格式只决定 acquisition 媒体类型，不改变书库类型边界。
 - **分段下载**：下载接口支持 `HEAD` 和 HTTP Range。合法范围请求返回 `206 Partial Content`、`Content-Range` 与分段 `Content-Length`，便于客户端读取大型 CBZ/PDF 的尾部目录。
 - **下载发现**：Feed 中的 acquisition URL 以经过转义的真实文件名结尾，并通过 Atom `length` 属性提供文件字节数。旧版不带文件名的下载地址继续可用。
 - **媒体类型**：CBZ/ZIP、CBR/RAR、CB7/7Z 和 PDF 分别使用 `application/vnd.comicbook+zip`、`application/x-cbr`、`application/x-cb7` 和 `application/pdf`；EPUB、MOBI、AZW3、TXT 和 HTML/HTM 分别使用 `application/epub+zip`、`application/x-mobipocket-ebook`、`application/vnd.amazon.mobi8-ebook`、`text/plain` 和 `text/html`。
 - **权限**：OPDS 是获取目录，只返回当前用户拥有 `canDownload` 权限的书库内容。公开书库或仅有 `canView` 权限不会自动获得 OPDS 下载权限。
-- **合集导航**：根目录包含 `/api/opds/series` 入口。该接口返回 `kind=navigation`，每个合集链接到 `/api/opds/series/:id` 获取 Feed；合集内按现有篇章和成员顺序扁平排列，篇章名会作为条目标题前缀。
-- **合集过滤**：合集及成员使用与普通 OPDS 条目相同的 `canDownload`、漫画书库和文件格式过滤。漫画书库中的 EPUB、MOBI、AZW3 等受支持成员会计入合集；过滤后少于两本的合集不会显示，无权访问或不存在的合集 ID 返回 `404`。
-- **合集关系**：属于合集的普通漫画条目带有标准 `rel=collection` 链接，指向对应合集 Feed。客户端是否据此自动分组取决于客户端实现。
-- **直链保护**：封面与下载接口都会重新校验身份、下载权限、文件格式和书库状态。小说书库中的条目或不支持格式的 ID 返回 `404`，无下载权限返回 `403`；合集封面同样只会解析为当前用户可下载的成员封面。
-- **OPDS-PSE 1.2**：可逐页阅读的漫画条目额外提供 `rel=http://vaemendis.net/opds-pse/stream` 链接和 `pse:count` 页数。原始 acquisition 下载链接继续保留，旧客户端行为不变。
+- **Series 兼容**：`/api/opds/series` 不再建立另一套聚合结果，而是统一 Work 目录的兼容别名。`/api/opds/series/:id` 收到 Work ID 时返回同一 Unit Feed；收到旧 ComicSeries ID 时仍按旧结构返回，避免已有客户端书签立即失效。
+- **直链保护**：Work 列表、Unit Feed、封面、PSE 和下载都以当前用户的 `canDownload` 书库集合为边界。没有任何下载权限时返回空目录，不会退回全库；公开或仅可查看书库不会泄漏。封面、PSE 与下载接口还会再次校验漫画、书库状态和下载权限。
+- **OPDS-PSE 1.2**：可逐页阅读的漫画条目提供 `rel=http://vaemendis.net/opds-pse/stream` 链接和 `pse:count` 页数。普通 CBZ/ZIP/PDF Unit 保留物理文件 acquisition；单个 ZIP/CBZ 内拆出的虚拟 Unit 仅发布带 `startPage/pageCount` 的 PSE，不重复发布多个指向同一整包文件的下载链接。
+- **封面**：Work 条目使用 `/api/opds/work-cover/:workId`；普通物理 Unit 使用 Comic 封面；ZIP/CBZ 内部 Unit 使用 `/api/opds/unit-cover/:comicId?page=:startPage`，因此不同章节不会全部指向同一张整包封面。
 - **逐页范围**：PSE 链接只提供给 `Comic.type=comic`、`pageCount>0` 且可按图片页面解析的 CBZ/ZIP、CBR/RAR、CB7/7Z、PDF，以及已识别为图片漫画的 EPUB、MOBI、AZW3。文本小说、TXT 和 HTML 仍可通过原始 acquisition 链接下载，但不会发布 PSE 链接。
+- **内部 Unit 页窗口**：单 ZIP/CBZ 内部 Unit 的 PSE 模板会附带 `startPage` 和 `pageCount`。客户端仍从 `page=0` 开始请求；服务端将其映射到物理 Comic 的 `startPage + page`，并禁止越过该 Unit 的 `pageCount`。
 - **逐页图片**：`/api/opds/stream/:id` 固定返回 `image/jpeg`。JPEG 原页在无需缩小时直接返回；其他图片格式和 PDF 渲染结果会保持宽高比转换为 JPEG，不放大、不裁剪。
 - **逐页缓存**：转换结果按作品、源文件版本、页码和宽度缓存在页面缓存目录中，支持 `ETag` 和私有缓存。源文件大小或修改时间变化后不会继续命中旧版本缓存。
-- **阅读位置**：PSE 链接可包含当前用户独立的 `pse:lastRead` 和 `pse:lastReadDate`。`lastRead` 从 1 开始；未开始阅读时省略。OPDS-PSE 没有标准进度回写接口，页面请求本身不会更新阅读进度，以免把客户端预加载误记为已阅读。
-- **Feed 类型**：`/api/opds` 和 `/api/opds/series` 返回 `kind=navigation`；合集详情、列表与搜索返回 `kind=acquisition`。
+- **阅读位置**：PSE 链接可包含当前用户独立的 `pse:lastRead` 和 `pse:lastReadDate`。`lastRead` 从 1 开始；内部 Unit 会先把物理 Comic 进度换算为 Unit 内相对页码，未开始阅读时省略。OPDS-PSE 没有标准进度回写接口，页面请求本身不会更新阅读进度，以免把客户端预加载误记为已阅读。
+- **Feed 类型**：`/api/opds`、`all`、`works`、`series`、`recent`、`favorites` 和 `search` 返回 `kind=navigation`；Work Unit Feed 返回 `kind=acquisition`。
 - **搜索发现**：根目录通过 `rel=search` 指向 `/api/opds/search.xml`，搜索模板使用 `/api/opds/search?q={searchTerms}`。
-- **分页**：`all`、`recent`、`favorites`、`series`、合集详情和 `search` 支持 `page`、`pageSize`。默认每页 100 条，`pageSize` 最大 500；响应包含 OpenSearch 统计及 `first`、`last`、`previous`、`next` 链接。
+- **分页**：`all`、`works`、`series`、Work Unit Feed、`recent`、`favorites` 和 `search` 支持 `page`、`pageSize`。默认每页 100 条，`pageSize` 最大 500；响应包含 OpenSearch 统计及 `first`、`last`、`previous`、`next` 链接。
 - **收藏隔离**：`favorites` 读取当前用户的 `UserComicState`，不会混用其他用户或旧的全局收藏字段。
 - **获取方式**：条目提供受认证保护的标准 acquisition 文件链接，不声明 `open-access`；符合逐页条件的漫画会同时提供 OPDS-PSE 1.2 链接。
 
@@ -881,6 +817,8 @@ Content-Type: application/json
 | `id` | path | string | 是 | 漫画 ID |
 | `page` | query | integer | 是 | 从 0 开始的页面索引 |
 | `width` | query | integer | 否 | 最大输出宽度，范围 1～4096；省略或传 0 使用默认上限，只缩小、不放大 |
+| `startPage` | query | integer | 否 | 内部 Unit 在物理 Comic 中的起始页；通常由 OPDS Feed 自动提供 |
+| `pageCount` | query | integer | 否 | 内部 Unit 的页数边界；传入后 `page >= pageCount` 返回 `404` |
 
 ### `POST /api/upload`
 
@@ -976,6 +914,8 @@ Content-Type: application/json
 
 ## 📋 扫描规则 🔒管理员
 
+`/api/scan-rules` 的 `filters.excludePathRegex` 只过滤已入库作品的 AI 识别与自动整理，不阻止文件扫描入库。入库排除请使用下方独立的 `/api/scan-exclusions`。
+
 | 方法 | 路径 | 说明 |
 |:---|:---|:---|
 | GET | `/api/scan-rules` | 获取扫描规则 |
@@ -985,6 +925,19 @@ Content-Type: application/json
 | POST | `/api/scan-rules/restore-titles` | 恢复原标题 |
 | GET | `/api/scan-rules/logs` | 规则应用日志 |
 | GET | `/api/scan-rules/progress` | 应用进度 |
+
+### 扫描入库排除 🔒管理员
+
+扫描排除规则使用书库根目录下的相对路径，路径分隔符统一为 `/`。匹配目录时跳过整个目录；规则同时用于定时扫描、立即扫描、单书库扫描和文件监听。规则留空表示不排除。保存规则不会自动删除已入库作品。
+
+| 方法 | 路径 | 说明 |
+|:---|:---|:---|
+| GET | `/api/scan-exclusions` | 获取当前入库排除正则，响应为 `{ "excludePathRegex": "..." }` |
+| PUT | `/api/scan-exclusions` | 保存规则，请求体为 `{ "excludePathRegex": "(?i)(^|/)(\\.[^/]*|thumbs?)(/|$)" }`；无效正则返回 400 |
+| POST | `/api/scan-exclusions/preview` | 预览指定正则，请求体同 PUT；返回磁盘匹配路径与已入库匹配项的数量、最多 50 条样例、不可访问根目录及 `matchHash`。匹配目录按一项统计，不展开子文件 |
+| POST | `/api/scan-exclusions/cleanup` | 清理已入库匹配项，请求体为 `{ "matchHash": "预览返回值", "confirm": true }`；仅允许清理**当前已保存规则**匹配的记录，结果变化或扫描进行中返回 409 |
+
+清理只删除数据库中的作品及其关联元数据、合集关联、阅读记录；**不会删除磁盘文件**。移除规则后文件可重新入库，但被清理的阅读记录不会恢复。建议先保存规则，再重新预览并确认清理。
 
 ## 💾 存储管理 🔒管理员
 
@@ -1119,7 +1072,7 @@ Content-Type: application/json
 }
 ```
 
-修复在数据库事务中合并标签、分类、分组、用户阅读状态、阅读会话和元数据日志，不删除或移动源文件。存在完全相同的根目录冲突时，必须通过 `rootOwners` 明确选择每个目录保留在哪个书库；记录合并完成后再修改其他书库的重复路径。未提供完整选择时返回 `409 Conflict`。
+修复在数据库事务中合并标签、分类、用户阅读状态、阅读会话和元数据日志，不删除或移动源文件。存在完全相同的根目录冲突时，必须通过 `rootOwners` 明确选择每个目录保留在哪个书库；记录合并完成后再修改其他书库的重复路径。未提供完整选择时返回 `409 Conflict`。
 
 ### 当前用户可访问书库
 

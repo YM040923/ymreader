@@ -6,7 +6,6 @@
  */
 
 import type { ScraperState } from "./scraper-types";
-import { BATCH_SCRAPE_FIELDS } from "./scraper-types";
 
 /* ── 模块级状态 ── */
 let state: ScraperState = {
@@ -20,7 +19,6 @@ let state: ScraperState = {
   currentProgress: null,
   batchDone: null,
   completedItems: [],
-  showResults: true,
   // 书库管理
   activeTab: "scrape",
   libraryItems: [],
@@ -55,17 +53,6 @@ let state: ScraperState = {
   helpPanelOpen: false,
   helpSearchQuery: "",
   // 合集管理
-  collectionPanelOpen: false,
-  collectionGroups: [],
-  collectionGroupsLoading: false,
-  collectionDetail: null,
-  collectionDetailLoading: false,
-  collectionAutoSuggestions: [],
-  collectionAutoLoading: false,
-  collectionCreateDialog: false,
-  collectionAddToGroupDialog: false,
-  collectionEditingId: null,
-  collectionEditingName: "",
   // 文件夹模式
   viewMode: "list",
   folderTree: null,
@@ -75,43 +62,7 @@ let state: ScraperState = {
   folderScrapeRunning: false,
   folderScrapeProgress: null,
   folderScrapeDone: null,
-  // 系列模式
-  scraperGroups: [],
-  scraperGroupsLoading: false,
-  scraperGroupFocusedId: null,
-  scraperGroupSelectedIds: new Set<number>(),
-  scraperGroupMetaFilter: "all",
-  scraperGroupSortBy: "name",
-  scraperGroupSortAsc: true,
-  scraperGroupSearch: "",
-  scraperGroupContentType: "",
-  // 系列分页
-  groupPage: 1,
-  groupPageSize: 20,
-  // 系列批量刮削
-  groupBatchRunning: false,
-  groupBatchProgress: null,
-  groupBatchDone: null,
-  // 批量在线刮削
-  groupBatchScrapeDialogOpen: false,
-  groupBatchScrapeMode: "online" as const,
-  groupBatchScrapeFields: new Set([
-    "author", "description", "genre", "publisher", "language", "year", "cover", "tags",
-  ]),
-  groupBatchScrapeOverwrite: true,
-  groupBatchScrapeSyncTags: true,
-  groupBatchScrapeSyncToVolumes: true,
-  groupBatchScrapeSources: ["anilist", "bangumi", "mangadex", "mangaupdates", "kitsu"],
-  groupBatchScrapePreview: null,
-  groupBatchScrapePreviewLoading: false,
-  groupBatchScrapeApplying: false,
-  groupBatchScrapeResult: null,
-  // 脏数据检测与清理
-  dirtyIssues: [],
-  dirtyStats: null,
-  dirtyDetecting: false,
-  dirtyCleaning: false,
-  cleanupResult: null,
+
 };
 
 const listeners = new Set<() => void>();
@@ -142,4 +93,3 @@ export function getState(): ScraperState {
 }
 
 // 导出 BATCH_SCRAPE_FIELDS 以便其他模块使用
-export { BATCH_SCRAPE_FIELDS };

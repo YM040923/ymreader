@@ -8,6 +8,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/reader_image_loader.dart';
+import '../services/server_route_service.dart';
+
 // ============================================================
 // 常量 & 全局变量
 // ============================================================
@@ -17,6 +20,18 @@ const String _kServerHistoryKey = 'server_history';
 
 /// 全局持久化 CookieJar（登录状态保持）
 late final PersistCookieJar persistCookieJar;
+
+/// Keep one HTTP adapter alive so successive pages reuse the connection.
+final readerImageLoader = ReaderImageLoader(dio: _createReaderImageDio());
+
+Dio _createReaderImageDio() {
+  final dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 10),
+    receiveTimeout: const Duration(seconds: 60),
+  ));
+  if (!kIsWeb) dio.interceptors.add(CookieManager(persistCookieJar));
+  return dio;
+}
 
 /// 初始化持久化 CookieJar（在 main 中调用）
 Future<void> initCookieJar() async {
@@ -44,7 +59,11 @@ class ApiClient {
   late final Dio _dio;
   late final PersistCookieJar _cookieJar;
   String _baseUrl = '';
+
+  /// Stable identity for local reading positions across LAN/WAN switches.
+  String libraryServerUrl = '';
   OnUnauthorizedCallback? onUnauthorized;
+  Future<String?> Function(String failedUrl)? onConnectionFailure;
 
   ApiClient({this.onUnauthorized}) {
     _cookieJar = persistCookieJar;
@@ -62,6 +81,7 @@ class ApiClient {
       _dio.interceptors.add(CookieManager(_cookieJar));
     }
     _dio.interceptors.add(_LogInterceptor());
+    _dio.interceptors.add(_RouteFailoverInterceptor(this));
     _dio.interceptors.add(_AuthInterceptor(this));
   }
 
@@ -70,12 +90,14 @@ class ApiClient {
 
   /// 设置服务器地址
   void setBaseUrl(String url) {
+    if (_baseUrl != url) readerImageLoader.clear();
     _baseUrl = url.endsWith('/') ? url.substring(0, url.length - 1) : url;
     _dio.options.baseUrl = '$_baseUrl/api';
   }
 
   /// 清除所有 Cookie（退出登录时调用）
   Future<void> clearCookies() async {
+    readerImageLoader.clear();
     await _cookieJar.deleteAll();
   }
 
@@ -88,7 +110,8 @@ class ApiClient {
     Map<String, dynamic>? queryParameters,
     Options? options,
   }) {
-    return _dio.get<T>(path, queryParameters: queryParameters, options: options);
+    return _dio.get<T>(path,
+        queryParameters: queryParameters, options: options);
   }
 
   Future<Response<T>> post<T>(
@@ -152,12 +175,53 @@ class ApiClient {
   PersistCookieJar get cookieJar => _cookieJar;
 }
 
+class _RouteFailoverInterceptor extends Interceptor {
+  final ApiClient client;
+  _RouteFailoverInterceptor(this.client);
+
+  @override
+  void onError(DioException error, ErrorInterceptorHandler handler) async {
+    final request = error.requestOptions;
+    // Only replay reads. A write may have reached the server before timing out.
+    if (isRouteConnectionFailure(error) &&
+        ['GET', 'HEAD'].contains(request.method) &&
+        request.extra['routeRetried'] != true &&
+        client.onConnectionFailure != null) {
+      try {
+        final failed = request.baseUrl.endsWith('/api')
+            ? request.baseUrl.substring(0, request.baseUrl.length - 4)
+            : '';
+        final alternate = await client.onConnectionFailure!(failed);
+        if (alternate != null && alternate != failed) {
+          final headers = Map<String, dynamic>.from(request.headers)
+            ..remove('Cookie')
+            ..remove('cookie');
+          final response = await client.dio.fetch<dynamic>(request.copyWith(
+            baseUrl: '$alternate/api',
+            headers: headers,
+            extra: {...request.extra, 'routeRetried': true},
+          ));
+          handler.resolve(response);
+          return;
+        }
+      } on DioException catch (retryError) {
+        handler.next(retryError);
+        return;
+      } catch (_) {
+        // Keep the original connection error if route selection cannot finish.
+      }
+    }
+    handler.next(error);
+  }
+}
+
 /// 日志拦截器
 class _LogInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     final cookie = options.headers['cookie'] ?? options.headers['Cookie'] ?? '';
-    print('[API] ${options.method} ${options.uri} [Cookie: ${cookie.toString().isNotEmpty ? cookie.toString().substring(0, cookie.toString().length.clamp(0, 60)) : "(none)"}]');
+    print(
+        '[API] ${options.method} ${options.uri} [Cookie: ${cookie.toString().isNotEmpty ? cookie.toString().substring(0, cookie.toString().length.clamp(0, 60)) : "(none)"}]');
     handler.next(options);
   }
 
@@ -170,7 +234,8 @@ class _LogInterceptor extends Interceptor {
     if (path.contains('/auth/login') || path.contains('/auth/register')) {
       print('[API] Response headers: ${response.headers.map}');
       final bodyStr = response.data?.toString() ?? '';
-      print('[API] Response body: ${bodyStr.substring(0, bodyStr.length.clamp(0, 200))}');
+      print(
+          '[API] Response body: ${bodyStr.substring(0, bodyStr.length.clamp(0, 200))}');
     }
     // 打印 Set-Cookie 头
     final setCookie = response.headers['set-cookie'];
@@ -180,7 +245,8 @@ class _LogInterceptor extends Interceptor {
       }
     } else {
       if (path.contains('/auth/login') || path.contains('/auth/register')) {
-        print('[API] WARNING: No Set-Cookie header in login/register response!');
+        print(
+            '[API] WARNING: No Set-Cookie header in login/register response!');
       }
     }
     handler.next(response);
@@ -188,12 +254,25 @@ class _LogInterceptor extends Interceptor {
 
   @override
   void onError(DioException err, ErrorInterceptorHandler handler) {
-    print('[API] ERROR ${err.response?.statusCode} ${err.requestOptions.uri}: ${err.message}');
+    print(
+        '[API] ERROR ${err.response?.statusCode} ${err.requestOptions.uri}: ${err.message}');
     // 打印错误响应的 headers 和 body（调试 401）
     if (err.response?.statusCode == 401) {
       print('[API] 401 Response headers: ${err.response?.headers.map}');
       final bodyStr = err.response?.data?.toString() ?? '';
-      print('[API] 401 Response body: ${bodyStr.substring(0, bodyStr.length.clamp(0, 200))}');
+      print(
+          '[API] 401 Response body: ${bodyStr.substring(0, bodyStr.length.clamp(0, 200))}');
+    }
+    // 400 一般是服务端拒绝了参数，把请求体和错误原因打出来才能一次定位。
+    // 认证类请求的请求体含明文密码，只打路径和响应，不落 logcat。
+    if (err.response?.statusCode == 400) {
+      final path = err.requestOptions.path;
+      final isAuth = path.contains('/auth/');
+      if (!isAuth) {
+        print('[API] 400 request body: ${err.requestOptions.data}');
+      }
+      print(
+          '[API] 400 ${isAuth ? 'auth ' : ''}response body: ${err.response?.data}');
     }
     handler.next(err);
   }
@@ -209,7 +288,9 @@ class _AuthInterceptor extends Interceptor {
 
   @override
   void onError(DioException err, ErrorInterceptorHandler handler) {
-    if (err.response?.statusCode == 401 && !_isHandling401) {
+    if (err.response?.statusCode == 401 &&
+        !_isHandling401 &&
+        err.requestOptions.baseUrl == '${_client.baseUrl}/api') {
       _isHandling401 = true;
       // 排除登录/注册/健康检查等不需要认证的接口
       final path = err.requestOptions.path;
@@ -241,26 +322,22 @@ final apiClientProvider = Provider<ApiClient>((ref) {
       // 使用 Future.microtask 避免在 build 阶段修改 state
       Future.microtask(() {
         try {
-          // 动态导入会导致循环依赖，所以这里通过 ref 间接访问
-          // authProvider 在 auth_provider.dart 中定义
-          // 这里只清除 cookie，让 checkAuth 自然失败
-          persistCookieJar.deleteAll();
-          // 通知 serverUrlProvider 触发重建（间接触发 authProvider 重新检查）
-          final url = ref.read(serverUrlProvider);
-          ref.read(serverUrlProvider.notifier).state = '';
-          Future.delayed(const Duration(milliseconds: 100), () {
-            ref.read(serverUrlProvider.notifier).state = url;
-          });
+          ref.read(authInvalidationProvider.notifier).state++;
         } catch (_) {}
       });
     },
   );
-  final serverUrl = ref.watch(serverUrlProvider);
+  // Keep the Dio instance alive: readers retain API objects while routes change.
+  ref.listen<String>(serverUrlProvider, (_, url) => client.setBaseUrl(url));
+  final serverUrl = ref.read(serverUrlProvider);
   if (serverUrl.isNotEmpty) {
     client.setBaseUrl(serverUrl);
   }
+  ref.onDispose(() => client.dio.close());
   return client;
 });
+
+final authInvalidationProvider = StateProvider<int>((ref) => 0);
 
 /// 服务器地址 Provider
 final serverUrlProvider = StateProvider<String>((ref) => '');
@@ -319,7 +396,9 @@ Future<bool> testServerConnection(String url) async {
 /// 获取完整的图片 URL
 String getImageUrl(String serverUrl, String comicId,
     {int? page, bool thumbnail = false}) {
-  final cleanUrl = serverUrl.endsWith('/') ? serverUrl.substring(0, serverUrl.length - 1) : serverUrl;
+  final cleanUrl = serverUrl.endsWith('/')
+      ? serverUrl.substring(0, serverUrl.length - 1)
+      : serverUrl;
   if (thumbnail) {
     return '$cleanUrl/api/comics/$comicId/thumbnail';
   }
@@ -366,7 +445,9 @@ Future<List<ServerRecord>> loadServerHistory() async {
   if (raw == null || raw.isEmpty) return [];
   try {
     final list = jsonDecode(raw) as List;
-    return list.map((e) => ServerRecord.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => ServerRecord.fromJson(e as Map<String, dynamic>))
+        .toList();
   } catch (_) {
     return [];
   }
@@ -395,4 +476,42 @@ Future<void> removeServerRecord(String url) async {
   history.removeWhere((r) => r.url == url);
   final json = jsonEncode(history.map((e) => e.toJson()).toList());
   await prefs.setString(_kServerHistoryKey, json);
+}
+
+/// Renders a transport failure as one short Chinese sentence.
+///
+/// `DioException.toString()` is several paragraphs of English boilerplate, and
+/// screens that interpolated it raw filled the whole viewport with it.
+String apiErrorLabel(Object error) {
+  if (error is DioException) {
+    switch (error.response?.statusCode) {
+      case 400:
+        return _serverErrorText(error) ?? '请求无效，请检查选择后重试';
+      case 401:
+        return '登录已失效，请重新登录';
+      case 403:
+        return '没有权限执行该操作';
+      case 404:
+        return '作品已不存在，可能刚被合并或移走';
+      case 503:
+        return '服务器正忙，请稍后重试';
+    }
+    if (error.type == DioExceptionType.connectionTimeout ||
+        error.type == DioExceptionType.receiveTimeout) {
+      return '连接超时，请检查网络后重试';
+    }
+    return '网络异常，请稍后重试';
+  }
+  return '操作失败，请稍后重试';
+}
+
+/// Surfaces the `error` field the Go handlers return for rejected requests,
+/// which is already Chinese and far more useful than the transport text.
+String? _serverErrorText(DioException error) {
+  final data = error.response?.data;
+  if (data is Map && data['error'] is String) {
+    final message = (data['error'] as String).trim();
+    if (message.isNotEmpty && !message.startsWith('<')) return message;
+  }
+  return null;
 }

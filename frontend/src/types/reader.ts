@@ -1,5 +1,5 @@
 // Comic reading modes (no "text" — novels use a dedicated reader)
-export type ComicReadingMode = "single" | "double" | "webtoon";
+export type ComicReadingMode = "single" | "double" | "webtoon" | "strip";
 
 // Legacy alias — kept for backward compatibility
 export type ReadingMode = ComicReadingMode | "text";
@@ -32,6 +32,8 @@ export interface ReaderOptions {
   progressTracking: boolean;
   // 无限滚动（webtoon 模式）
   infiniteScroll: boolean;
+  // 长条模式下把后续话直接拼接在当前话后面
+  continuousReading: boolean;
   // 自动翻页间隔（秒），0 表示禁用
   autoPageInterval: number;
   // 显示页面翻译按钮
@@ -46,20 +48,25 @@ export interface ReaderOptions {
   imageFilterPreset: string | null;
   // 真实翻页效果
   pageFlipEffect: "none" | "realistic";
+  // 阅读器背景：跟随全站主题，或固定日间/夜间
+  readerBackground: "system" | "day" | "night";
+  detailCoverMode: "floating" | "flat";
+  detailRecall: boolean;
 }
 
 export const defaultReaderOptions: ReaderOptions = {
   fitMode: "container",
   containerWidth: "",
-  mode: "single",
+  mode: "strip",
   doubleCoverAlone: false,
   doublePageNoGap: true,
-  direction: "ltr",
-  preloadCount: 2,
+  direction: "rtl",
+  preloadCount: 6,
   headerVisible: true,
   defaultOverlay: false,
   progressTracking: true,
   infiniteScroll: false,
+  continuousReading: true,
   autoPageInterval: 10,
   showTranslate: true,
   showAIChat: true,
@@ -68,6 +75,9 @@ export const defaultReaderOptions: ReaderOptions = {
   imageGrayscale: 0,
   imageFilterPreset: null,
   pageFlipEffect: "none",
+  readerBackground: "system",
+  detailCoverMode: "floating",
+  detailRecall: true,
 };
 
 export interface ReaderSettings {
@@ -78,8 +88,8 @@ export interface ReaderSettings {
 }
 
 export const defaultReaderSettings: ReaderSettings = {
-  mode: "single",
-  direction: "ltr",
+  mode: "strip",
+  direction: "rtl",
   fitMode: "contain",
   showPageNumber: true,
 };

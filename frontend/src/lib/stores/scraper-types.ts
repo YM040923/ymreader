@@ -11,11 +11,21 @@ export interface ProgressItem {
   total: number;
   comicId: string;
   filename: string;
+  displayTitle?: string;
+  title?: string;
+  workTitle?: string;
+  entityType?: "work" | "comic";
+  entityId?: string;
+  libraryId?: string;
   step?: string;
   status?: string;
   source?: string;
+  coverUrl?: string;
   message?: string;
   matchTitle?: string;
+  fieldSources?: Record<string, string>;
+  coverOnly?: boolean;
+  searchDetail?: string;
   resultsCount?: number;
   parsed?: {
     title?: string;
@@ -37,6 +47,8 @@ export interface BatchDone {
   total: number;
   success: number;
   failed: number;
+  skipped?: number;
+  partial?: number;
 }
 
 export interface MetadataStats {
@@ -65,6 +77,12 @@ export interface LibraryItemCategory {
 
 export interface LibraryItem {
   id: string;
+  libraryId?: string;
+  entityType: "work" | "comic";
+  representativeComicId?: string;
+  coverUrl?: string;
+  needsOnlineCover?: boolean;
+  itemCount?: number;
   title: string;
   filename: string;
   author: string;
@@ -122,41 +140,6 @@ export interface AIChatQuickCommand {
 }
 
 /* ── 合集管理相关类型 ── */
-export interface CollectionGroup {
-  id: number;
-  name: string;
-  coverUrl: string;
-  sortOrder: number;
-  createdAt: string;
-  updatedAt: string;
-  comicCount: number;
-}
-
-export interface CollectionGroupDetail extends CollectionGroup {
-  comics: CollectionGroupComic[];
-}
-
-export interface CollectionGroupComic {
-  id: string;
-  filename: string;
-  title: string;
-  pageCount: number;
-  fileSize: number;
-  lastReadPage: number;
-  totalReadTime: number;
-  coverUrl: string;
-  sortIndex: number;
-  readingStatus: string;
-  lastReadAt: string | null;
-}
-
-export interface AutoDetectSuggestion {
-  name: string;
-  comicIds: string[];
-  titles: string[];
-}
-
-/* ── 引导教程系统相关类型 ── */
 export interface GuideStep {
   id: string;
   /** 高亮目标元素的 CSS 选择器 */
@@ -172,7 +155,7 @@ export interface GuideStep {
 }
 
 /* ── 文件夹模式相关类型 ── */
-export type ViewMode = "list" | "folder" | "group";
+export type ViewMode = "list" | "folder";
 
 export interface MetadataFolderFile {
   id: string;
@@ -199,92 +182,11 @@ export interface MetadataFolderNode {
 }
 
 /* ── 系列模式相关类型 ── */
-export interface ScraperGroup {
-  id: number;
-  name: string;
-  coverUrl: string;
-  comicCount: number;
-  author: string;
-  description: string;
-  genre: string;
-  status: string;
-  tags: string;
-  year: number | null;
-  publisher: string;
-  language: string;
-  updatedAt: string;
-  hasMetadata: boolean;
-  contentType: string;
-}
-
-export type GroupMetaFilter = "all" | "hasMeta" | "missingMeta";
-export type GroupSortBy = "name" | "updatedAt" | "comicCount";
-
-export interface GroupDirtyIssue {
-  type: "empty_group" | "orphan_link" | "dirty_name" | "duplicate_name";
-  groupId: number;
-  groupName: string;
-  description: string;
-  suggestion: string;
-  autoFixable: boolean;
-  cleanedName?: string;
-  duplicateIds?: number[];
-}
-
-export interface GroupCleanupResult {
-  emptyGroupsDeleted: number;
-  orphanLinksRemoved: number;
-  dirtyNamesFixed: number;
-  duplicatesMerged: number;
-}
-
-/* ── 批量刮削类型 ── */
-export interface BatchScrapePreviewItem {
-  groupId: number;
-  groupName: string;
-  success: boolean;
-  error?: string;
-  metadata?: {
-    title?: string;
-    author?: string;
-    publisher?: string;
-    year?: number;
-    description?: string;
-    language?: string;
-    genre?: string;
-    coverUrl?: string;
-    source: string;
-  };
-  applied: boolean;
-  volumes: number;
-}
-
-export interface BatchScrapeResultSummary {
-  total: number;
-  success: number;
-  failed: number;
-  applied: number;
-  results: BatchScrapePreviewItem[];
-}
-
-/* ── 批量刮削可选字段 ── */
-export const BATCH_SCRAPE_FIELDS = [
-  { id: "title", label: "标题", defaultOff: true },
-  { id: "author", label: "作者" },
-  { id: "description", label: "简介" },
-  { id: "genre", label: "类型" },
-  { id: "publisher", label: "出版商" },
-  { id: "language", label: "语言" },
-  { id: "year", label: "年份" },
-  { id: "cover", label: "封面" },
-  { id: "tags", label: "标签" },
-] as const;
-
-/* ── 完整状态接口 ── */
 export interface ScraperState {
   // 统计
   stats: MetadataStats | null;
   statsLoading: boolean;
+  statsError?: string;
   // 运行状态
   batchRunning: boolean;
   batchMode: BatchMode;
@@ -293,13 +195,16 @@ export interface ScraperState {
   skipCover: boolean;
   // 进度
   currentProgress: ProgressItem | null;
+  batchId?: number;
+  batchTotal?: number;
+  batchIssue?: { kind: "stopped" | "error"; message: string; previousItems?: CompletedItem[] };
   batchDone: BatchDone | null;
   completedItems: CompletedItem[];
-  showResults: boolean;
   // 书库管理
   activeTab: ActiveTab;
   libraryItems: LibraryItem[];
   libraryLoading: boolean;
+  libraryError?: string;
   librarySearch: string;
   libraryMetaFilter: MetaFilter;
   libraryContentType: string;
@@ -310,6 +215,7 @@ export interface ScraperState {
   libraryTotalPages: number;
   libraryTotal: number;
   selectedIds: Set<string>;
+  selectedTypes?: Map<string, LibraryItem["entityType"]>;
   // 详情面板
   focusedItemId: string | null;
   // 批量编辑模式
@@ -330,17 +236,6 @@ export interface ScraperState {
   helpPanelOpen: boolean;
   helpSearchQuery: string;
   // 合集管理
-  collectionPanelOpen: boolean;
-  collectionGroups: CollectionGroup[];
-  collectionGroupsLoading: boolean;
-  collectionDetail: CollectionGroupDetail | null;
-  collectionDetailLoading: boolean;
-  collectionAutoSuggestions: AutoDetectSuggestion[];
-  collectionAutoLoading: boolean;
-  collectionCreateDialog: boolean;
-  collectionAddToGroupDialog: boolean;
-  collectionEditingId: number | null;
-  collectionEditingName: string;
   // 文件夹模式
   viewMode: ViewMode;
   folderTree: MetadataFolderNode[] | null;
@@ -350,39 +245,5 @@ export interface ScraperState {
   folderScrapeRunning: boolean;
   folderScrapeProgress: { current: number; total: number; status: string; filename: string } | null;
   folderScrapeDone: { total: number; success: number; failed: number } | null;
-  // 系列模式
-  scraperGroups: ScraperGroup[];
-  scraperGroupsLoading: boolean;
-  scraperGroupFocusedId: number | null;
-  scraperGroupSelectedIds: Set<number>;
-  scraperGroupMetaFilter: GroupMetaFilter;
-  scraperGroupSortBy: GroupSortBy;
-  scraperGroupSortAsc: boolean;
-  scraperGroupSearch: string;
-  scraperGroupContentType: string;
-  // 系列分页
-  groupPage: number;
-  groupPageSize: number;
-  // 系列批量刮削
-  groupBatchRunning: boolean;
-  groupBatchProgress: { current: number; total: number; currentName: string } | null;
-  groupBatchDone: { total: number; success: number; failed: number } | null;
-  // 批量在线刮削
-  groupBatchScrapeDialogOpen: boolean;
-  groupBatchScrapeMode: "online" | "ai";
-  groupBatchScrapeFields: Set<string>;
-  groupBatchScrapeOverwrite: boolean;
-  groupBatchScrapeSyncTags: boolean;
-  groupBatchScrapeSyncToVolumes: boolean;
-  groupBatchScrapeSources: string[];
-  groupBatchScrapePreview: BatchScrapePreviewItem[] | null;
-  groupBatchScrapePreviewLoading: boolean;
-  groupBatchScrapeApplying: boolean;
-  groupBatchScrapeResult: BatchScrapeResultSummary | null;
-  // 脏数据检测与清理
-  dirtyIssues: GroupDirtyIssue[];
-  dirtyStats: Record<string, number> | null;
-  dirtyDetecting: boolean;
-  dirtyCleaning: boolean;
-  cleanupResult: GroupCleanupResult | null;
+
 }

@@ -252,6 +252,9 @@ func migratePageCache(sourceID, targetID string) {
 }
 
 func resolveOwnershipRecordPath(record store.ComicOwnershipRecord, lib model.Library) (string, bool) {
+	if isDrive115Source(record.ID, record.LibraryID, record.RelativePath) {
+		return "", false
+	}
 	relativePath := filepath.Clean(filepath.FromSlash(record.RelativePath))
 	if filepath.IsAbs(relativePath) || relativePath == "." || relativePath == ".." || strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) {
 		return "", false

@@ -1,23 +1,25 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../data/providers/auth_provider.dart';
 import '../features/auth/login_screen.dart';
 import '../features/cache/cache_screen.dart';
-import '../features/collections/collections_screen.dart';
 import '../features/detail/comic_detail_screen.dart';
-import '../features/favorites/favorites_screen.dart';
-import '../features/groups/group_detail_v2_screen.dart';
+import '../features/detail/work_detail_screen.dart';
 import '../features/home/home_screen.dart';
 import '../features/metadata/metadata_screen.dart';
 import '../features/reader/novel_reader_screen.dart';
 import '../features/reader/offline_novel_reader_screen.dart';
 import '../features/reader/pdf_reader_screen.dart';
 import '../features/reader/reader_dispatch_screen.dart';
+import '../features/records/records_screen.dart';
 import '../features/scan_rules/scan_rules_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/server/server_config_screen.dart';
 import '../features/settings/settings_screen.dart';
+import '../features/settings/library_reader_defaults_screen.dart';
+import '../features/settings/server_settings_screen.dart';
 import '../features/settings/site_settings_screen.dart';
 import '../features/shell/app_shell.dart';
 import '../features/stats/folder_tree_stats_screen.dart';
@@ -26,11 +28,15 @@ import '../features/tag_manager/tag_manager_screen.dart';
 import '../features/upload/upload_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
-  final authState = ref.watch(authProvider);
+  // Refresh redirects without replacing the navigator or the open reader.
+  final refresh = ValueNotifier<int>(0);
+  ref.listen(authProvider, (_, __) => refresh.value++);
 
-  return GoRouter(
+  final router = GoRouter(
     initialLocation: '/',
+    refreshListenable: refresh,
     redirect: (context, state) {
+      final authState = ref.read(authProvider);
       final location = state.matchedLocation;
       final isLoggedIn = authState.user != null;
       final hasServer = authState.serverUrl.isNotEmpty;
@@ -73,6 +79,10 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, __) => const LoginScreen(),
       ),
       GoRoute(
+        path: '/settings/server',
+        builder: (_, __) => const ServerSettingsScreen(),
+      ),
+      GoRoute(
         path: '/reader/:id',
         builder: (_, state) {
           final comicId = state.pathParameters['id']!;
@@ -81,6 +91,8 @@ final routerProvider = Provider<GoRouter>((ref) {
           return ReaderDispatchScreen(
             comicId: comicId,
             initialPosition: initialPage,
+            workId: state.uri.queryParameters['workId'],
+            unitId: state.uri.queryParameters['unitId'],
           );
         },
       ),
@@ -124,18 +136,18 @@ final routerProvider = Provider<GoRouter>((ref) {
         routes: [
           GoRoute(
             path: '/',
-            pageBuilder: (_, __) =>
-                const NoTransitionPage(child: HomeScreen()),
+            pageBuilder: (_, __) => const NoTransitionPage(child: HomeScreen()),
           ),
           GoRoute(
-            path: '/search',
-            pageBuilder: (_, __) =>
-                const NoTransitionPage(child: SearchScreen()),
+            path: '/discover',
+            pageBuilder: (_, __) => const NoTransitionPage(
+              child: SearchScreen(discover: true),
+            ),
           ),
           GoRoute(
-            path: '/stats',
+            path: '/records',
             pageBuilder: (_, __) =>
-                const NoTransitionPage(child: StatsScreen()),
+                const NoTransitionPage(child: RecordsScreen()),
           ),
           GoRoute(
             path: '/settings',
@@ -145,19 +157,26 @@ final routerProvider = Provider<GoRouter>((ref) {
         ],
       ),
       GoRoute(
+        path: '/search',
+        builder: (_, __) => const SearchScreen(),
+      ),
+      GoRoute(
+        path: '/stats',
+        builder: (_, __) => const StatsScreen(),
+      ),
+      GoRoute(
+        path: '/favorites',
+        redirect: (_, __) => '/records',
+      ),
+      GoRoute(
         path: '/comic/:id',
         builder: (_, state) =>
             ComicDetailScreen(comicId: state.pathParameters['id']!),
       ),
       GoRoute(
-        path: '/collections',
-        builder: (_, __) => const CollectionsScreen(),
-      ),
-      GoRoute(
-        path: '/group/:id',
-        builder: (_, state) => GroupDetailV2Screen(
-          groupId: int.parse(state.pathParameters['id']!),
-        ),
+        path: '/work/:id',
+        builder: (_, state) =>
+            WorkDetailScreen(workId: state.pathParameters['id']!),
       ),
       GoRoute(
         path: '/metadata/:id',
@@ -167,10 +186,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/tag-manager',
         builder: (_, __) => const TagManagerScreen(),
-      ),
-      GoRoute(
-        path: '/favorites',
-        builder: (_, __) => const FavoritesScreen(),
       ),
       GoRoute(
         path: '/upload',
@@ -189,9 +204,18 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, __) => const SiteSettingsScreen(),
       ),
       GoRoute(
+        path: '/library-reader-defaults',
+        builder: (_, __) => const LibraryReaderDefaultsScreen(),
+      ),
+      GoRoute(
         path: '/cache',
         builder: (_, __) => const CacheScreen(),
       ),
     ],
   );
+  ref.onDispose(() {
+    router.dispose();
+    refresh.dispose();
+  });
+  return router;
 });

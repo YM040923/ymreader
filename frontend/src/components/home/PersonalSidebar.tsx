@@ -8,6 +8,7 @@ import type { ApiComic } from "@/hooks/useComics";
 import { calculateStoredReadingProgress } from "@/lib/progress";
 import ServerActivityPanel from "@/components/ServerActivityPanel";
 import { apiPath } from "@/lib/base-path";
+import { useAuth } from "@/lib/auth-context";
 
 interface PersonalSidebarProps {
   comics: ApiComic[];
@@ -20,6 +21,7 @@ function storedProgress(comic: ApiComic): number {
 }
 
 export default function PersonalSidebar({ comics, contentType, totalItems }: PersonalSidebarProps) {
+  const { user } = useAuth();
   const [randomKey, setRandomKey] = useState(0);
 
   const readable = useMemo(() => comics.filter(c => c.type !== "dir"), [comics]);
@@ -199,10 +201,12 @@ export default function PersonalSidebar({ comics, contentType, totalItems }: Per
         {/* 快速操作 */}
         <div className="dashboard-glass p-3">
           <div className="flex items-center gap-2">
-            <Link href="/data-qa" className="flex-1 flex items-center justify-center gap-1.5 rounded-xl bg-background/40 px-3 py-2 text-xs font-medium text-muted hover:text-accent hover:bg-background/60 transition-all border border-white/[0.04]">
-              <Database className="h-3.5 w-3.5" />
-              巡检
-            </Link>
+            {user?.role === "admin" && (
+              <Link href="/settings?tab=data-qa" className="flex-1 flex items-center justify-center gap-1.5 rounded-xl bg-background/40 px-3 py-2 text-xs font-medium text-muted hover:text-accent hover:bg-background/60 transition-all border border-white/[0.04]">
+                <Database className="h-3.5 w-3.5" />
+                巡检
+              </Link>
+            )}
             <Link href="/settings" className="flex-1 flex items-center justify-center gap-1.5 rounded-xl bg-background/40 px-3 py-2 text-xs font-medium text-muted hover:text-accent hover:bg-background/60 transition-all border border-white/[0.04]">
               <Settings className="h-3.5 w-3.5" />
               设置

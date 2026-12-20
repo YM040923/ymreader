@@ -460,7 +460,7 @@
         <a href="#endpoints-sync" class="nav-group" data-group="sync">Sync</a>
         <a href="#endpoints-scan-rules" class="nav-group" data-group="scan-rules">Scan Rules</a>
         <a href="#endpoints-thumbnails" class="nav-group" data-group="thumbnails">Thumbnails</a>
-        <a href="#endpoints-groups" class="nav-group" data-group="groups">Groups</a>
+        <a href="#endpoints-works" class="nav-group" data-group="works">Works</a>
         <a href="#endpoints-metadata" class="nav-group" data-group="metadata">Metadata</a>
         <a href="#endpoints-ai" class="nav-group" data-group="ai">AI</a>
         <a href="#endpoints-opds" class="nav-group" data-group="opds">OPDS</a>
@@ -479,7 +479,7 @@
         <div class="value" id="total-endpoints">-</div>
       </div>
       <div class="stat-item">
-        <div class="label">Groups</div>
+        <div class="label">Works</div>
         <div class="value">24</div>
       </div>
     </div>
@@ -1441,29 +1441,47 @@
   </div>
 </div>
 
-<div class="endpoint public-endpoint" data-search="GET /api/comics/:id/page/:pageIndex Get a single page image" id="get-api-comics-id-page-pageindex">
+<div class="endpoint auth-required" data-search="GET /api/comics/:id/page/:pageIndex Get a single page image 获取单个页面图片 ETag 304 Range 206 cache 缓存" id="get-api-comics-id-page-pageindex">
   <div class="endpoint-header">
     <span class="method method-GET">GET</span>
     <span class="path">/api/comics/:id/page/:pageIndex</span>
     <span class="summary">Get a single page image</span>
   </div>
   <div class="endpoint-body">
-    <p class="description">Returns binary image data for a specific page. Supports ETag and 304 Not Modified responses for caching.</p>
+    <p class="description">Serves the original page image directly from a cached file after authentication and access checks. The cache uses a page index and atomic writes; source path, size and nanosecond modification time determine its version. Replacing the source invalidates the old version.</p>
 
     <h4>Path Parameters</h4>
     <table class="params-table">
       <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
       <tbody>
         <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
-        <tr><td>pageIndex</td><td>int</td><td>Yes</td><td>0-based page index</td></tr>
+        <tr><td>pageIndex</td><td>integer</td><td>Yes</td><td>0-based page index</td></tr>
       </tbody>
     </table>
 
-    <h4>Response <span class="status-code">200</span></h4>
-    <p class="description">Binary image data with ETag/304 support</p>
+    <h4>Request Headers</h4>
+    <table class="params-table">
+      <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td>If-None-Match</td><td>string</td><td>No</td><td>Previously returned ETag; a match returns 304 without an image body.</td></tr>
+        <tr><td>If-Modified-Since</td><td>HTTP date</td><td>No</td><td>Conditional request using Last-Modified. If-None-Match takes precedence.</td></tr>
+        <tr><td>Range</td><td>string</td><td>No</td><td>Optional byte range, for example bytes=0-1023.</td></tr>
+      </tbody>
+    </table>
+
+    <h4>Response Headers</h4>
+    <pre class="code-block"><code>Content-Type: image/png
+Cache-Control: private, no-cache
+ETag: W/&quot;metadata-version&quot;
+Last-Modified: Thu, 08 Oct 2026 12:00:00 GMT
+Accept-Ranges: bytes</code></pre>
+    <p class="description">Content-Type follows the image format. ETag uses file metadata, avoiding a full image read and MD5 hash on a cache hit. Clients may store the response privately and must revalidate before reuse.</p>
+
+    <h4>Responses</h4>
+    <p class="description">200: full binary image; 206: requested byte range; 304: unchanged, no body; 416: unsatisfiable range. Authentication and access checks also apply to cached pages and conditional requests.</p>
 
     <div class="badges">
-      <span class="badge badge-public">Public</span>
+      <span class="badge badge-auth">Auth Required</span>
     </div>
   </div>
 </div>
@@ -1649,37 +1667,57 @@
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup Warm up comic page cache" id="post-api-comics-id-warmup">
+<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup Warm up pages and renew reading session 预热页面并续期阅读会话 sessionId heartbeat 120 TTL 超时 心跳" id="post-api-comics-id-warmup">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
     <span class="path">/api/comics/:id/warmup</span>
-    <span class="summary">Warm up comic page cache</span>
+    <span class="summary">Warm up pages and renew reading session</span>
   </div>
   <div class="endpoint-body">
-    <p class="description">Pre-generates cached page images starting from <code>startPage</code>. The <code>count</code> parameter has a max of 30 and defaults to 10.</p>
+    <p class="description">Pre-generates page images and renews a reading session. Overlapping requests share work. RAR/7z pages are extracted in batches; background extraction concurrency is bounded to leave capacity for foreground reading.</p>
 
     <h4>Path Parameters</h4>
     <table class="params-table">
       <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
       <tbody>
-        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
+        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID; requires canView on its library.</td></tr>
       </tbody>
     </table>
 
     <h4>Request Body</h4>
+    <table class="params-table">
+      <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td>sessionId</td><td>string</td><td>No</td><td>Use a new ID for each reading session (max 128 bytes). Omitted or empty IDs use a legacy session scoped to the user and comic.</td></tr>
+        <tr><td>startPage</td><td>integer</td><td>No</td><td>0-based starting page, default 0; must be non-negative.</td></tr>
+        <tr><td>count</td><td>integer</td><td>No</td><td>Default 8 when omitted or 0; values above 30 are capped at 30. Use -1 for a heartbeat without extraction. Other negative values are invalid.</td></tr>
+      </tbody>
+    </table>
     <pre class="code-block"><code>{
-  "startPage": 0,
-  "count": 10
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: 8
+}</code></pre>
+
+    <h4>Heartbeat and expiry</h4>
+    <p class="description">Renew every 30 seconds while reading. The lease expires 120 seconds after the last renewal and no longer pauses background scanning. Repeated warmups renew the same lease instead of incrementing a global lock. Sessions are isolated by user, comic and sessionId. On exit or backgrounding, call warmup-done; resume with a new ID.</p>
+    <pre class="code-block"><code>{
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: -1
 }</code></pre>
 
     <h4>Response <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{
-  "success": true,
-  "comicId": "string",
-  "startPage": 0,
-  "count": 10,
-  "message": "string"
+  &quot;success&quot;: true,
+  &quot;comicId&quot;: &quot;comic-id&quot;,
+  &quot;startPage&quot;: 21,
+  &quot;count&quot;: 8,
+  &quot;sessionActive&quot;: true,
+  &quot;sessionTtlSeconds&quot;: 120,
+  &quot;message&quot;: &quot;Warmup started in background&quot;
 }</code></pre>
+    <p class="description">sessionActive is false if the session has already ended and its end marker has not yet expired; no warmup is queued in that case. Invalid JSON, a negative startPage, count below -1, or an oversized sessionId returns 400.</p>
 
     <div class="badges">
       <span class="badge badge-auth">Auth Required</span>
@@ -1687,26 +1725,37 @@
   </div>
 </div>
 
-<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup-done Mark warmup as complete" id="post-api-comics-id-warmup-done">
+<div class="endpoint auth-required" data-search="POST /api/comics/:id/warmup-done End reading session 结束阅读会话 sessionId release 释放 心跳" id="post-api-comics-id-warmup-done">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
     <span class="path">/api/comics/:id/warmup-done</span>
-    <span class="summary">Mark warmup as complete</span>
+    <span class="summary">End reading session</span>
   </div>
   <div class="endpoint-body">
-    <p class="description">Signals that the warmup process for the comic has finished.</p>
+    <p class="description">Ends the current user&#x27;s reading session for this comic. Call when leaving the reader or entering the background. Repeated calls are safe and do not release other reading sessions. Late heartbeats for the same ID are ignored while its end marker is retained (120 seconds). Use a fresh ID when resuming.</p>
 
     <h4>Path Parameters</h4>
     <table class="params-table">
       <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
       <tbody>
-        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
+        <tr><td>id</td><td>string</td><td>Yes</td><td>Comic ID; requires canView on its library.</td></tr>
       </tbody>
     </table>
 
+    <h4>Request Body</h4>
+    <table class="params-table">
+      <thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td>sessionId</td><td>string</td><td>No</td><td>The same ID used for warmup (max 128 bytes). Omit only to end the legacy user/comic session.</td></tr>
+      </tbody>
+    </table>
+    <pre class="code-block"><code>{
+  &quot;sessionId&quot;: &quot;reader-session-unique-id&quot;
+}</code></pre>
+
     <h4>Response <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{
-  "success": true
+  &quot;success&quot;: true
 }</code></pre>
 
     <div class="badges">
@@ -3632,695 +3681,21 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
 </div>
     </div>
 
-    <div id="endpoints-groups" class="endpoint-group">
-    <h2 class="group-title">20. Groups <span class="group-badge">35 endpoints</span></h2>
-<div class="endpoint auth-required" data-search="GET /api/groups List groups" id="get-api-groups">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups</span>
-    <span class="summary">List groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Returns a list of groups, optionally filtered by content type, category, tags, favorites, or library. Non-admin users are automatically filtered to their accessible libraries.</p>
-    <h4>Query Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>contentType</td><td>string</td><td>No</td><td>"comic" or "novel"</td></tr>
-      <tr><td>category</td><td>string</td><td>No</td><td>Category slug</td></tr>
-      <tr><td>tags</td><td>string</td><td>No</td><td>Comma-separated tag names</td></tr>
-      <tr><td>favoritesOnly</td><td>string</td><td>No</td><td>"true" to filter</td></tr>
-      <tr><td>libraryIds</td><td>string</td><td>No</td><td>Comma-separated library IDs. For non-admin users, intersected with accessible libraries.</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"groups": [GroupObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-auth">Auth Required</span></div>
-  </div>
+    <div id="endpoints-works" class="endpoint-group">
+    <h2 class="group-title">20. Works <span class="group-badge">3 endpoints</span></h2>
+<div class="endpoint auth-required" data-search="GET /api/works List unified works" id="get-api-works">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works</span><span class="summary">List unified works</span></div>
+  <div class="endpoint-body"><p class="description">Returns one card per manga Work after unifying folders, archives, internal chapters, PDFs, and mixed layouts.</p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint auth-required" data-search="GET /api/groups/comic-map Get comic-to-group mapping" id="get-api-groups-comic-map">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/comic-map</span>
-    <span class="summary">Get comic-to-group mapping</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Returns a map of comic IDs to their parent group IDs.</p>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"map": {"comicId": groupId, ...}}</code></pre>
-    <div class="badges"><span class="badge badge-auth">Auth Required</span></div>
-  </div>
+<div class="endpoint auth-required" data-search="GET /api/works/:id Get unified work detail" id="get-api-works-id">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works/:id</span><span class="summary">Get unified work detail</span></div>
+  <div class="endpoint-body"><p class="description">Returns Work metadata and naturally ordered volume, chapter, and internal-archive Units.</p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint auth-required" data-search="GET /api/groups/:id Get group detail" id="get-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary">Get group detail</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Returns detailed information about a specific group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Query Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>contentType</td><td>string</td><td>No</td><td>"comic" or "novel"</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>Group detail object</code></pre>
-    <div class="badges"><span class="badge badge-auth">Auth Required</span></div>
-  </div>
+<div class="endpoint auth-required" data-search="GET /api/works/:id/units List work units" id="get-api-works-id-units">
+  <div class="endpoint-header"><span class="method method-GET">GET</span><span class="path">/api/works/:id/units</span><span class="summary">List work units</span></div>
+  <div class="endpoint-body"><p class="description">Returns the Work directory. Every Unit identifies its physical comic plus startPage and pageCount window.</p><div class="badges"><span class="badge badge-auth">Auth Required</span></div></div>
 </div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups Create group" id="post-api-groups">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups</span>
-    <span class="summary">Create group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Creates a new group with the given name and optional initial comic IDs.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "name": "string (required)",
-  "comicIds": ["string"]
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "id": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id Update group" id="put-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary">Update group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Updates group name, cover URL, author, description, tags, year, publisher, language, genre, and status.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "name": "string",
-  "coverUrl": "string",
-  "author": "string",
-  "description": "string",
-  "tags": "string",
-  "year": 2024,
-  "publisher": "string",
-  "language": "string",
-  "genre": "string",
-  "status": "string"
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="DELETE /api/groups/:id Delete group" id="delete-api-groups-id">
-  <div class="endpoint-header">
-    <span class="method method-DELETE">DELETE</span>
-    <span class="path">/api/groups/:id</span>
-    <span class="summary">Delete group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Deletes a group by ID.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/comics Add comics to group" id="post-api-groups-id-comics">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/comics</span>
-    <span class="summary">Add comics to group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Adds one or more comics to a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"comicIds": ["string"]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="DELETE /api/groups/:id/comics/:comicId Remove comic from group" id="delete-api-groups-id-comics-comicid">
-  <div class="endpoint-header">
-    <span class="method method-DELETE">DELETE</span>
-    <span class="path">/api/groups/:id/comics/:comicId</span>
-    <span class="summary">Remove comic from group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Removes a specific comic from a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-      <tr><td>comicId</td><td>string</td><td>Yes</td><td>Comic ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/reorder Reorder comics in group" id="put-api-groups-id-reorder">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/reorder</span>
-    <span class="summary">Reorder comics in group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Sets the display order of comics within a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"comicIds": ["string"]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/metadata Update group metadata" id="put-api-groups-id-metadata">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/metadata</span>
-    <span class="summary">Update group metadata</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Updates group metadata fields. All fields are optional pointers.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "name": "string",
-  "coverUrl": "string",
-  "author": "string",
-  "description": "string",
-  "tags": "string",
-  "year": 2024,
-  "publisher": "string",
-  "language": "string",
-  "genre": "string",
-  "status": "string"
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/inherit-metadata Inherit metadata from first volume" id="post-api-groups-id-inherit-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/inherit-metadata</span>
-    <span class="summary">Inherit metadata from first volume</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Inherits metadata from the first volume in the group to the group itself.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/preview-inherit Preview metadata inheritance" id="post-api-groups-id-preview-inherit">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/preview-inherit</span>
-    <span class="summary">Preview metadata inheritance</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Previews what metadata would be inherited from the first volume without applying changes.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>Preview inherit result object</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/inherit-to-volumes Push group metadata to volumes" id="post-api-groups-id-inherit-to-volumes">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/inherit-to-volumes</span>
-    <span class="summary">Push group metadata to volumes</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Pushes group-level metadata down to all volumes in the group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="GET /api/groups/:id/tags Get group tags" id="get-api-groups-id-tags">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id/tags</span>
-    <span class="summary">Get group tags</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Returns the tags assigned to a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"tags": [TagObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/tags Update group tags" id="put-api-groups-id-tags">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/tags</span>
-    <span class="summary">Update group tags</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Sets the tags for a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"tags": ["string"]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/sync-tags Sync tags to volumes" id="post-api-groups-id-sync-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/sync-tags</span>
-    <span class="summary">Sync tags to volumes</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Synchronizes group tags to all volumes in the group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0, "tagsAdded": 0, "tagsRemoved": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/override-tags Override volume tags from group" id="post-api-groups-id-override-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/override-tags</span>
-    <span class="summary">Override volume tags from group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Overrides all volume tags with the group tags.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0, "tagsSet": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-suggest-tags AI suggest tags for group" id="post-api-groups-id-ai-suggest-tags">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-suggest-tags</span>
-    <span class="summary">AI suggest tags for group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Uses AI to suggest tags for a group based on its content.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestedTags": ["string"]}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-ai">AI Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="GET /api/groups/:id/categories Get group categories" id="get-api-groups-id-categories">
-  <div class="endpoint-header">
-    <span class="method method-GET">GET</span>
-    <span class="path">/api/groups/:id/categories</span>
-    <span class="summary">Get group categories</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Returns the categories assigned to a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"categories": [CategoryObject, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="PUT /api/groups/:id/categories Update group categories" id="put-api-groups-id-categories">
-  <div class="endpoint-header">
-    <span class="method method-PUT">PUT</span>
-    <span class="path">/api/groups/:id/categories</span>
-    <span class="summary">Update group categories</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Sets the categories for a group, optionally syncing to volumes.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"categorySlugs": ["string"], "autoSync": false}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "syncedTo": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/sync-categories Sync categories to volumes" id="post-api-groups-id-sync-categories">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/sync-categories</span>
-    <span class="summary">Sync categories to volumes</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Synchronizes group categories to all volumes in the group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "totalVolumes": 0, "syncedVolumes": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-suggest-categories AI suggest categories for group" id="post-api-groups-id-ai-suggest-categories">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-suggest-categories</span>
-    <span class="summary">AI suggest categories for group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Uses AI to suggest categories for a group based on its content.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestedCategories": ["string"]}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-ai">AI Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/scrape-metadata Scrape group metadata" id="post-api-groups-id-scrape-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/scrape-metadata</span>
-    <span class="summary">Scrape group metadata</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Searches online sources for metadata matching the group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "query": "string",
-  "sources": ["string"],
-  "lang": "string (default: zh)",
-  "contentType": "string"
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"results": [ComicMetadata, ...], "detectedContentType": "string"}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-scraper">Scraper Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/apply-metadata Apply scraped metadata to group" id="post-api-groups-id-apply-metadata">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/apply-metadata</span>
-    <span class="summary">Apply scraped metadata to group</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Applies scraped metadata to a group, optionally syncing tags and metadata to volumes.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "metadata": ComicMetadata,
-  "fields": ["string"],
-  "overwrite": false,
-  "syncTags": false,
-  "syncToVolumes": false
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "group": GroupDetailObject}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-scraper">Scraper Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/:id/ai-recognize AI recognize group metadata" id="post-api-groups-id-ai-recognize">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/:id/ai-recognize</span>
-    <span class="summary">AI recognize group metadata</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Uses AI to recognize and extract metadata for a group.</p>
-    <h4>Path Parameters</h4>
-    <table class="params-table"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>
-      <tr><td>id</td><td>int</td><td>Yes</td><td>Group ID</td></tr>
-    </tbody></table>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"lang": "string", "targetLang": "string", "autoApply": false}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "recognized": RecognitionResult, "metadata": ComicMetadata}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-scraper">Scraper Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/auto-group-by-dir Auto-group comics by directory" id="post-api-groups-auto-group-by-dir">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/auto-group-by-dir</span>
-    <span class="summary">Auto-group comics by directory</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Automatically creates groups based on comic directory structure.</p>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "created": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/auto-detect Auto-detect group suggestions" id="post-api-groups-auto-detect">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/auto-detect</span>
-    <span class="summary">Auto-detect group suggestions</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Detects comics that could be grouped together based on naming patterns.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"contentType": "string"}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"suggestions": [AutoDetectGroup, ...], "total": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-create Batch create groups" id="post-api-groups-batch-create">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-create</span>
-    <span class="summary">Batch create groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Creates multiple groups from auto-detect suggestions, optionally inheriting metadata.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "groups": [AutoDetectGroup, ...],
-  "autoInherit": false
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "created": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-delete Batch delete groups" id="post-api-groups-batch-delete">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-delete</span>
-    <span class="summary">Batch delete groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Deletes multiple groups by ID.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "deleted": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/batch-scrape Batch scrape group metadata" id="post-api-groups-batch-scrape">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/batch-scrape</span>
-    <span class="summary">Batch scrape group metadata</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Scrapes and optionally applies metadata to multiple groups. Max 100 groups per request.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{
-  "groupIds": [0],
-  "sources": ["string"],
-  "lang": "string (default: zh)",
-  "fields": ["string"],
-  "overwrite": false,
-  "syncTags": false,
-  "syncToVolumes": false,
-  "autoApply": false,
-  "dryRun": false,
-  "contentType": "string"
-}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{
-  "results": [BatchScrapeResult],
-  "total": 0,
-  "success": 0,
-  "failed": 0,
-  "applied": 0
-}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span><span class="badge badge-scraper">Scraper Required</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/merge Merge groups" id="post-api-groups-merge">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/merge</span>
-    <span class="summary">Merge groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Merges multiple groups into one. Minimum 2 groups required.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...], "newName": "string"}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "newGroupId": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/export Export groups" id="post-api-groups-export">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/export</span>
-    <span class="summary">Export groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Exports group data for the specified group IDs.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"groupIds": [0, ...]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"groups": [GroupExportData, ...]}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/detect-dirty Detect dirty group issues" id="post-api-groups-detect-dirty">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/detect-dirty</span>
-    <span class="summary">Detect dirty group issues</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Detects issues such as empty groups, orphan links, and dirty names.</p>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"issues": [GroupDirtyIssue], "stats": {"empty_group": 0, ...}, "total": 0}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/cleanup Cleanup groups" id="post-api-groups-cleanup">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/cleanup</span>
-    <span class="summary">Cleanup groups</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Performs cleanup actions on groups: empty groups, orphan links, dirty names, or full cleanup.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"actions": ["empty_groups|orphan_links|dirty_names|full"]}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "result": GroupCleanupResult}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
-<div class="endpoint admin-only" data-search="POST /api/groups/fix-name Fix group name" id="post-api-groups-fix-name">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/groups/fix-name</span>
-    <span class="summary">Fix group name</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Renames a specific group.</p>
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"groupId": 0, "newName": "string"}</code></pre>
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true}</code></pre>
-    <div class="badges"><span class="badge badge-admin">Admin Only</span></div>
-  </div>
-</div>
-
+<p class="description">ComicGroup collections and <code>/api/groups</code> have been removed. ComicSeries remains part of the Work model; UserGroup permission APIs are unchanged.</p>
     </div>
 
     <div id="endpoints-metadata" class="endpoint-group">
@@ -5124,28 +4499,6 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
   </div>
 </div>
 
-<div class="endpoint ai-required" data-search="POST /api/ai/enhance-group-detect AI enhance group detection" id="post-api-ai-enhance-group-detect">
-  <div class="endpoint-header">
-    <span class="method method-POST">POST</span>
-    <span class="path">/api/ai/enhance-group-detect</span>
-    <span class="summary">AI-enhanced group detection</span>
-  </div>
-  <div class="endpoint-body">
-    <p class="description">Use AI to enhance automatic group detection suggestions.</p>
-
-    <h4>Request Body</h4>
-    <pre class="code-block"><code>{"targetLang": "string (default: zh)"}</code></pre>
-
-    <h4>Response <span class="status-code">200</span></h4>
-    <pre class="code-block"><code>{"success": true, "suggestions": [{name, comicIds, titles, reason, source}]}</code></pre>
-
-    <div class="badges">
-      <span class="badge badge-auth">Auth Required</span>
-      <span class="badge badge-ai">AI Required</span>
-    </div>
-  </div>
-</div>
-
 <div class="endpoint ai-required" data-search="POST /api/ai/suggest-category AI suggest category" id="post-api-ai-suggest-category">
   <div class="endpoint-header">
     <span class="method method-POST">POST</span>
@@ -5330,7 +4683,7 @@ id,title,author,filename,fileSize,pageCount,tags,categories,favorite,rating
     </table>
 
     <h4>Request Body</h4>
-    <pre class="code-block"><code>{"apply": false, "applyToGroup": false}</code></pre>
+    <pre class="code-block"><code>{"apply": false}</code></pre>
 
     <h4>Response <span class="status-code">200</span></h4>
     <pre class="code-block"><code>{

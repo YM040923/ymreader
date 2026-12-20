@@ -88,16 +88,13 @@ var Migrations = []Migration{
 		Version:     8,
 		Description: "Add FTS5 full-text search for comics (replace LIKE with FTS5)",
 		SQL: strings.Join([]string{
-			// 创建 FTS5 虚拟表（content-sync 模式，与 Comic 表联动）
-			`DROP TABLE IF EXISTS "ComicFTS";`,
-			`CREATE VIRTUAL TABLE "ComicFTS" USING fts5(title, author, filename, description, seriesName, genre, content="Comic", content_rowid="rowid");`,
-			// 触发器：插入时同步
-			`CREATE TRIGGER IF NOT EXISTS "Comic_ai_fts" AFTER INSERT ON "Comic" BEGIN INSERT INTO "ComicFTS"(rowid, title, author, filename, description, seriesName, genre) VALUES (new.rowid, new.title, new.author, new.filename, new.description, new.seriesName, new.genre); END`,
-			// 触发器：删除时同步
-			`CREATE TRIGGER IF NOT EXISTS "Comic_ad_fts" AFTER DELETE ON "Comic" BEGIN INSERT INTO "ComicFTS"("ComicFTS", rowid, title, author, filename, description, seriesName, genre) VALUES ('delete', old.rowid, old.title, old.author, old.filename, old.description, old.seriesName, old.genre); END`,
-			// 触发器：更新时同步
-			`DROP TRIGGER IF EXISTS "Comic_au_fts";`,
-			`CREATE TRIGGER "Comic_au_fts" AFTER UPDATE ON "Comic" BEGIN INSERT INTO "ComicFTS"("ComicFTS", rowid, title, author, filename, description, seriesName, genre) VALUES ('delete', old.rowid, old.title, old.author, old.filename, old.description, old.seriesName, old.genre); INSERT INTO "ComicFTS"(rowid, title, author, filename, description, seriesName, genre) VALUES (new.rowid, new.title, new.author, new.filename, new.description, new.seriesName, new.genre); END`,
+			`DROP TRIGGER IF EXISTS Comic_ai_fts;`,
+			`DROP TRIGGER IF EXISTS Comic_ad_fts;`,
+			`DROP TRIGGER IF EXISTS Comic_au_fts;`,
+			`DROP TABLE IF EXISTS ComicFTS;`,
+			`CREATE VIRTUAL TABLE ComicFTS USING fts5(title, author, filename, description, seriesName, genre, content='Comic', content_rowid='rowid');`,
+			comicSearchTriggers,
+			`INSERT INTO ComicFTS(ComicFTS) VALUES('rebuild');`,
 		}, "\n"),
 	},
 	{
@@ -501,6 +498,33 @@ var Migrations = []Migration{
 			`UPDATE "ReadingSession" SET "endPage" = "startPage"
 			 WHERE "endedAt" IS NOT NULL AND "duration" > 0 AND "startPage" > 0 AND "endPage" = 0;`,
 			`DELETE FROM "ReadingSession" WHERE "endedAt" IS NULL AND "duration" = 0;`,
+		}, "\n"),
+	},
+	{
+		Version:     45,
+		Description: "Add explicit per-user Work reading cursors",
+		SQL: strings.Join([]string{
+			`CREATE TABLE IF NOT EXISTS "UserWorkProgress" (
+				"userId"          TEXT NOT NULL,
+				"workId"          TEXT NOT NULL,
+				"unitId"          TEXT NOT NULL,
+				"comicId"         TEXT NOT NULL,
+				"relativePage"    INTEGER NOT NULL DEFAULT 0,
+				"absolutePage"    INTEGER NOT NULL DEFAULT 0,
+				"updatedAt"       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				"clientSessionId" TEXT NOT NULL DEFAULT '',
+				"lastSequence"    INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY ("userId", "workId"),
+				CONSTRAINT "UWP_userId_fkey" FOREIGN KEY ("userId")
+					REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+				CONSTRAINT "UWP_workId_fkey" FOREIGN KEY ("workId")
+					REFERENCES "LogicalWork" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+				CONSTRAINT "UWP_comicId_fkey" FOREIGN KEY ("comicId")
+					REFERENCES "Comic" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+			);`,
+			`CREATE INDEX IF NOT EXISTS "UWP_workId_idx" ON "UserWorkProgress"("workId");`,
+			`CREATE INDEX IF NOT EXISTS "UWP_comicId_idx" ON "UserWorkProgress"("comicId");`,
+			`CREATE INDEX IF NOT EXISTS "UWP_userId_updatedAt_idx" ON "UserWorkProgress"("userId", "updatedAt" DESC);`,
 		}, "\n"),
 	},
 }

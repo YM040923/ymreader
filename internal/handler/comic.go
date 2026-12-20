@@ -29,6 +29,10 @@ func NewComicHandler() *ComicHandler {
 // ============================================================
 
 func (h *ComicHandler) ListComics(c *gin.Context) {
+	if c.Query("seriesView") == "true" {
+		NewWorkHandler().ListAsComics(c)
+		return
+	}
 	search := c.Query("search")
 	tagsParam := c.Query("tags")
 	var tags []string
@@ -50,13 +54,6 @@ func (h *ComicHandler) ListComics(c *gin.Context) {
 	sortOrder := c.DefaultQuery("sortOrder", "asc")
 	category := c.Query("category")
 	contentType := c.Query("contentType") // "comic" | "novel" | ""
-	seriesView := c.Query("seriesView") == "true"
-	if seriesView {
-		if err := service.EnsureComicSeriesFresh(); err != nil {
-			log.Printf("[series] refresh before shelf failed: %v", err)
-		}
-	}
-
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "0"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "0"))
 
@@ -113,12 +110,11 @@ func (h *ComicHandler) ListComics(c *gin.Context) {
 		Category:         category,
 		ContentType:      contentType,
 		ReadingStatus:    c.Query("readingStatus"),
-		ExcludeGrouped:   c.Query("excludeGrouped") == "true",
 		UserID:           getUserID(c),
 		FilterLibraryIDs: filterLibraryIDs, LibraryIDs: libraryIDs,
 		Uncategorized: c.Query("uncategorized") == "true",
 		Untagged:      c.Query("untagged") == "true",
-		SeriesView:    seriesView,
+		SeriesView:    false,
 	})
 	if err != nil {
 		log.Printf("[API] ListComics error: %v (sortBy=%s, contentType=%s, readingStatus=%s)",
@@ -428,6 +424,9 @@ func (h *ComicHandler) BatchOperation(c *gin.Context) {
 		CategorySlugs []string `json:"categorySlugs"`
 		DeleteFiles   bool     `json:"deleteFiles"`
 		ReadingStatus string   `json:"readingStatus"`
+		// ConfirmExpandedDelete acknowledges file deletion across multiple
+		// source directories (for example a merged Work).
+		ConfirmExpandedDelete bool `json:"confirmExpandedDelete"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
@@ -450,13 +449,22 @@ func (h *ComicHandler) BatchOperation(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
 		}
-		var pathsToDelete []string
+		var fileTargets []service.ComicFileTarget
+		var fileWarnings []string
 		if body.DeleteFiles {
-			for _, cid := range body.ComicIDs {
-				if resolved, err := service.GlobalFileResolver.ResolveContentPath(cid); err == nil && resolved.AbsolutePath != "" {
-					pathsToDelete = append(pathsToDelete, resolved.AbsolutePath)
-				}
+			spansDirectories, spanErr := service.ManualWorkDeleteSpansDirectories(body.ComicIDs)
+			if spanErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to check delete scope"})
+				return
 			}
+			if spansDirectories && !body.ConfirmExpandedDelete {
+				c.JSON(http.StatusConflict, gin.H{
+					"error": "Selected manual Work spans multiple source directories; confirm expanded file deletion",
+					"code":  "delete_scope_expanded",
+				})
+				return
+			}
+			fileTargets, fileWarnings = service.ResolveComicFileTargets(body.ComicIDs)
 		}
 
 		n, err := store.BatchDeleteComics(body.ComicIDs)
@@ -464,26 +472,29 @@ func (h *ComicHandler) BatchOperation(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Batch delete failed"})
 			return
 		}
-
+		deletedFiles := 0
+		var fileErrors []string
 		if body.DeleteFiles {
-			var errs []string
-			for _, p := range pathsToDelete {
-				if err := os.RemoveAll(p); err != nil {
-					errs = append(errs, p)
-					log.Printf("[API] BatchDelete: failed to delete physical file %s: %v", p, err)
-				} else {
-					log.Printf("[API] BatchDelete: deleted physical file %s", p)
-				}
-			}
-			if len(errs) > 0 {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"error": fmt.Sprintf("Database records deleted, but failed to delete %d physical files (e.g. %s)", len(errs), errs[0]),
-				})
-				return
+			deletedFiles, fileErrors = service.DeleteComicFileTargets(fileTargets)
+			for _, failure := range fileErrors {
+				log.Printf("[API] BatchDelete: %s", failure)
 			}
 		}
 
-		c.JSON(http.StatusOK, gin.H{"success": true, "message": "已删除 " + strconv.FormatInt(n, 10) + " 本漫画"})
+		response := gin.H{
+			"success": true,
+			"message": "已删除 " + strconv.FormatInt(n, 10) + " 本漫画",
+		}
+		if body.DeleteFiles {
+			response["deletedFiles"] = deletedFiles
+			if len(fileWarnings) > 0 {
+				response["fileWarnings"] = fileWarnings
+			}
+			if len(fileErrors) > 0 {
+				response["fileErrors"] = fileErrors
+			}
+		}
+		c.JSON(http.StatusOK, response)
 
 	case "favorite":
 		if err := checkBatchViewPermission(user, body.ComicIDs); err != nil {
@@ -677,6 +688,14 @@ func (h *ComicHandler) DetectDuplicates(c *gin.Context) {
 
 func (h *ComicHandler) TriggerSync(c *gin.Context) {
 	result := service.ForceSyncComicsToDatabase()
+	if result.Busy {
+		c.JSON(http.StatusConflict, gin.H{"error": "已有扫描正在进行，请稍后刷新书架"})
+		return
+	}
+	if result.Failed {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "书库扫描未完成，请检查挂载和服务日志后重试", "result": result})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Force sync completed",

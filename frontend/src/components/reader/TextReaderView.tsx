@@ -1,23 +1,33 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { ChevronLeft, ChevronRight, List, Minus, Plus, Type, Brain, Loader2, BookOpenCheck, Bookmark, BookmarkPlus, Trash2, Search, X, Copy, MessageSquare, Highlighter, Volume2, Pause, Play, Timer, Square } from "lucide-react";
-import type { ReaderTheme } from "@/components/reader/ReaderToolbar";
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
+import { useReaderMarks } from "@/hooks/useReaderSync";
+import { useAuth } from "@/lib/auth-context";
+import { ChevronLeft, ChevronRight, List, Minus, Plus, Type, Brain, Loader2, BookOpenCheck, Bookmark, BookmarkPlus, Trash2, Search, X, Copy, MessageSquare, Highlighter, Volume2, Pause, Play, Timer, Square, Pencil } from "lucide-react";
 import { useLocale, useTranslation } from "@/lib/i18n";
 import { useAIStatus } from "@/hooks/useAIStatus";
 import { apiPath } from "@/lib/base-path";
-import { idbSave, idbLoad } from "@/lib/idb-backup";
+import { idbLoad } from "@/lib/idb-backup";
 import { calculateReadingProgress } from "@/lib/progress";
 import { themeColorMap, themePreviewColorKeys, paddingOptions, pageModeOptions } from "./text-reader-themes";
-import type { ThemeColors, PageMode } from "./text-reader-themes";
-import type { NovelBookmark, TextHighlight, SearchResult, ChapterInfo, TextReaderViewProps } from "./text-reader-types";
+import type { NovelBookmark, TextHighlight, NovelSearchResponse, NovelPosition, TextReaderViewProps } from "./text-reader-types";
+import NovelBookmarkEditor from "./NovelBookmarkEditor";
+import { bindNovelPosition } from "./novel-position";
+import { createNovelBookmark, loadLegacyMarks, normalizeNovelBookmarks, normalizeNovelHighlights, sortNovelBookmarks } from "./novel-bookmarks";
 
-export default function TextReaderView({
+// 进度心跳不应触发整章正文重绘。
+export default memo(TextReaderView);
+
+function TextReaderView({
   chapters,
-  currentPage,
+  target,
   onPageChange,
+  onPositionChange,
+  onChapterText,
   onTapCenter,
-  readerTheme = "night",
+  preferences,
+  updatePreferences,
+  preferenceError,
   onShowTOCChange,
   onShowSettingsChange,
   externalShowTOC,
@@ -30,19 +40,13 @@ export default function TextReaderView({
   const [content, setContent] = useState("");
   const [chapterTitle, setChapterTitle] = useState("");
   const [isHTML, setIsHTML] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [fontSize, setFontSize] = useState(() => {
-    if (typeof window !== "undefined") {
-      return parseInt(localStorage.getItem("textReaderFontSize") || "18", 10);
-    }
-    return 18;
-  });
-  const [lineHeight, setLineHeight] = useState(() => {
-    if (typeof window !== "undefined") {
-      return parseFloat(localStorage.getItem("textReaderLineHeight") || "1.8");
-    }
-    return 1.8;
-  });
+  const currentPage = target.chapterIndex;
+  const [loadedPage, setLoadedPage] = useState<number | null>(null);
+  const loading = loadedPage !== currentPage;
+  const { theme: readerTheme, fontSize, lineHeight, font: fontFamily, padding: paddingLevel,
+    pageMode, ttsRate, aiTtsEnabled, autoScrollSpeed } = preferences;
+  const { user } = useAuth();
+  const resumeKey = user ? `novel-tts-resume:${encodeURIComponent(user.id)}:${comicId}` : null;
   const [showTOC, setShowTOC] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [collapsedTOCIndexes, setCollapsedTOCIndexes] = useState<Set<number>>(() => new Set());
@@ -133,66 +137,21 @@ export default function TextReaderView({
       return changed ? next : previous;
     });
   }, [showTOC, currentPage, normalizedTOCChapters]);
-  const [fontFamily, setFontFamily] = useState(() => {
-    if (typeof window !== "undefined") {
-      return localStorage.getItem("textReaderFontFamily") || "system";
-    }
-    return "system";
-  });
-  // 页边距档位
-  const [paddingLevel, setPaddingLevel] = useState(() => {
-    if (typeof window !== "undefined") {
-      return localStorage.getItem("textReaderPadding") || "standard";
-    }
-    return "standard";
-  });
-  // 书签
-  const [bookmarks, setBookmarks] = useState<NovelBookmark[]>(() => {
-    if (typeof window !== "undefined" && comicId) {
-      try {
-        const stored = localStorage.getItem(`novel-bookmarks-${comicId}`);
-        if (stored) return JSON.parse(stored);
-      } catch { /* fallback below */ }
-    }
-    return [];
-  });
-
-  // 从 IndexedDB 恢复书签（localStorage 为空时的降级方案）
-  useEffect(() => {
-    if (!comicId || bookmarks.length > 0) return;
-    idbLoad<NovelBookmark[]>(`novel-bookmarks-${comicId}`, []).then((data) => {
-      if (data.length > 0) setBookmarks(data);
-    });
-  }, [comicId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const loadBookmarks = useCallback(() => loadLegacyMarks(
+    `novel-bookmarks-${comicId}`, normalizeNovelBookmarks, idbLoad,
+  ), [comicId]);
+  const loadHighlights = useCallback(() => loadLegacyMarks(
+    `novel-highlights-${comicId}`, normalizeNovelHighlights, idbLoad, true,
+  ), [comicId]);
+  const { items: bookmarks, setItems: setBookmarks, ready: bookmarksReady, error: bookmarkError } =
+    useReaderMarks<NovelBookmark>(comicId, "novel", loadBookmarks);
+  const { items: highlights, setItems: setHighlights, ready: highlightsReady, error: highlightError } =
+    useReaderMarks<TextHighlight>(comicId, "highlight", loadHighlights);
+  const [bookmarkEditor, setBookmarkEditor] = useState<{ bookmark: NovelBookmark; isNew: boolean } | null>(null);
   // 目录面板的当前Tab: 'toc' | 'bookmark'
   const [tocTab, setTocTab] = useState<'toc' | 'bookmark'>('toc');
   // 当前时间（用于底部状态条）
   const [currentTime, setCurrentTime] = useState('');
-  // 翻页模式
-  const [pageMode, setPageMode] = useState<PageMode>(() => {
-    if (typeof window !== "undefined") {
-      return (localStorage.getItem("textReaderPageMode") as PageMode) || "scroll";
-    }
-    return "scroll";
-  });
-  // 划线标注
-  const [highlights, setHighlights] = useState<TextHighlight[]>(() => {
-    if (typeof window !== "undefined" && comicId) {
-      try {
-        const stored = localStorage.getItem(`novel-highlights-${comicId}`);
-        if (stored) return JSON.parse(stored);
-      } catch { /* fallback below */ }
-    }
-    return [];
-  });
-
-  // 从 IndexedDB 恢复划线（localStorage 为空时的降级方案）
-  useEffect(() => {
-    if (!comicId || highlights.length > 0) return;
-    idbLoad<TextHighlight[]>(`novel-highlights-${comicId}`, []).then((data) => {
-      if (data.length > 0) setHighlights(data);
-    });
-  }, [comicId]); // eslint-disable-line react-hooks/exhaustive-deps
   // 选词弹出菜单
   const [selectionMenu, setSelectionMenu] = useState<{
     x: number; y: number; text: string;
@@ -202,7 +161,8 @@ export default function TextReaderView({
   // 全书搜索
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchResponse, setSearchResponse] = useState<NovelSearchResponse | null>(null);
+  const searchResults = searchResponse?.items ?? [];
   const [searchLoading, setSearchLoading] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   // 左右滑动翻页触摸状态
@@ -212,12 +172,6 @@ export default function TextReaderView({
   // TTS 听书状态
   const [ttsPlaying, setTtsPlaying] = useState(false);
   const [ttsPaused, setTtsPaused] = useState(false);
-  const [ttsRate, setTtsRate] = useState(() => {
-    if (typeof window !== "undefined") {
-      return parseFloat(localStorage.getItem("textReaderTtsRate") || "1.0");
-    }
-    return 1.0;
-  });
   const [ttsSupported, setTtsSupported] = useState(false);
   const [showTtsPanel, setShowTtsPanel] = useState(false);
   const ttsUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -229,12 +183,7 @@ export default function TextReaderView({
   const chapterLoadedRef = useRef(false);
 
   // AI 优化朗读状态
-  const [aiTtsEnabled, setAiTtsEnabled] = useState(() => {
-    if (typeof window !== "undefined") {
-      return localStorage.getItem("textReaderAiTts") === "true";
-    }
-    return false;
-  });
+  const setAiTtsEnabled = useCallback((enabled: boolean) => updatePreferences({ aiTtsEnabled: enabled }), [updatePreferences]);
   const [aiTtsRecap, setAiTtsRecap] = useState(true);
   const [aiTtsSegments, setAiTtsSegments] = useState<Array<{
     type: string;
@@ -263,12 +212,6 @@ export default function TextReaderView({
 
   // 自动翻页状态
   const [autoScrollActive, setAutoScrollActive] = useState(false);
-  const [autoScrollSpeed, setAutoScrollSpeed] = useState(() => {
-    if (typeof window !== "undefined") {
-      return parseInt(localStorage.getItem("textReaderAutoScrollSpeed") || "2", 10);
-    }
-    return 2;
-  });
   const autoScrollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   // swipe 模式章内分页
@@ -277,45 +220,46 @@ export default function TextReaderView({
   const swipeInnerRef = useRef<HTMLDivElement>(null);
   // 搜索取消/进度
   const searchAbortRef = useRef<AbortController | null>(null);
-  const [searchProgress, setSearchProgress] = useState(0);
+  const [searchError, setSearchError] = useState("");
 
-  // Load chapter content
+  // 只让当前章节的响应更新正文、布局和 AI 上下文。
   useEffect(() => {
-    if (!chapters[currentPage]) return;
-
-    const url = chapters[currentPage].url;
-    setLoading(true);
+    const chapter = chapters[currentPage];
+    if (!chapter) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadedPage(null);
+    setChapterTitle(chapter.title || "");
+    onChapterText("");
     chapterLoadedRef.current = false;
-
-    fetch(apiPath(url))
+    fetch(apiPath(chapter.url), { signal })
       .then((res) => {
         if (!res.ok) throw new Error("Failed to load chapter");
         return res.json();
       })
       .then((data) => {
-        setContent(data.content || "");
-        setChapterTitle(data.title || chapters[currentPage].title || "");
-        // Detect if content is HTML (from EPUB)
-        const mime = data.mimeType || "";
-        setIsHTML(mime.includes("html"));
+        if (signal.aborted) return;
+        const text: string = data.content || "";
+        setContent(text);
+        setChapterTitle(data.title || chapter.title || "");
+        setIsHTML((data.mimeType || "").includes("html"));
+        onChapterText(text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 3000));
         chapterLoadedRef.current = true;
+        setLoadedPage(currentPage);
       })
       .catch(() => {
+        if (signal.aborted) return;
         setContent(t.reader.loadError);
         setIsHTML(false);
-        chapterLoadedRef.current = true;
-      })
-      .finally(() => {
-        setLoading(false);
+        setLoadedPage(currentPage);
       });
-  }, [currentPage, chapters]);
+    return () => controller.abort();
+  }, [currentPage, chapters, onChapterText, t.reader.loadError]);
 
-  // Scroll to top on chapter change + reset swipe page + reset TTS state
   useEffect(() => {
-    if (contentRef.current) {
-      contentRef.current.scrollTop = 0;
-    }
-    setSwipePage(0);
+    setSelectionMenu(null);
+    setShowNoteInput(false);
+    setHighlightNote("");
     // 清除 AI TTS 状态
     setAiTtsSegments([]);
     setAiTtsCurrentIndex(0);
@@ -327,84 +271,54 @@ export default function TextReaderView({
     }
   }, [currentPage]);
 
-  // swipe 模式下计算章内总页数
-  useEffect(() => {
-    if (pageMode !== 'swipe' || loading) {
-      setSwipeTotalPages(1);
-      return;
+  // 同章跳转也有独立 target。重排沿用最近的阅读位置，不把取整后的页首反写为续读点。
+  const layoutTarget = useRef<NovelPosition | null>(null);
+  const ratioRef = useRef(0);
+  const [swipeHeight, setSwipeHeight] = useState(0);
+  useLayoutEffect(() => {
+    const container = contentRef.current;
+    const inner = swipeInnerRef.current;
+    if (loading || !chapterLoadedRef.current || !container || !inner) return;
+    if (layoutTarget.current !== target) {
+      layoutTarget.current = target;
+      ratioRef.current = target.positionRatio;
     }
-    // 延迟计算，等渲染完成
-    const timer = setTimeout(() => {
-      const container = contentRef.current;
-      const inner = swipeInnerRef.current;
-      if (!container || !inner) { setSwipeTotalPages(1); return; }
-      const viewH = container.clientHeight;
-      const contentH = inner.scrollHeight;
-      if (viewH <= 0) { setSwipeTotalPages(1); return; }
-      setSwipeTotalPages(Math.max(1, Math.ceil(contentH / viewH)));
-    }, 100);
-    return () => clearTimeout(timer);
-  }, [pageMode, loading, content, fontSize, lineHeight, fontFamily, currentPage]);
+    return bindNovelPosition(container, inner, pageMode, ratioRef,
+      ratio => onPositionChange(target, ratio),
+      (height, count, page) => {
+        setSwipeHeight(height);
+        setSwipeTotalPages(count);
+        setSwipePage(page);
+      },
+    );
+  }, [loading, target, pageMode, fontSize, lineHeight, fontFamily, paddingLevel, onPositionChange]);
 
-  // 字体/行高等变化时重置 swipePage
-  useEffect(() => {
-    setSwipePage(0);
-  }, [fontSize, lineHeight, fontFamily, paddingLevel]);
-
-  // swipePage 设置为 Infinity 时 clamp 到实际最后一页
-  useEffect(() => {
-    if (swipePage >= swipeTotalPages && swipeTotalPages > 0) {
-      setSwipePage(swipeTotalPages - 1);
+  const turnSwipePage = useCallback((delta: number) => {
+    if (loading || layoutTarget.current !== target || !chapterLoadedRef.current) return;
+    const next = swipePage + delta;
+    if (next < 0) {
+      if (currentPage > 0) onPageChange(currentPage - 1, 1);
+    } else if (next >= swipeTotalPages) {
+      if (currentPage < chapters.length - 1) onPageChange(currentPage + 1);
+      else setAutoScrollActive(false);
+    } else {
+      setSwipePage(next);
+      ratioRef.current = next / Math.max(1, swipeTotalPages - 1);
+      onPositionChange(target, ratioRef.current);
     }
-  }, [swipePage, swipeTotalPages]);
-
-  // Persist font settings
-  useEffect(() => {
-    localStorage.setItem("textReaderFontSize", String(fontSize));
-  }, [fontSize]);
-
-  useEffect(() => {
-    localStorage.setItem("textReaderLineHeight", String(lineHeight));
-  }, [lineHeight]);
-
-  useEffect(() => {
-    localStorage.setItem("textReaderFontFamily", fontFamily);
-  }, [fontFamily]);
-
-  // 保存页边距设置
-  useEffect(() => {
-    localStorage.setItem("textReaderPadding", paddingLevel);
-  }, [paddingLevel]);
-
-  // 保存书签（localStorage + IndexedDB 双写）
-  useEffect(() => {
-    if (comicId) {
-      localStorage.setItem(`novel-bookmarks-${comicId}`, JSON.stringify(bookmarks));
-      idbSave(`novel-bookmarks-${comicId}`, bookmarks);
-    }
-  }, [bookmarks, comicId]);
-
-  // 保存翻页模式
-  useEffect(() => {
-    localStorage.setItem("textReaderPageMode", pageMode);
-  }, [pageMode]);
-
-  // 保存划线标注（localStorage + IndexedDB 双写）
-  useEffect(() => {
-    if (comicId) {
-      localStorage.setItem(`novel-highlights-${comicId}`, JSON.stringify(highlights));
-      idbSave(`novel-highlights-${comicId}`, highlights);
-    }
-  }, [highlights, comicId]);
+  }, [loading, target, swipePage, swipeTotalPages, currentPage, chapters.length, onPageChange, onPositionChange]);
 
   // 选词事件监听（使用 pointerup 兼容鼠标和触摸）
   useEffect(() => {
-    const handlePointerUp = () => {
-      // 延迟检测选区，等待触摸选词完成
-      setTimeout(() => {
+    let timer: number;
+    const handlePointerUp = (event: PointerEvent) => {
+      if (showNoteInput || !(event.target instanceof Node) || !contentRef.current?.contains(event.target)) return;
+      // 备注框内的点击不能清空正在编辑的选区。
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
         const selection = window.getSelection();
         if (!selection || selection.isCollapsed || !selection.toString().trim()) {
-          setTimeout(() => setSelectionMenu(null), 200);
+          setSelectionMenu(null);
           return;
         }
         const text = selection.toString().trim();
@@ -421,11 +335,15 @@ export default function TextReaderView({
     };
 
     document.addEventListener('pointerup', handlePointerUp);
-    return () => document.removeEventListener('pointerup', handlePointerUp);
-  }, []);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [showNoteInput, currentPage]);
 
   // 添加划线标注
   const addHighlight = useCallback((text: string, note?: string) => {
+    if (!highlightsReady) return;
     const newHL: TextHighlight = {
       id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       chapterIndex: currentPage,
@@ -439,12 +357,12 @@ export default function TextReaderView({
     setHighlightNote('');
     setShowNoteInput(false);
     window.getSelection()?.removeAllRanges();
-  }, [currentPage]);
+  }, [currentPage, highlightsReady, setHighlights]);
 
   // 删除划线标注
   const removeHighlight = useCallback((id: string) => {
-    setHighlights(prev => prev.filter(h => h.id !== id));
-  }, []);
+    if (highlightsReady) setHighlights(prev => prev.filter(h => h.id !== id));
+  }, [highlightsReady, setHighlights]);
 
   // 复制文本
   const copyText = useCallback((text: string) => {
@@ -453,82 +371,65 @@ export default function TextReaderView({
     window.getSelection()?.removeAllRanges();
   }, []);
 
-  // 全书搜索（带防抖、进度、取消支持）
+  const cancelSearch = useCallback(() => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    setSearchLoading(false);
+  }, []);
+  const closeSearch = useCallback(() => {
+    cancelSearch();
+    setShowSearch(false);
+  }, [cancelSearch]);
+  useEffect(() => {
+    if (!showSearch) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      closeSearch();
+    };
+    window.addEventListener("keydown", handleEscape, true);
+    return () => window.removeEventListener("keydown", handleEscape, true);
+  }, [showSearch, closeSearch]);
+  const changeQuery = (query: string) => {
+    cancelSearch();
+    setSearchQuery(query);
+    setSearchResponse(null);
+    setSearchError("");
+  };
+  useEffect(() => () => searchAbortRef.current?.abort(), [comicId]);
+
+  // 一次请求完成全文搜索，取消后的响应不得覆盖新查询。
   const handleSearch = useCallback(async (query: string) => {
-    if (!query.trim() || !comicId) return;
-
-    // 取消上次搜索
-    if (searchAbortRef.current) {
-      searchAbortRef.current.abort();
-    }
-    const abortController = new AbortController();
-    searchAbortRef.current = abortController;
-
+    const q = query.trim();
+    if (!q || !comicId) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setSearchLoading(true);
-    setSearchResults([]);
-    setSearchProgress(0);
-
-    const results: SearchResult[] = [];
-    const lowerQuery = query.toLowerCase();
-
-    // 逐章获取内容并搜索
-    for (let i = 0; i < chapters.length; i++) {
-      // 检查是否已取消
-      if (abortController.signal.aborted) {
+    setSearchResponse(null);
+    setSearchError("");
+    try {
+      const res = await fetch(apiPath(`/api/comics/${comicId}/search?q=${encodeURIComponent(q)}`), {
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+      if (controller.signal.aborted) return;
+      if (!res.ok || !Array.isArray(data?.items)) {
+        const limit = [413, 414, 429].includes(res.status);
+        const reason = typeof data?.error === "string" ? data.error : `HTTP ${res.status}`;
+        setSearchError(`${limit ? "搜索超限" : "搜索失败"}：${reason}`);
         return;
       }
-
-      setSearchProgress(Math.round(((i + 1) / chapters.length) * 100));
-
-      try {
-        const res = await fetch(apiPath(`/api/comics/${comicId}/chapter/${i}`), {
-          signal: abortController.signal,
-        });
-        if (!res.ok) continue;
-        const data = await res.json();
-        const text = (data.content || '').replace(/<[^>]*>/g, ' ');
-        const lowerText = text.toLowerCase();
-
-        let matchCount = 0;
-        let idx = lowerText.indexOf(lowerQuery);
-        let firstMatchText = '';
-
-        while (idx !== -1) {
-          matchCount++;
-          if (matchCount === 1) {
-            const start = Math.max(0, idx - 30);
-            const end = Math.min(text.length, idx + query.length + 30);
-            firstMatchText = (start > 0 ? '...' : '') +
-              text.slice(start, end).replace(/\s+/g, ' ') +
-              (end < text.length ? '...' : '');
-          }
-          idx = lowerText.indexOf(lowerQuery, idx + 1);
-        }
-
-        if (matchCount > 0) {
-          results.push({
-            chapterIndex: i,
-            chapterTitle: data.title || chapters[i]?.title || chapters[i]?.name || t.reader.chapterN.replace('{n}', String(i + 1)),
-            matchText: firstMatchText,
-            matchCount,
-          });
-          // 实时更新结果，让用户边搜边看
-          setSearchResults([...results]);
-        }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return; // 被取消，静默退出
-        }
-        // skip failed chapters
+      setSearchResponse(data);
+    } catch {
+      if (!controller.signal.aborted) setSearchError("搜索失败，请稍后重试");
+    } finally {
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+        setSearchLoading(false);
       }
     }
-
-    if (!abortController.signal.aborted) {
-      setSearchResults(results);
-      setSearchLoading(false);
-      setSearchProgress(0);
-    }
-  }, [comicId, chapters]);
+  }, [comicId]);
 
   // 更新时间
   useEffect(() => {
@@ -541,24 +442,65 @@ export default function TextReaderView({
     return () => clearInterval(timer);
   }, []);
 
-  // 添加书签
+  const getCurrentBookmarkPosition = useCallback(() => {
+    if (pageMode === "swipe") {
+      return swipeTotalPages > 1 ? swipePage / (swipeTotalPages - 1) : 0;
+    }
+    const container = contentRef.current;
+    if (!container) return 0;
+    const maxScroll = container.scrollHeight - container.clientHeight;
+    return maxScroll > 0 ? container.scrollTop / maxScroll : 0;
+  }, [pageMode, swipePage, swipeTotalPages]);
+
+  // 同一章节可以保存多个书签；相同位置再次添加时直接打开已有书签。
   const addBookmark = useCallback(() => {
-    const exists = bookmarks.some(b => b.chapterIndex === currentPage);
-    if (exists) return;
-    setBookmarks(prev => [...prev, {
-      chapterIndex: currentPage,
-      chapterTitle: chapterTitle || `第 ${currentPage + 1} 章`,
-      timestamp: Date.now(),
-    }]);
-  }, [bookmarks, currentPage, chapterTitle]);
+    if (!bookmarksReady || loading || !chapterLoadedRef.current) return;
+    const positionRatio = getCurrentBookmarkPosition();
+    const existing = bookmarks.find((bookmark) =>
+      bookmark.chapterIndex === currentPage &&
+      Math.abs(bookmark.positionRatio - positionRatio) <= 0.001,
+    );
+    if (existing) {
+      setBookmarkEditor({ bookmark: existing, isNew: false });
+      return;
+    }
+    setBookmarkEditor({
+      bookmark: createNovelBookmark(
+        currentPage,
+        chapterTitle || t.reader.chapterN.replace("{n}", String(currentPage + 1)),
+        positionRatio,
+      ),
+      isNew: true,
+    });
+  }, [bookmarksReady, loading, bookmarks, currentPage, chapterTitle, getCurrentBookmarkPosition, t.reader.chapterN]);
+
+  const saveBookmark = useCallback((name: string, note: string) => {
+    if (!bookmarkEditor || !bookmarksReady) return;
+    const updated = {
+      ...bookmarkEditor.bookmark,
+      name,
+      note,
+      updatedAt: Date.now(),
+    };
+    setBookmarks((previous) => bookmarkEditor.isNew
+      ? [...previous, updated]
+      : previous.map((bookmark) => bookmark.id === updated.id ? updated : bookmark));
+    setBookmarkEditor(null);
+  }, [bookmarkEditor, setBookmarks, bookmarksReady]);
 
   // 删除书签
-  const removeBookmark = useCallback((chapterIndex: number) => {
-    setBookmarks(prev => prev.filter(b => b.chapterIndex !== chapterIndex));
-  }, []);
+  const removeBookmark = useCallback((bookmarkID: string) => {
+    if (!bookmarksReady) return;
+    setBookmarks(prev => prev.filter(b => b.id !== bookmarkID));
+    setBookmarkEditor((current) => current?.bookmark.id === bookmarkID ? null : current);
+  }, [bookmarksReady, setBookmarks]);
 
-  // 判断当前章节是否有书签
-  const isCurrentBookmarked = bookmarks.some(b => b.chapterIndex === currentPage);
+  const goToBookmark = useCallback((bookmark: NovelBookmark) => {
+    setShowTOC(false);
+    onPageChange(bookmark.chapterIndex, bookmark.positionRatio);
+  }, [onPageChange]);
+
+  const hasCurrentChapterBookmarks = bookmarks.some(b => b.chapterIndex === currentPage);
 
   // 监听来自父组件的书签显示事件
   useEffect(() => {
@@ -584,11 +526,6 @@ export default function TextReaderView({
   useEffect(() => {
     setTtsSupported(typeof window !== 'undefined' && 'speechSynthesis' in window);
   }, []);
-
-  // 保存 TTS 语速设置
-  useEffect(() => {
-    localStorage.setItem("textReaderTtsRate", String(ttsRate));
-  }, [ttsRate]);
 
   // TTS 状态变化时通知父组件
   useEffect(() => {
@@ -627,11 +564,6 @@ export default function TextReaderView({
     }
     return content;
   }, [content, isHTML]);
-
-  // 保存 AI 朗读设置
-  useEffect(() => {
-    localStorage.setItem("textReaderAiTts", String(aiTtsEnabled));
-  }, [aiTtsEnabled]);
 
   // 准备 AI 朗读文本
   const prepareAiTts = useCallback(async (forceRefresh = false) => {
@@ -851,10 +783,8 @@ export default function TextReaderView({
     setTtsPaused(false);
     setAiTtsCurrentIndex(0);
     // 清除断点续听记录
-    if (comicId) {
-      localStorage.removeItem(`novel-tts-resume-${comicId}`);
-    }
-  }, [comicId]);
+    try { if (resumeKey) localStorage.removeItem(resumeKey); } catch { /* 存储不可用 */ }
+  }, [resumeKey]);
 
   // 睡眠定时器
   const startSleepTimer = useCallback((minutes: number | 'chapter-end') => {
@@ -909,56 +839,45 @@ export default function TextReaderView({
 
   // 保存断点续听状态
   const saveTtsResumePoint = useCallback(() => {
-    if (!comicId || !ttsPlaying) return;
+    if (!resumeKey || !ttsPlaying) return;
     const resumeData = {
       chapterIndex: currentPage,
       segmentIndex: aiTtsCurrentIndex,
       mode: aiTtsEnabled ? 'ai' : 'original',
       timestamp: Date.now(),
     };
-    localStorage.setItem(`novel-tts-resume-${comicId}`, JSON.stringify(resumeData));
-  }, [comicId, ttsPlaying, currentPage, aiTtsCurrentIndex, aiTtsEnabled]);
+    try { localStorage.setItem(resumeKey, JSON.stringify(resumeData)); } catch { /* 可选的本机续听 */ }
+  }, [resumeKey, ttsPlaying, currentPage, aiTtsCurrentIndex, aiTtsEnabled]);
 
-  // 检查断点续听
+  // 续听断点只读写当前账号本机记录，不回退到共享的旧断点。
   useEffect(() => {
-    if (!comicId) return;
-    const saved = localStorage.getItem(`novel-tts-resume-${comicId}`);
-    if (saved) {
-      try {
-        const data = JSON.parse(saved);
-        // 只提示 24 小时内的记录
-        if (Date.now() - data.timestamp < 24 * 60 * 60 * 1000) {
-          setResumePrompt(data);
-        } else {
-          localStorage.removeItem(`novel-tts-resume-${comicId}`);
-        }
-      } catch {
-        localStorage.removeItem(`novel-tts-resume-${comicId}`);
-      }
-    }
-  }, [comicId]);
+    if (!resumeKey) return;
+    try {
+      const saved = localStorage.getItem(resumeKey);
+      if (!saved) return;
+      const data = JSON.parse(saved);
+      if (Date.now() - data.timestamp < 24 * 60 * 60 * 1000) setResumePrompt(data);
+      else localStorage.removeItem(resumeKey);
+    } catch { /* 不影响阅读 */ }
+  }, [resumeKey]);
 
-  // 继续听
-  const handleResumeTts = useCallback(async () => {
+  // 等目标章节真正就绪再开始续听，避免使用跳转前的正文闭包。
+  const [resumeChapter, setResumeChapter] = useState<number | null>(null);
+  const handleResumeTts = useCallback(() => {
     if (!resumePrompt) return;
-    const { chapterIndex, segmentIndex, mode } = resumePrompt;
+    const { chapterIndex, mode } = resumePrompt;
     setResumePrompt(null);
+    if (!chapters[chapterIndex]) return;
+    if (mode === 'ai') setAiTtsEnabled(true);
+    if (chapterIndex !== currentPage) onPageChange(chapterIndex);
+    setResumeChapter(chapterIndex);
+  }, [resumePrompt, chapters, currentPage, onPageChange, setAiTtsEnabled]);
 
-    // 如果需要跳转章节
-    if (chapterIndex !== currentPage) {
-      onPageChange(chapterIndex);
-      // 等待章节加载后开始播放
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-
-    // 设置 AI 模式
-    if (mode === 'ai') {
-      setAiTtsEnabled(true);
-    }
-
-    // 开始播放
-    startTTS();
-  }, [resumePrompt, currentPage, onPageChange, startTTS]);
+  useEffect(() => {
+    if (resumeChapter === null || loading || !ttsSupported) return;
+    setResumeChapter(null);
+    if (resumeChapter === currentPage && chapterLoadedRef.current) void startTTS();
+  }, [resumeChapter, currentPage, loading, ttsSupported, startTTS]);
 
   // 定期保存听书进度
   useEffect(() => {
@@ -1026,14 +945,9 @@ export default function TextReaderView({
   }, [startTTS, ttsPlaying, ttsPaused]);
 
   // ========== 自动翻页 ==========
-  // 保存自动翻页速度
+  // 加载期间不对占位内容翻页，swipe 走与手势相同的分页路径。
   useEffect(() => {
-    localStorage.setItem("textReaderAutoScrollSpeed", String(autoScrollSpeed));
-  }, [autoScrollSpeed]);
-
-  // 自动翻页逻辑
-  useEffect(() => {
-    if (!autoScrollActive || !contentRef.current) {
+    if (!autoScrollActive || loading || !chapterLoadedRef.current || !contentRef.current) {
       if (autoScrollTimerRef.current) {
         clearInterval(autoScrollTimerRef.current);
         autoScrollTimerRef.current = null;
@@ -1044,6 +958,10 @@ export default function TextReaderView({
     // 速度映射：1=慢(1px/50ms), 2=中(2px/50ms), 3=快(4px/50ms)
     const speedPx = autoScrollSpeed === 1 ? 1 : autoScrollSpeed === 2 ? 2 : 4;
 
+    if (pageMode === "swipe") {
+      const timer = setInterval(() => turnSwipePage(1), Math.max(1000, swipeHeight * 50 / speedPx));
+      return () => clearInterval(timer);
+    }
     autoScrollTimerRef.current = setInterval(() => {
       const el = contentRef.current;
       if (!el) return;
@@ -1068,9 +986,7 @@ export default function TextReaderView({
         autoScrollTimerRef.current = null;
       }
     };
-  }, [autoScrollActive, autoScrollSpeed, currentPage, chapters.length, onPageChange]);
-
-  // 章节切换时如果自动翻页开启，需要滚动到顶部（已在 Scroll to top effect 中处理）
+  }, [autoScrollActive, autoScrollSpeed, currentPage, chapters.length, onPageChange, loading, pageMode, swipeHeight, turnSwipePage]);
 
   // 切换自动翻页
   const toggleAutoScroll = useCallback(() => {
@@ -1120,41 +1036,22 @@ export default function TextReaderView({
   // Keyboard shortcuts for chapter navigation
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (showTOC || showSettings || showSearch) return;
+      if (showTOC || showSettings || showSearch || bookmarkEditor || showNoteInput) return;
 
       if (e.key === "ArrowLeft" || e.key === "a") {
         e.preventDefault();
-        if (pageMode === 'swipe') {
-          if (swipePage > 0) {
-            setSwipePage(p => p - 1);
-          } else if (currentPage > 0) {
-            onPageChange(currentPage - 1);
-            setTimeout(() => setSwipePage(Infinity), 200);
-          }
-        } else {
-          if (currentPage > 0) onPageChange(currentPage - 1);
-        }
+        if (pageMode === 'swipe') turnSwipePage(-1);
+        else if (currentPage > 0) onPageChange(currentPage - 1);
       } else if (e.key === "ArrowRight" || e.key === "d") {
         e.preventDefault();
-        if (pageMode === 'swipe') {
-          if (swipePage < swipeTotalPages - 1) {
-            setSwipePage(p => p + 1);
-          } else if (currentPage < chapters.length - 1) {
-            onPageChange(currentPage + 1);
-          }
-        } else {
-          if (currentPage < chapters.length - 1) onPageChange(currentPage + 1);
-        }
+        if (pageMode === 'swipe') turnSwipePage(1);
+        else if (currentPage < chapters.length - 1) onPageChange(currentPage + 1);
       } else if (e.key === "s" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setShowSearch(true);
       } else if (e.key === "b" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        if (isCurrentBookmarked) {
-          removeBookmark(currentPage);
-        } else {
-          addBookmark();
-        }
+        addBookmark();
       } else if (e.key === "t" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         if (ttsPlaying) {
@@ -1168,7 +1065,7 @@ export default function TextReaderView({
         toggleAutoScroll();
       }
     },
-    [currentPage, chapters.length, onPageChange, showTOC, showSettings, showSearch, isCurrentBookmarked, removeBookmark, addBookmark, ttsPlaying, stopTTS, startTTS, toggleAutoScroll, pageMode, swipePage, swipeTotalPages]
+    [currentPage, chapters.length, onPageChange, showTOC, showSettings, showSearch, bookmarkEditor, addBookmark, ttsPlaying, stopTTS, startTTS, toggleAutoScroll, pageMode, turnSwipePage, showNoteInput]
   );
 
   useEffect(() => {
@@ -1220,6 +1117,10 @@ export default function TextReaderView({
       max-width: 100%; height: auto; display: block;
       margin: 1em auto; border-radius: 4px;
     }
+    .epub-content svg {
+      width: 100%; max-width: 100%; height: auto; display: block;
+      margin: 1em auto;
+    }
     .epub-content a { color: inherit; text-decoration: underline; opacity: 0.8; }
     .epub-content hr {
       border: none; border-top: 1px solid currentColor;
@@ -1250,6 +1151,14 @@ export default function TextReaderView({
     <div
       className={`relative flex h-dvh w-full flex-col transition-colors duration-300 ${theme.bg} ${theme.text}`}
     >
+      {(bookmarkError || highlightError || preferenceError || !bookmarksReady || !highlightsReady) && (
+        <div role="status" className={`pointer-events-none fixed inset-x-0 top-12 z-[75] mx-auto w-fit max-w-[90%] rounded-lg px-3 py-1.5 text-xs shadow ${theme.settingsBg} ${theme.settingsText}`}>
+          {bookmarkError && <p>书签及备注未同步：{bookmarkError}</p>}
+          {highlightError && <p>划线及笔记未同步：{highlightError}</p>}
+          {preferenceError && <p>阅读偏好未同步：{preferenceError}</p>}
+          {((!bookmarksReady && !bookmarkError) || (!highlightsReady && !highlightError)) && <p>正在同步书签和划线…</p>}
+        </div>
+      )}
       {/* Chapter title bar */}
       <div
         className={`flex shrink-0 items-center justify-between px-4 py-2 ${theme.headerBg} backdrop-blur-sm`}
@@ -1283,15 +1192,15 @@ export default function TextReaderView({
           </button>
           {/* 书签按钮 */}
           <button
-            onClick={() => isCurrentBookmarked ? removeBookmark(currentPage) : addBookmark()}
+            disabled={!bookmarksReady || loading} onClick={addBookmark}
             className={`flex items-center rounded-lg p-1.5 sm:px-2 sm:py-1 text-xs transition-colors ${
-              isCurrentBookmarked
+              hasCurrentChapterBookmarks
                 ? "text-amber-500"
                 : `${theme.headerText} ${theme.hoverBg}`
             }`}
-            title={isCurrentBookmarked ? t.reader.removeBookmark : t.reader.bookmarkLabel}
+            title={t.reader.addBookmark}
           >
-            <Bookmark className={`h-3.5 w-3.5 ${isCurrentBookmarked ? "fill-amber-500" : ""}`} />
+            <BookmarkPlus className="h-3.5 w-3.5" />
           </button>
           {/* 排版设置按钮 */}
           <button
@@ -1340,11 +1249,13 @@ export default function TextReaderView({
       {/* Main content area */}
       <div
         ref={contentRef}
-        className={`flex-1 pb-8 pt-6 ${currentPadding.class} ${
+        style={{ overflowAnchor: "none" }}
+        className={`min-h-0 flex-1 ${currentPadding.class} ${
           pageMode === "swipe" ? "overflow-hidden" : "overflow-y-auto"
         }`}
         onClick={(e) => {
-          // 如果有选中文本，不处理点击
+          // 章末导航、划线操作等不应同时触发翻页。
+          if (e.target instanceof Element && e.target.closest("button, a, input, textarea")) return;
           const selection = window.getSelection();
           if (selection && !selection.isCollapsed) return;
 
@@ -1363,21 +1274,9 @@ export default function TextReaderView({
           if (pageMode === "swipe") {
             // 左右翻页模式：左1/3上一页，右1/3下一页，中间1/3呼出菜单
             if (x / width < 0.33) {
-              // 上一页
-              if (swipePage > 0) {
-                setSwipePage(p => p - 1);
-              } else if (currentPage > 0) {
-                onPageChange(currentPage - 1);
-                // 跳到上一章最后一页 — 在 useEffect 中通过 swipeTotalPages 处理
-                setTimeout(() => setSwipePage(Infinity), 200);
-              }
+              turnSwipePage(-1);
             } else if (x / width > 0.67) {
-              // 下一页
-              if (swipePage < swipeTotalPages - 1) {
-                setSwipePage(p => p + 1);
-              } else if (currentPage < chapters.length - 1) {
-                onPageChange(currentPage + 1);
-              }
+              turnSwipePage(1);
             } else {
               onTapCenter();
             }
@@ -1419,35 +1318,20 @@ export default function TextReaderView({
             const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
             touchStartRef.current = null;
             if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
-              if (dx < 0) {
-                // 左滑 — 下一页
-                if (swipePage < swipeTotalPages - 1) {
-                  setSwipePage(p => p + 1);
-                } else if (currentPage < chapters.length - 1) {
-                  onPageChange(currentPage + 1);
-                }
-              } else {
-                // 右滑 — 上一页
-                if (swipePage > 0) {
-                  setSwipePage(p => p - 1);
-                } else if (currentPage > 0) {
-                  onPageChange(currentPage - 1);
-                  setTimeout(() => setSwipePage(Infinity), 200);
-                }
-              }
+              turnSwipePage(dx < 0 ? 1 : -1);
             }
           }
         }}
       >
         <div
           ref={swipeInnerRef}
-          className="mx-auto max-w-prose px-4 sm:px-6"
+          className="mx-auto max-w-prose px-4 pb-8 pt-6 sm:px-6"
           style={{
             fontSize: `${fontSize}px`,
             lineHeight: lineHeight,
             fontFamily: fontFamilyMap[fontFamily] || fontFamilyMap.system,
             ...(pageMode === 'swipe' ? {
-              transform: `translateY(-${swipePage * (contentRef.current?.clientHeight || 0)}px)`,
+              transform: `translateY(-${swipePage * swipeHeight}px)`,
               transition: 'transform 0.3s ease-out',
             } : {}),
           }}
@@ -1706,10 +1590,7 @@ export default function TextReaderView({
                 {Object.entries(themePreviewColorKeys).map(([key, { bg, labelKey }]) => (
                   <button
                     key={key}
-                    onClick={() => {
-                      // 通知父组件切换主题 — 通过触发一个自定义事件
-                      window.dispatchEvent(new CustomEvent('novel-theme-change', { detail: key }));
-                    }}
+                    onClick={() => updatePreferences({ theme: key })}
                     className={`flex flex-col items-center gap-1 transition-all ${
                       readerTheme === key ? "scale-110" : "opacity-70 hover:opacity-100"
                     }`}
@@ -1743,7 +1624,7 @@ export default function TextReaderView({
               </label>
               <div className="flex items-center gap-3">
                 <button
-                  onClick={() => setFontSize((s) => Math.max(12, s - 2))}
+                  onClick={() => updatePreferences({ fontSize: Math.max(12, fontSize - 2) })}
                   className={`rounded-lg p-2 ${theme.settingsBtnBg} ${theme.settingsBtnText} ${theme.settingsBtnHoverBg}`}
                 >
                   <Minus className="h-4 w-4" />
@@ -1753,11 +1634,11 @@ export default function TextReaderView({
                   min={12}
                   max={32}
                   value={fontSize}
-                  onChange={(e) => setFontSize(Number(e.target.value))}
+                  onChange={(e) => updatePreferences({ fontSize: Number(e.target.value) })}
                   className="flex-1"
                 />
                 <button
-                  onClick={() => setFontSize((s) => Math.min(32, s + 2))}
+                  onClick={() => updatePreferences({ fontSize: Math.min(32, fontSize + 2) })}
                   className={`rounded-lg p-2 ${theme.settingsBtnBg} ${theme.settingsBtnText} ${theme.settingsBtnHoverBg}`}
                 >
                   <Plus className="h-4 w-4" />
@@ -1774,7 +1655,7 @@ export default function TextReaderView({
               </label>
               <div className="flex items-center gap-3">
                 <button
-                  onClick={() => setLineHeight((h) => Math.max(1.2, h - 0.2))}
+                  onClick={() => updatePreferences({ lineHeight: Math.max(1.2, +(lineHeight - 0.2).toFixed(1)) })}
                   className={`rounded-lg p-2 ${theme.settingsBtnBg} ${theme.settingsBtnText} ${theme.settingsBtnHoverBg}`}
                 >
                   <Minus className="h-4 w-4" />
@@ -1785,11 +1666,11 @@ export default function TextReaderView({
                   max={3.0}
                   step={0.2}
                   value={lineHeight}
-                  onChange={(e) => setLineHeight(Number(e.target.value))}
+                  onChange={(e) => updatePreferences({ lineHeight: Number(e.target.value) })}
                   className="flex-1"
                 />
                 <button
-                  onClick={() => setLineHeight((h) => Math.min(3.0, h + 0.2))}
+                  onClick={() => updatePreferences({ lineHeight: Math.min(3, +(lineHeight + 0.2).toFixed(1)) })}
                   className={`rounded-lg p-2 ${theme.settingsBtnBg} ${theme.settingsBtnText} ${theme.settingsBtnHoverBg}`}
                 >
                   <Plus className="h-4 w-4" />
@@ -1808,7 +1689,7 @@ export default function TextReaderView({
                 {paddingOptions.map((opt) => (
                   <button
                     key={opt.value}
-                    onClick={() => setPaddingLevel(opt.value)}
+                    onClick={() => updatePreferences({ padding: opt.value })}
                     className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
                       paddingLevel === opt.value
                         ? `bg-accent/20 text-accent ring-1 ${theme.activeRing}`
@@ -1832,7 +1713,7 @@ export default function TextReaderView({
                 {pageModeOptions.map((opt) => (
                   <button
                     key={opt.value}
-                    onClick={() => setPageMode(opt.value)}
+                    onClick={() => updatePreferences({ webPageMode: opt.value })}
                     className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
                       pageMode === opt.value
                         ? `bg-accent/20 text-accent ring-1 ${theme.activeRing}`
@@ -1861,7 +1742,7 @@ export default function TextReaderView({
                 ].map((opt) => (
                   <button
                     key={opt.value}
-                    onClick={() => setAutoScrollSpeed(opt.value)}
+                    onClick={() => updatePreferences({ autoScrollSpeed: opt.value })}
                     className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
                       autoScrollSpeed === opt.value
                         ? `bg-accent/20 text-accent ring-1 ${theme.activeRing}`
@@ -1888,7 +1769,7 @@ export default function TextReaderView({
                 {Object.entries(fontFamilyLabels).map(([key, label]) => (
                   <button
                     key={key}
-                    onClick={() => setFontFamily(key)}
+                    onClick={() => updatePreferences({ font: key })}
                     className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
                       fontFamily === key
                         ? `bg-accent/20 text-accent ring-1 ${theme.activeRing}`
@@ -1958,13 +1839,9 @@ export default function TextReaderView({
                   )}
                   {tocTab === 'bookmark' && (
                     <button
-                      onClick={() => isCurrentBookmarked ? removeBookmark(currentPage) : addBookmark()}
-                      className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] transition-colors ${
-                        isCurrentBookmarked
-                          ? "text-amber-500"
-                          : `${theme.tocText}`
-                      }`}
-                      title={isCurrentBookmarked ? t.reader.removeBookmark : t.reader.addBookmarkHint}
+                      disabled={!bookmarksReady || loading} onClick={addBookmark}
+                      className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] transition-colors ${theme.tocText}`}
+                      title={t.reader.addBookmark}
                     >
                       <BookmarkPlus className="h-3 w-3" />
                     </button>
@@ -2095,11 +1972,10 @@ export default function TextReaderView({
                     <p className="text-[10px] opacity-30 mt-1">{t.reader.addBookmarkHint}</p>
                   </div>
                 ) : (
-                  bookmarks
-                    .sort((a, b) => a.chapterIndex - b.chapterIndex)
+                  sortNovelBookmarks(bookmarks)
                     .map((bm) => (
                       <div
-                        key={bm.chapterIndex}
+                        key={bm.id}
                         className={`group flex items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${
                           bm.chapterIndex === currentPage
                             ? `${theme.tocActiveBg} ${theme.tocActiveText}`
@@ -2108,22 +1984,31 @@ export default function TextReaderView({
                       >
                         <button
                           onClick={() => {
-                            onPageChange(bm.chapterIndex);
-                            setShowTOC(false);
+                            goToBookmark(bm);
                           }}
-                          className="flex-1 text-left"
+                          className="min-w-0 flex-1 text-left"
                         >
                           <div className="flex items-center gap-1.5">
                             <Bookmark className="h-3 w-3 shrink-0 text-amber-500 fill-amber-500" />
-                            <span className="truncate">{bm.chapterTitle}</span>
+                            <span className="truncate">{bm.name || bm.chapterTitle}</span>
                           </div>
+                          {bm.note && (
+                            <span className="mt-0.5 block line-clamp-2 text-[11px] opacity-65">{bm.note}</span>
+                          )}
                           <span className="mt-0.5 block text-[10px] opacity-40">
-                            {t.reader.chapterN.replace('{n}', String(bm.chapterIndex + 1))} · {new Date(bm.timestamp).toLocaleDateString()}
+                            {bm.chapterTitle} · {t.reader.bookmarkProgress.replace('{n}', String(Math.round(bm.positionRatio * 100)))} · {new Date(bm.timestamp).toLocaleDateString()}
                           </span>
                         </button>
                         <button
-                          onClick={() => removeBookmark(bm.chapterIndex)}
-                          className="shrink-0 rounded p-1 opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-500/10 text-red-400"
+                          onClick={() => setBookmarkEditor({ bookmark: bm, isNew: false })}
+                          className="shrink-0 rounded p-1 opacity-60 transition-opacity hover:bg-amber-500/10 hover:opacity-100"
+                          title={t.reader.editBookmark}
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          onClick={() => removeBookmark(bm.id)}
+                          className="shrink-0 rounded p-1 opacity-60 transition-opacity hover:bg-red-500/10 hover:opacity-100 text-red-400"
                           title={t.reader.removeBookmark}
                         >
                           <Trash2 className="h-3 w-3" />
@@ -2135,6 +2020,16 @@ export default function TextReaderView({
             )}
           </div>
         </>
+      )}
+
+      {bookmarkEditor && (
+        <NovelBookmarkEditor
+          bookmark={bookmarkEditor.bookmark}
+          isNew={bookmarkEditor.isNew}
+          isDark={isDark}
+          onSave={saveBookmark}
+          onClose={() => setBookmarkEditor(null)}
+        />
       )}
 
       {/* 选词弹出菜单 */}
@@ -2158,7 +2053,7 @@ export default function TextReaderView({
             {t.reader.copy}
           </button>
           <button
-            onClick={() => addHighlight(selectionMenu.text)}
+            disabled={!highlightsReady} onClick={() => addHighlight(selectionMenu.text)}
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] transition-colors ${
               isDark ? "text-amber-400 hover:bg-amber-500/10" : "text-amber-600 hover:bg-amber-50"
             }`}
@@ -2167,6 +2062,7 @@ export default function TextReaderView({
             {t.reader.highlight}
           </button>
           <button
+            disabled={!highlightsReady}
             onClick={() => setShowNoteInput(true)}
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] transition-colors ${
               isDark ? "text-blue-400 hover:bg-blue-500/10" : "text-blue-600 hover:bg-blue-50"
@@ -2220,7 +2116,7 @@ export default function TextReaderView({
                 {t.reader.cancel}
               </button>
               <button
-                onClick={() => addHighlight(selectionMenu.text, highlightNote || undefined)}
+                disabled={!highlightsReady} onClick={() => addHighlight(selectionMenu.text, highlightNote || undefined)}
                 className="rounded-lg bg-accent px-3 py-1.5 text-xs text-white"
               >
                 {t.reader.save}
@@ -2379,7 +2275,7 @@ export default function TextReaderView({
                   value={ttsRate}
                   onChange={(e) => {
                     const rate = parseFloat(e.target.value);
-                    setTtsRate(rate);
+                    updatePreferences({ ttsRate: rate });
                     if (ttsPlaying && !ttsPaused) {
                       window.speechSynthesis.cancel();
                       setTimeout(() => startTTS(), 100);
@@ -2555,7 +2451,7 @@ export default function TextReaderView({
         <>
           <div
             className="fixed inset-0 z-[55] bg-black/50"
-            onClick={() => setShowSearch(false)}
+            onClick={closeSearch}
           />
           <div
             className={`fixed top-0 right-0 z-[60] h-full w-full sm:w-96 flex flex-col shadow-2xl ${theme.tocBg}`}
@@ -2571,10 +2467,12 @@ export default function TextReaderView({
                     ref={searchInputRef}
                     type="text"
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => changeQuery(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleSearch(searchQuery);
-                      if (e.key === 'Escape') setShowSearch(false);
+                      e.stopPropagation();
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === 'Enter') void handleSearch(searchQuery);
+                      if (e.key === 'Escape') closeSearch();
                     }}
                     placeholder={t.reader.searchPlaceholder}
                     className={`flex-1 bg-transparent text-sm outline-none ${theme.settingsText} placeholder:${theme.statusBarText}`}
@@ -2582,7 +2480,7 @@ export default function TextReaderView({
                   />
                   {searchQuery && (
                     <button
-                      onClick={() => { setSearchQuery(''); setSearchResults([]); }}
+                      onClick={() => changeQuery('')}
                       className={`shrink-0 ${theme.statusBarText}`}
                     >
                       <X className="h-3.5 w-3.5" />
@@ -2590,19 +2488,7 @@ export default function TextReaderView({
                   )}
                 </div>
                 <button
-                  onClick={() => {
-                    if (searchLoading) {
-                      // 取消搜索
-                      if (searchAbortRef.current) {
-                        searchAbortRef.current.abort();
-                        searchAbortRef.current = null;
-                      }
-                      setSearchLoading(false);
-                      setSearchProgress(0);
-                    } else {
-                      handleSearch(searchQuery);
-                    }
-                  }}
+                  onClick={() => searchLoading ? cancelSearch() : void handleSearch(searchQuery)}
                   disabled={!searchQuery.trim() && !searchLoading}
                   className={`shrink-0 rounded-xl px-3 py-2 text-xs text-white disabled:opacity-40 ${
                     searchLoading ? "bg-red-500 hover:bg-red-600" : "bg-accent"
@@ -2611,7 +2497,7 @@ export default function TextReaderView({
                   {searchLoading ? t.reader.searchCancel : t.reader.search}
                 </button>
                 <button
-                  onClick={() => setShowSearch(false)}
+                  onClick={closeSearch}
                   className={`shrink-0 rounded-lg p-1.5 ${theme.tocText}`}
                 >
                   <X className="h-4 w-4" />
@@ -2624,18 +2510,20 @@ export default function TextReaderView({
               {searchLoading && (
                 <div className="flex flex-col items-center justify-center py-12 gap-3">
                   <Loader2 className={`h-6 w-6 animate-spin ${isDark ? "text-accent" : "text-accent"}`} />
-                  <p className={`text-xs ${theme.statusBarText}`}>{t.reader.searchingAll} {searchProgress}%</p>
-                  <div className="w-48 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-accent transition-all duration-300"
-                      style={{ width: `${searchProgress}%` }}
-                    />
-                  </div>
+                  <p className={`text-xs ${theme.statusBarText}`}>{t.reader.searchingAll}</p>
                   <p className={`text-[10px] ${theme.statusBarText}`}>{t.reader.searchChapterCount.replace('{n}', String(chapters.length))}</p>
                 </div>
               )}
 
-              {!searchLoading && searchResults.length === 0 && searchQuery && (
+              {searchError && <p role="alert" className="p-3 text-xs text-red-500">{searchError}</p>}
+              {searchResponse && (
+                <div role="status" className={`px-2 py-1 text-xs ${theme.tocText}`}>
+                  已扫描 {searchResponse.scannedChapters}/{searchResponse.totalChapters} 章
+                  {searchResponse.failedChapters > 0 && `，${searchResponse.failedChapters} 章读取失败`}
+                  {searchResponse.truncated && <p className="mt-1 text-amber-600">搜索达到上限，仅显示部分结果，请缩小搜索范围。</p>}
+                </div>
+              )}
+              {searchResponse && searchResults.length === 0 && !searchResponse.truncated && !searchResponse.failedChapters && (
                 <div className={`flex flex-col items-center justify-center py-12 ${theme.tocText}`}>
                   <Search className="h-8 w-8 opacity-30 mb-2" />
                   <p className="text-xs opacity-50">{t.reader.noSearchResults}</p>
@@ -2651,8 +2539,8 @@ export default function TextReaderView({
                     <button
                       key={result.chapterIndex}
                       onClick={() => {
-                        onPageChange(result.chapterIndex);
-                        setShowSearch(false);
+                        onPageChange(result.chapterIndex, result.positionRatio);
+                        closeSearch();
                       }}
                       className={`w-full rounded-lg px-3 py-2.5 text-left transition-colors ${
                         result.chapterIndex === currentPage

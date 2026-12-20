@@ -1,16 +1,24 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../data/providers/auth_provider.dart';
 import '../../data/api/api_client.dart';
 import '../../data/api/comic_api.dart';
 import '../../data/providers/cache_provider.dart';
+import '../../data/providers/locale_provider.dart';
 import '../../data/services/cache_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../metadata/metadata_screen.dart';
 import '../../widgets/animations.dart';
+import '../../data/providers/server_route_provider.dart';
+import '../../data/providers/server_branding_provider.dart';
+import '../../widgets/responsive.dart';
+import '../../widgets/server_logo.dart';
+import '../shell/app_shell.dart';
+
+final _packageInfo = PackageInfo.fromPlatform();
 
 /// 设置页面 — 极简优雅风格
 class SettingsScreen extends ConsumerWidget {
@@ -23,11 +31,38 @@ class SettingsScreen extends ConsumerWidget {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context);
     final isAdmin = user?.isAdmin ?? false;
+    final routes = ref.watch(serverRouteProvider);
+    final branding = ref.watch(currentServerBrandingProvider);
+    final latency = routes.latencies[routes.activeUrl];
+    final routeLabel =
+        routes.activeUrl == routes.config.backupUrl ? '备用线路' : '主线路';
+    final latencyLabel = routes.measuring
+        ? '测速中…'
+        : latency != null
+            ? '${latency.ceil().clamp(1, 999999)} ms'
+            : routes.latencies.containsKey(routes.activeUrl)
+                ? '不可达'
+                : '未检测';
+    final serverSubtitle = routes.activeUrl.isEmpty
+        ? '地址、线路与服务器列表'
+        : '$routeLabel · $latencyLabel';
+
+    // 宽屏上整页收成一条居中的列表列，手机上仍是原来的 16。
+    final pagePadding = centeredColumnPadding(
+      MediaQuery.sizeOf(context).width,
+      contentWidth: kListColumnWidth,
+    );
 
     return Scaffold(
-      appBar: AppBar(title: Text(l10n.settings)),
+      // titleSpacing 与整页内边距同源，宽屏上标题不会孤零零留在屏幕边缘。
+      appBar: AppBar(title: Text(l10n.settings), titleSpacing: pagePadding),
       body: ListView(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: EdgeInsets.fromLTRB(
+          pagePadding,
+          0,
+          pagePadding,
+          shellBarClearance(context),
+        ),
         children: [
           const SizedBox(height: 8),
 
@@ -36,103 +71,99 @@ class SettingsScreen extends ConsumerWidget {
             SlideAndFade(
               delay: const Duration(milliseconds: 100),
               child: Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    cs.primary,
-                    cs.primary.withOpacity(0.75),
-                  ],
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(16),
                 ),
-                borderRadius: BorderRadius.circular(18),
-                boxShadow: [
-                  BoxShadow(
-                    color: cs.primary.withOpacity(0.2),
-                    blurRadius: 16,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  // 头像
-                  Container(
-                    width: 52,
-                    height: 52,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.2),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Center(
-                      child: Text(
-                        user.nickname.isNotEmpty
-                            ? user.nickname[0].toUpperCase()
-                            : user.username[0].toUpperCase(),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 22,
-                          fontWeight: FontWeight.w700,
-                        ),
+                child: Row(
+                  children: [
+                    // 头像
+                    Container(
+                      width: 52,
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: cs.primary,
+                        borderRadius: BorderRadius.circular(8),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          user.nickname.isNotEmpty ? user.nickname : user.username,
+                      child: Center(
+                        child: Text(
+                          user.nickname.isNotEmpty
+                              ? user.nickname[0].toUpperCase()
+                              : user.username[0].toUpperCase(),
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 18,
+                            fontSize: 22,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '@${user.username} · ${user.isAdmin ? l10n.admin : l10n.user}',
-                          style: TextStyle(
-                            color: Colors.white.withOpacity(0.75),
-                            fontSize: 13,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            user.nickname.isNotEmpty
+                                ? user.nickname
+                                : user.username,
+                            style: TextStyle(
+                              color: cs.onSurface,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '@${user.username} · ${user.isAdmin ? l10n.admin : l10n.user}',
+                            style: TextStyle(
+                              color: cs.onSurfaceVariant,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
 
           const SizedBox(height: 24),
 
           // ─── 服务器 ───
           SlideAndFade(
             delay: const Duration(milliseconds: 200),
-            child: _SectionHeader(title: l10n.serverInfo),
-          ),
-          const SizedBox(height: 8),
-          SlideAndFade(
-            delay: const Duration(milliseconds: 250),
             child: _SettingsGroup(
               children: [
                 _SettingsTile(
                   icon: Icons.dns_outlined,
                   iconColor: cs.primary,
-                  title: l10n.serverAddress,
-                  subtitle: authState.serverUrl,
-                  onTap: () => _showServerInfo(context, ref),
+                  leading: ServerLogo(branding: branding, size: 34),
+                  title: branding.name,
+                  subtitle: routes.activeUrl.isEmpty
+                      ? serverSubtitle
+                      : '${routes.activeUrl} · $serverSubtitle',
+                  onTap: () => context.push('/settings/server'),
                 ),
-                _SettingsTile(
-                  icon: Icons.history_rounded,
-                  iconColor: cs.secondary,
-                  title: '服务器列表',
-                  subtitle: '切换到之前登录过的服务器',
-                  onTap: () => _showServerHistory(context, ref),
-                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 24),
+
+          // ─── 通用 ───
+          SlideAndFade(
+            delay: const Duration(milliseconds: 250),
+            child: _SectionHeader(title: l10n.general),
+          ),
+          const SizedBox(height: 8),
+          SlideAndFade(
+            delay: const Duration(milliseconds: 275),
+            child: const _SettingsGroup(
+              children: [
+                _LanguageTile(),
               ],
             ),
           ),
@@ -150,18 +181,25 @@ class SettingsScreen extends ConsumerWidget {
             child: _SettingsGroup(
               children: [
                 _SettingsTile(
-                  icon: Icons.favorite_rounded,
-                  iconColor: const Color(0xFFFF6B6B),
-                  title: l10n.favorites,
-                  subtitle: '查看和管理收藏的书籍',
-                  onTap: () => context.push('/favorites'),
+                  icon: Icons.collections_bookmark_outlined,
+                  iconColor: cs.primary,
+                  title: '我的书架',
+                  subtitle: '收藏、历史与离线缓存',
+                  onTap: () => context.push('/records'),
                 ),
                 _SettingsTile(
-                  icon: Icons.collections_bookmark_rounded,
-                  iconColor: cs.tertiary,
-                  title: '合集管理',
-                  subtitle: '管理系列分组与合集',
-                  onTap: () => context.push('/collections'),
+                  icon: Icons.insights_outlined,
+                  iconColor: cs.primary,
+                  title: '阅读统计',
+                  subtitle: '阅读时长与阅读完成度',
+                  onTap: () => context.push('/stats'),
+                ),
+                _SettingsTile(
+                  icon: Icons.chrome_reader_mode_rounded,
+                  iconColor: Colors.blue,
+                  title: '漫画库默认阅读设置',
+                  subtitle: '分别设置每个漫画库的默认阅读模式',
+                  onTap: () => context.push('/library-reader-defaults'),
                 ),
                 const _OfflineCacheTile(),
                 if (isAdmin)
@@ -186,7 +224,7 @@ class SettingsScreen extends ConsumerWidget {
                 _ScanLibraryTile(ref: ref),
                 _SettingsTile(
                   icon: Icons.auto_fix_high_rounded,
-                  iconColor: Colors.purple,
+                  iconColor: const Color(0xFFC2882F),
                   title: l10n.batchScrapeMetadata,
                   subtitle: l10n.batchScrapeDesc,
                   onTap: () {
@@ -205,9 +243,9 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 _SettingsTile(
                   icon: Icons.auto_awesome_rounded,
-                  iconColor: Colors.deepPurple,
+                  iconColor: const Color(0xFFC2882F),
                   title: '扫描规则',
-                  subtitle: 'AI 智能识别 + 虚拟归类',
+                  subtitle: 'Work 级 AI 识别 + 目录整理',
                   onTap: () => context.push('/scan-rules'),
                 ),
                 _SettingsTile(
@@ -219,7 +257,7 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 _SettingsTile(
                   icon: Icons.settings_applications_rounded,
-                  iconColor: Colors.indigo,
+                  iconColor: const Color(0xFF2E7D6E),
                   title: '站点设置',
                   subtitle: '电子书类型识别策略等',
                   onTap: () => context.push('/site-settings'),
@@ -235,17 +273,22 @@ class SettingsScreen extends ConsumerWidget {
           const SizedBox(height: 8),
           _SettingsGroup(
             children: [
-              _SettingsTile(
-                icon: Icons.info_outline_rounded,
-                iconColor: cs.onSurfaceVariant,
-                title: l10n.version,
-                subtitle: '1.0.0',
-                showArrow: false,
+              FutureBuilder<PackageInfo>(
+                future: _packageInfo,
+                builder: (_, snapshot) => _SettingsTile(
+                  icon: Icons.info_outline_rounded,
+                  iconColor: cs.onSurfaceVariant,
+                  title: l10n.version,
+                  subtitle: snapshot.hasData
+                      ? '${snapshot.data!.version} (${snapshot.data!.buildNumber})'
+                      : '正在读取',
+                  showArrow: false,
+                ),
               ),
               _SettingsTile(
                 icon: Icons.auto_stories_rounded,
                 iconColor: cs.primary,
-                title: 'NowenReader',
+                title: '折角',
                 subtitle: '漫画/小说阅读器',
                 showArrow: false,
               ),
@@ -289,57 +332,12 @@ class SettingsScreen extends ConsumerWidget {
                   }
                 },
               ),
-              _SettingsTile(
-                icon: Icons.swap_horiz_rounded,
-                iconColor: cs.onSurfaceVariant,
-                title: l10n.switchServer,
-                onTap: () async {
-                  await ref.read(authProvider.notifier).logout();
-                  await saveServerUrl('');
-                  ref.invalidate(serverUrlProvider);
-                  if (context.mounted) context.go('/server');
-                },
-              ),
             ],
           ),
 
           const SizedBox(height: 40),
         ],
       ),
-    );
-  }
-
-  void _showServerInfo(BuildContext context, WidgetRef ref) {
-    final l10n = AppLocalizations.of(context);
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        final serverUrl = ref.read(authProvider).serverUrl;
-        return AlertDialog(
-          title: Text(l10n.serverInfo),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('${l10n.serverAddress}: $serverUrl'),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(l10n.close),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  void _showServerHistory(BuildContext context, WidgetRef ref) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => _ServerHistorySheet(parentRef: ref),
     );
   }
 }
@@ -356,10 +354,9 @@ class _SectionHeader extends StatelessWidget {
       child: Text(
         title,
         style: TextStyle(
-          fontSize: 13,
+          fontSize: 11,
           fontWeight: FontWeight.w600,
-          color: Theme.of(context).colorScheme.onSurfaceVariant.withOpacity(0.6),
-          letterSpacing: 0.3,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
       ),
     );
@@ -379,19 +376,7 @@ class _SettingsGroup extends StatelessWidget {
         borderRadius: BorderRadius.circular(16),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        children: [
-          for (int i = 0; i < children.length; i++) ...[
-            children[i],
-            if (i < children.length - 1)
-              Divider(
-                height: 0.5,
-                indent: 56,
-                color: Theme.of(context).dividerTheme.color?.withOpacity(0.3),
-              ),
-          ],
-        ],
-      ),
+      child: Column(children: children),
     );
   }
 }
@@ -405,6 +390,7 @@ class _SettingsTile extends StatelessWidget {
   final Color? titleColor;
   final VoidCallback? onTap;
   final bool showArrow;
+  final Widget? leading;
 
   const _SettingsTile({
     required this.icon,
@@ -414,30 +400,39 @@ class _SettingsTile extends StatelessWidget {
     this.titleColor,
     this.onTap,
     this.showArrow = true,
+    this.leading,
   });
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    // Per-row hues stay as a hint of category, but at a much lower chroma so
+    // the list reads as one family instead of a row of coloured stickers.
+    final hue = HSLColor.fromColor(iconColor);
+    final tint = hue
+        .withSaturation(hue.saturation.clamp(0.0, 0.38))
+        .withLightness(hue.lightness.clamp(0.32, 0.58))
+        .toColor();
 
     return Material(
       color: Colors.transparent,
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
           child: Row(
             children: [
               // 图标
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: iconColor.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Icon(icon, size: 18, color: iconColor),
-              ),
+              leading ??
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: tint.withValues(alpha: 0.09),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Icon(icon, size: 17, color: tint),
+                  ),
               const SizedBox(width: 14),
               // 文字
               Expanded(
@@ -446,8 +441,10 @@ class _SettingsTile extends StatelessWidget {
                   children: [
                     Text(
                       title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 15,
+                        fontSize: 14,
                         fontWeight: FontWeight.w500,
                         color: titleColor ?? cs.onSurface,
                       ),
@@ -457,8 +454,8 @@ class _SettingsTile extends StatelessWidget {
                       Text(
                         subtitle!,
                         style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant.withOpacity(0.6),
+                          fontSize: 11,
+                          color: cs.onSurfaceVariant,
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -471,8 +468,8 @@ class _SettingsTile extends StatelessWidget {
               if (showArrow && onTap != null)
                 Icon(
                   Icons.chevron_right_rounded,
-                  size: 20,
-                  color: cs.onSurfaceVariant.withOpacity(0.3),
+                  size: 18,
+                  color: cs.onSurfaceVariant,
                 ),
             ],
           ),
@@ -597,7 +594,8 @@ class _ServerHistorySheetState extends ConsumerState<_ServerHistorySheet> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(Icons.dns_outlined,
-                                  size: 40, color: cs.onSurfaceVariant.withOpacity(0.3)),
+                                  size: 40,
+                                  color: cs.onSurfaceVariant.withOpacity(0.3)),
                               const SizedBox(height: 12),
                               Text(
                                 '暂无服务器记录',
@@ -656,9 +654,7 @@ class _ServerRecordTile extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Material(
-        color: isCurrent
-            ? cs.primary.withOpacity(0.06)
-            : Colors.transparent,
+        color: isCurrent ? cs.primary.withOpacity(0.06) : Colors.transparent,
         borderRadius: BorderRadius.circular(12),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
@@ -678,7 +674,9 @@ class _ServerRecordTile extends StatelessWidget {
                   ),
                   child: Icon(
                     isCurrent ? Icons.check_rounded : Icons.dns_outlined,
-                    color: isCurrent ? cs.primary : cs.onSurfaceVariant.withOpacity(0.5),
+                    color: isCurrent
+                        ? cs.primary
+                        : cs.onSurfaceVariant.withOpacity(0.5),
                     size: 18,
                   ),
                 ),
@@ -690,7 +688,8 @@ class _ServerRecordTile extends StatelessWidget {
                       Text(
                         record.url,
                         style: TextStyle(
-                          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w500,
+                          fontWeight:
+                              isCurrent ? FontWeight.w600 : FontWeight.w500,
                           color: isCurrent ? cs.primary : cs.onSurface,
                           fontSize: 14,
                         ),
@@ -699,7 +698,8 @@ class _ServerRecordTile extends StatelessWidget {
                       Text(
                         [
                           if (record.username != null) '@${record.username}',
-                          if (record.nickname != null && record.nickname!.isNotEmpty)
+                          if (record.nickname != null &&
+                              record.nickname!.isNotEmpty)
                             record.nickname!,
                           _formatTime(record.lastUsed),
                         ].join(' · '),
@@ -713,7 +713,8 @@ class _ServerRecordTile extends StatelessWidget {
                 ),
                 if (isCurrent)
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
                       color: cs.primary.withOpacity(0.1),
                       borderRadius: BorderRadius.circular(6),
@@ -781,6 +782,119 @@ class _OfflineCacheTile extends ConsumerWidget {
       title: '离线缓存',
       subtitle: subtitle,
       onTap: () => context.push('/cache'),
+    );
+  }
+}
+
+/// 界面语言入口
+class _LanguageTile extends ConsumerWidget {
+  const _LanguageTile();
+
+  static String label(AppLanguage language, AppLocalizations l10n) {
+    switch (language) {
+      case AppLanguage.system:
+        return l10n.languageFollowSystem;
+      case AppLanguage.chinese:
+        return '简体中文';
+      case AppLanguage.english:
+        return 'English';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
+    final current = ref.watch(appLanguageProvider);
+    return _SettingsTile(
+      icon: Icons.translate_rounded,
+      iconColor: const Color(0xFF2E7D6E),
+      title: l10n.language,
+      subtitle: label(current, l10n),
+      onTap: () async {
+        final picked = await showDialog<AppLanguage>(
+          context: context,
+          builder: (_) => _LanguageDialog(current: current),
+        );
+        if (picked != null) {
+          await ref.read(appLanguageProvider.notifier).select(picked);
+        }
+      },
+    );
+  }
+}
+
+class _LanguageDialog extends StatelessWidget {
+  final AppLanguage current;
+
+  const _LanguageDialog({required this.current});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      title: Text(l10n.language),
+      // `AlertDialog` measures its content, so the option rows get a fixed
+      // width instead of an `Expanded` that would be laid out unbounded.
+      content: SizedBox(
+        width: 260,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final option in AppLanguage.values)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Material(
+                  color: option == current
+                      ? colors.primary.withOpacity(0.08)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pop(context, option),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _LanguageTile.label(option, l10n),
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: option == current
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: option == current
+                                    ? colors.primary
+                                    : colors.onSurface,
+                              ),
+                            ),
+                          ),
+                          if (option == current)
+                            Icon(
+                              Icons.check_rounded,
+                              size: 20,
+                              color: colors.primary,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 160),
+          child: TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(l10n.cancel),
+          ),
+        ),
+      ],
     );
   }
 }

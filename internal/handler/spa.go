@@ -179,7 +179,7 @@ func (h *SPAHandler) serveFileOrFallback(c *gin.Context) {
 
 	// Don't serve SPA for API routes — return JSON 404
 	apiPrefix := config.JoinBasePath("/api/")
-	if strings.HasPrefix(requestPath, apiPrefix) || strings.HasPrefix(requestPath, "/api/") {
+	if strings.HasPrefix(requestPath, apiPrefix) || strings.HasPrefix(requestPath, "/api/") || strings.HasPrefix(requestPath, config.JoinBasePath("/upstream/api/")) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 		return
 	}

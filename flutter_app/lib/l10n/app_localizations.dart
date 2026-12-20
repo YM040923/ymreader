@@ -60,7 +60,11 @@ class AppLocalizations {
   // 导航
   // ============================================================
   String get navHome => translate('nav_home');
+  String get navDiscover => translate('nav_discover');
+  String get navRecords => translate('nav_records');
   String get navSearch => translate('nav_search');
+  String get navFavorites => translate('nav_favorites');
+  String get navMine => translate('nav_mine');
   String get navStats => translate('nav_stats');
   String get navSettings => translate('nav_settings');
 
@@ -82,6 +86,10 @@ class AppLocalizations {
   // 设置
   // ============================================================
   String get settings => translate('settings');
+  String get general => translate('general');
+  String get language => translate('language');
+  String get languageDesc => translate('language_desc');
+  String get languageFollowSystem => translate('language_follow_system');
   String get account => translate('account');
   String get admin => translate('admin');
   String get user => translate('user');
@@ -173,7 +181,7 @@ class _AppLocalizationsDelegate
 // ============================================================
 const Map<String, String> _zhStrings = {
   // 通用
-  'app_title': 'NowenReader',
+  'app_title': '折角',
   'cancel': '取消',
   'confirm': '确定',
   'save': '保存',
@@ -192,7 +200,11 @@ const Map<String, String> _zhStrings = {
 
   // 导航
   'nav_home': '首页',
+  'nav_discover': '发现',
+  'nav_records': '书架',
   'nav_search': '搜索',
+  'nav_favorites': '收藏',
+  'nav_mine': '我的',
   'nav_stats': '统计',
   'nav_settings': '设置',
 
@@ -210,6 +222,10 @@ const Map<String, String> _zhStrings = {
 
   // 设置
   'settings': '设置',
+  'general': '通用',
+  'language': '语言',
+  'language_desc': '界面显示语言',
+  'language_follow_system': '跟随系统',
   'account': '账户',
   'admin': '管理员',
   'user': '普通用户',
@@ -275,7 +291,7 @@ const Map<String, String> _zhStrings = {
 // ============================================================
 const Map<String, String> _enStrings = {
   // Common
-  'app_title': 'NowenReader',
+  'app_title': '折角',
   'cancel': 'Cancel',
   'confirm': 'OK',
   'save': 'Save',
@@ -294,6 +310,10 @@ const Map<String, String> _enStrings = {
 
   // Navigation
   'nav_home': 'Home',
+  'nav_discover': 'Discover',
+  'nav_records': 'Shelf',
+  'nav_favorites': 'Saved',
+  'nav_mine': 'Mine',
   'nav_search': 'Search',
   'nav_stats': 'Stats',
   'nav_settings': 'Settings',
@@ -312,6 +332,10 @@ const Map<String, String> _enStrings = {
 
   // Settings
   'settings': 'Settings',
+  'general': 'General',
+  'language': 'Language',
+  'language_desc': 'Interface display language',
+  'language_follow_system': 'Follow system',
   'account': 'Account',
   'admin': 'Admin',
   'user': 'User',
@@ -344,7 +368,8 @@ const Map<String, String> _enStrings = {
   'tag_name': 'Tag Name',
   'enter_new_name': 'Enter new name',
   'merge_tags': 'Merge Tags',
-  'merge_tags_desc': 'Select the target tag to keep (others will be merged into it):',
+  'merge_tags_desc':
+      'Select the target tag to keep (others will be merged into it):',
   'create_category': 'New Category',
   'category_name': 'Category Name',
   'edit_category': 'Edit Category',

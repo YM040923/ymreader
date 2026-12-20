@@ -6,8 +6,11 @@ import { apiPath } from "@/lib/base-path";
  */
 
 import { getState, notify } from "./scraper-core";
-import { loadStats } from "./scraper-batch-actions";
-import type { ActiveTab, MetaFilter, LibrarySortBy, BatchEditNameEntry, CompletedItem } from "./scraper-types";
+import { runScrapeBatch } from "./scraper-batch-actions";
+import { loadLibrary, loadStats, scheduleLibrarySearch } from "./scraper-queries";
+import type { ActiveTab, MetaFilter, LibrarySortBy, BatchEditNameEntry, LibraryItem } from "./scraper-types";
+
+export { loadLibrary };
 
 /* ── Tab 切换 ── */
 export function setActiveTab(tab: ActiveTab) {
@@ -21,33 +24,33 @@ export function setLibrarySearch(search: string) {
   const state = getState();
   state.librarySearch = search;
   state.libraryPage = 1;
-  notify();
+  scheduleLibrarySearch();
 }
 
 export function setLibraryMetaFilter(filter: MetaFilter) {
   const state = getState();
   state.libraryMetaFilter = filter;
   state.libraryPage = 1;
-  notify();
+  void loadLibrary();
 }
 
 export function setLibraryContentType(ct: string) {
   const state = getState();
   state.libraryContentType = ct;
   state.libraryPage = 1;
-  notify();
+  void loadLibrary();
 }
 
 export function setLibraryPage(page: number) {
   getState().libraryPage = page;
-  notify();
+  void loadLibrary();
 }
 
 export function setLibraryPageSize(size: number) {
   const state = getState();
   state.libraryPageSize = size;
   state.libraryPage = 1;
-  notify();
+  void loadLibrary();
 }
 
 export function setLibrarySort(sortBy: LibrarySortBy, sortOrder?: "asc" | "desc") {
@@ -63,7 +66,7 @@ export function setLibrarySort(sortBy: LibrarySortBy, sortOrder?: "asc" | "desc"
     localStorage.setItem("scraper-sortBy", state.librarySortBy);
     localStorage.setItem("scraper-sortOrder", state.librarySortOrder);
   } catch { /* ignore */ }
-  notify();
+  void loadLibrary();
 }
 
 export function setFocusedItem(id: string | null) {
@@ -73,158 +76,87 @@ export function setFocusedItem(id: string | null) {
 
 /* ── 选择 Actions ── */
 
-export function toggleSelectItem(id: string) {
+function updateSelection(items: LibraryItem[], toggle: boolean) {
   const state = getState();
   const next = new Set(state.selectedIds);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
+  const types = new Map(state.selectedTypes);
+  for (const { id, entityType } of items) {
+    if (toggle && next.has(id)) {
+      next.delete(id);
+      types.delete(id);
+    } else {
+      next.add(id);
+      types.set(id, entityType);
+    }
+  }
   state.selectedIds = next;
+  state.selectedTypes = types;
   notify();
 }
 
+export function toggleSelectItem(id: string) {
+  const item = getState().libraryItems.find(row => row.id === id);
+  if (item) updateSelection([item], true);
+}
+
 export function selectAllVisible() {
-  const state = getState();
-  const next = new Set(state.selectedIds);
-  for (const item of state.libraryItems) {
-    next.add(item.id);
-  }
-  state.selectedIds = next;
-  notify();
+  updateSelection(getState().libraryItems, false);
 }
 
 export function deselectAll() {
   getState().selectedIds = new Set();
+  getState().selectedTypes = undefined;
   notify();
-}
-
-/* ── 书库加载 ── */
-
-export async function loadLibrary() {
-  const state = getState();
-  state.libraryLoading = true;
-  notify();
-  try {
-    const params = new URLSearchParams({
-      page: String(state.libraryPage),
-      pageSize: String(state.libraryPageSize),
-      metaFilter: state.libraryMetaFilter,
-    });
-    if (state.librarySearch) params.set("search", state.librarySearch);
-    if (state.libraryContentType) params.set("contentType", state.libraryContentType);
-    if (state.librarySortBy) params.set("sortBy", state.librarySortBy);
-    if (state.librarySortOrder) params.set("sortOrder", state.librarySortOrder);
-
-    const res = await fetch(apiPath(`/api/metadata/library?${params}`));
-    if (res.ok) {
-      const data = await res.json();
-      const s = getState();
-      s.libraryItems = data.items || [];
-      s.libraryTotal = data.total || 0;
-      s.libraryTotalPages = data.totalPages || 1;
-    }
-  } catch {
-    // ignore
-  } finally {
-    getState().libraryLoading = false;
-    notify();
-  }
 }
 
 /* ── 批量选中刮削 ── */
 
-let selectedAbortController: AbortController | null = null;
-
 export async function startBatchSelected() {
   const state = getState();
   if (state.batchRunning || state.selectedIds.size === 0) return;
-
-  state.activeTab = "scrape";
-  state.batchRunning = true;
-  state.currentProgress = null;
-  state.batchDone = null;
-  state.completedItems = [];
-  state.showResults = true;
-  notify();
-
-  const abort = new AbortController();
-  selectedAbortController = abort;
-  const lang = navigator.language.startsWith("zh") ? "zh" : "en";
-
-  try {
-    const res = await fetch(apiPath("/api/metadata/batch-selected"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        comicIds: Array.from(state.selectedIds),
-        lang,
-        updateTitle: state.updateTitle,
-        mode: state.batchMode,
-        skipCover: state.skipCover,
-      }),
-      signal: abort.signal,
-    });
-
-    const reader = res.body?.getReader();
-    if (!reader) return;
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n\n");
-      buffer = lines.pop() || "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        try {
-          const data = JSON.parse(line.slice(6));
-          const s = getState();
-          if (data.type === "complete") {
-            s.batchDone = data;
-            notify();
-          } else if (data.type === "progress") {
-            s.currentProgress = data;
-            if (data.status === "success" || data.status === "failed" || data.status === "skipped" || data.status === "warning") {
-              s.completedItems = [
-                ...s.completedItems,
-                { ...data, id: `${data.comicId}-${Date.now()}` },
-              ];
-            }
-            notify();
-          }
-        } catch { /* skip */ }
-      }
-    }
-  } catch (err) {
-    if ((err as Error).name !== "AbortError") {
-      getState().batchDone = { type: "complete", success: 0, failed: 0, total: 0 };
-      notify();
-    }
-  } finally {
-    const s = getState();
-    s.batchRunning = false;
-    selectedAbortController = null;
-    s.selectedIds = new Set();
-    notify();
-    loadStats();
-    loadLibrary();
-  }
+  // 跨页、切换漫画/小说后，仍然向服务端传递选中时的实体类型。
+  const selectedItems = Array.from(state.selectedIds, id => ({
+    id,
+    entityType: state.selectedTypes?.get(id) ?? state.libraryItems.find(row => row.id === id)?.entityType,
+  }));
+  await runScrapeBatch(signal => fetch(apiPath("/api/metadata/batch-selected"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      targets: selectedItems.map((item) => ({
+        id: item.id,
+        entityType: item.entityType,
+      })),
+      comicIds: selectedItems.map((item) => item.id).filter((_, i) => selectedItems[i].entityType === "comic"),
+      lang: navigator.language.startsWith("zh") ? "zh" : "en",
+      updateTitle: state.updateTitle,
+      mode: state.batchMode,
+      skipCover: state.skipCover,
+    }),
+    signal,
+  }), { selection: state.selectedIds });
 }
 
 export async function clearSelectedMetadata() {
   const state = getState();
   if (state.selectedIds.size === 0) return;
+  const selectedItems = state.libraryItems.filter((item) =>
+    state.selectedIds.has(item.id),
+  );
+  if (selectedItems.length === 0) return;
   try {
     const res = await fetch(apiPath("/api/metadata/clear"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ comicIds: Array.from(state.selectedIds) }),
+      body: JSON.stringify({
+        targets: selectedItems.map((item) => ({
+          id: item.id,
+          entityType: item.entityType,
+        })),
+      }),
     });
     if (res.ok) {
-      getState().selectedIds = new Set();
-      notify();
+      deselectAll();
       loadLibrary();
       loadStats();
     }

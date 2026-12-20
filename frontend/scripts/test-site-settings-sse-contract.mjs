@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+const read = path => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
+const panel = read('components/SiteSettingsPanel.tsx');
+const batch = read('lib/stores/scraper-batch-actions.ts');
+assert.doesNotMatch(panel, /\/api\/metadata\/batch\b/);
+assert.match(panel, /consumeBatchSSE\(res, "done", setTranslateProgress\)/);
+assert.match(panel, /success:\s*result\.translated\s*\?\?\s*0/);
+assert.match(panel, /translateProgress\.current/);
+assert.match(panel, /translateError && <p role="alert"/);
+assert.match(batch, /data\?\.type === "complete"/);
+assert.match(batch, /throw new Error\("进度连接已中断/);
+assert.match(batch, /state\.currentProgress = progress/);
+assert.match(read('app/scraper/page.tsx'), /batchIssue\.kind === "error" \? "alert"/);
+
+const start = panel.indexOf('async function consumeBatchSSE(');
+const end = panel.indexOf('function BatchTranslation(', start);
+assert.ok(start > 0 && end > start);
+const js = ts.transpileModule(panel.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+const consume = new Function(`${js}\nreturn consumeBatchSSE;`)();
+const stream = (...frames) => new Response(frames.map(x => `data: ${JSON.stringify(x)}\n\n`).join(''));
+const progress = [];
+const result = await consume(stream({type:'start'}, {type:'progress',current:1}, {type:'done',translated:1}), 'done', e => progress.push(e.current));
+assert.deepEqual(progress, [1]);
+assert.equal(result.translated, 1);
+await assert.rejects(consume(stream({type:'start'}), 'done'), /中断/);
+await assert.rejects(consume(stream({type:'complete'}), 'done'), /格式错误/);
+await assert.rejects(consume(new Response('data: {\n\n'), 'done'), /无法解析/);
+await assert.rejects(consume(new Response('', {status:503}), 'done'), /503/);
+console.log('Translation and scraper batch contracts passed.');

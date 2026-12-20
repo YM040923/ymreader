@@ -4,9 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import 'app/app.dart';
 import 'data/api/api_client.dart';
+import 'data/providers/locale_provider.dart';
 import 'data/services/cache_service.dart';
 
 void main() async {
@@ -37,6 +39,9 @@ void main() async {
       // 初始化离线缓存服务
       await cacheService.init();
 
+      // 恢复界面语言，避免首帧按系统语言渲染后再切换
+      final language = await loadStoredAppLanguage();
+
       // 适配安卓15 edge-to-edge
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
@@ -45,7 +50,20 @@ void main() async {
         systemNavigationBarDividerColor: Colors.transparent,
       ));
 
-      runApp(const ProviderScope(child: NowenReaderApp()));
+      // 预加载液态玻璃着色器，首帧即可用
+      await LiquidGlassWidgets.initialize();
+
+      runApp(LiquidGlassWidgets.wrap(
+        brightnessResolver: Theme.maybeBrightnessOf,
+        adaptiveQuality: true,
+        child: ProviderScope(
+          overrides: [
+            appLanguageProvider
+                .overrideWith((ref) => AppLanguageNotifier(language)),
+          ],
+          child: const NowenReaderApp(),
+        ),
+      ));
     },
     (Object error, StackTrace stack) {
       _reportError(error, stack);

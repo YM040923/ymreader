@@ -1,0 +1,27 @@
+import assert from "node:assert/strict";
+import { reflowWebtoon, webtoonOffsets, webtoonPageAt } from "../src/lib/reader/webtoonLayout.ts";
+
+const urls = Array.from({ length: 300 }, (_, page) => `p${page}`);
+const ratios = new Map([["p150", 8], ["p151", 0.75]]);
+const old = webtoonOffsets(urls, ratios, 400, true);
+assert.equal(webtoonPageAt(old, -25), 0);
+assert.equal(webtoonPageAt(old, old[150] - 1), 149);
+assert.equal(webtoonPageAt(old, old[150]), 150);
+assert.equal(webtoonPageAt(old, old[300] + 50), 299);
+assert.equal(old[151] - old[150], 3200);
+assert.equal(old[152] - old[151], 300);
+const scroll = old[150] + 1600 - 200;
+ratios.set("p148", 7);
+ratios.set("p149", 0.5);
+const measured = webtoonOffsets(urls, ratios, 400, true);
+const compensated = reflowWebtoon(old, measured, scroll, 600, 600);
+assert.equal(compensated, measured[150] + 1600 - 200);
+const landscape = webtoonOffsets(urls, ratios, 720, true);
+const rotated = reflowWebtoon(measured, landscape, compensated, 600, 360);
+assert.equal(rotated, landscape[150] + 2880 - 120);
+assert.equal(reflowWebtoon(landscape, measured, rotated, 360, 600), compensated);
+assert.equal(reflowWebtoon(old, measured, 0, 300, 600), 0);
+assert.equal(reflowWebtoon(old, [...old, old[300] + 500], scroll, 600, 600), scroll);
+assert.deepEqual(webtoonOffsets(["new"], ratios, 720, true), [0, 1200]);
+assert.deepEqual(webtoonOffsets(["sample"], ratios, 400, false), [0, 600]);
+console.log("webtoon layout tests passed");

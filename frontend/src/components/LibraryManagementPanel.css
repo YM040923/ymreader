@@ -1,0 +1,184 @@
+.ym-lib {
+  --lib-display: "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --lib-green: light-dark(#087059, #74ddba);
+  --lib-purple: light-dark(#7346a7, #d1abff);
+  --lib-gold: light-dark(#90520c, #ffc775);
+  --lib-shadow: 0 5px 22px rgb(17 29 39 / 6%), 0 1px 3px rgb(17 29 39 / 5%);
+  container: library / inline-size;
+  min-width: 0;
+  color: var(--theme-foreground);
+  font: 500 1rem/1.55 var(--lib-display);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ym-lib :where(button, input, select, label, p, h2, h3, small, div, fieldset):where(:not(.fixed *)) { min-width: 0; }
+.ym-lib :where(h2, h3):where(:not(.fixed *)) { font: 700 1.22rem/1.35 var(--lib-display); color: var(--theme-foreground); }
+.ym-lib .ym-lib-masthead h2 { font-size: clamp(1.6rem, 3cqi, 2rem); }
+.ym-lib :where(p, small):where(:not(.fixed *)) { color: var(--theme-muted); }
+.ym-lib small { font-size: .94rem; }
+.ym-lib :where(svg.lucide):where(:not(.fixed *)) { width: 1.15rem; height: 1.15rem; flex: none; display: inline-block; vertical-align: -.18em; }
+.ym-lib :where(button):where(:not(.fixed *)) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .43rem;
+  min-height: 2.75rem;
+  padding: .45rem .88rem;
+  border-radius: .78rem;
+  color: var(--theme-foreground);
+  font: 600 .97rem/1.4 var(--lib-display);
+  cursor: pointer;
+  transition: color .16s, background .16s;
+}
+.ym-lib :where(button:not(:disabled):hover):where(:not(.fixed *)) { background: var(--theme-card-hover); color: var(--color-accent); }
+.ym-lib :where(button:disabled):where(:not(.fixed *)) { opacity: .56; cursor: not-allowed; }
+.ym-lib :where(button, input, select, summary):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.ym-lib .ym-lib-action { color: var(--ym-on-action); background: var(--ym-action); }
+.ym-lib .ym-lib-action:not(:disabled):hover { color: var(--ym-on-action); background: var(--ym-action-hover); }
+.ym-lib .ym-lib-link, .ym-lib [role="alert"], .ym-lib-warning > p { color: var(--color-danger); }
+.ym-lib :where(input:not([type="checkbox"]), select):where(:not(.fixed *)) {
+  width: 100%; min-height: 2.8rem; padding: .5rem .85rem;
+  border: 1px solid var(--theme-border); border-radius: .8rem;
+  background-color: var(--theme-card); color: var(--theme-foreground); font: inherit;
+}
+.ym-lib input[type="checkbox"] { width: 1.15rem; height: 1.15rem; accent-color: var(--ym-action); }
+.ym-lib select option { background: var(--theme-surface); }
+.ym-lib-masthead, .ym-lib-drive, .ym-lib-index, .ym-lib-editor > header, .ym-lib-sheet > header,
+.ym-lib-tools, .ym-lib-line, .ym-lib-summary, .ym-lib-tags, .ym-lib-notice, .ym-lib-trail, .ym-lib-drive h3,
+.ym-lib-status, .ym-lib-tally, .ym-lib-drive > div:first-child {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .55rem;
+}
+.ym-lib-masthead, .ym-lib-index, .ym-lib-drive, .ym-lib-editor > header, .ym-lib-sheet > header, .ym-lib-status { justify-content: space-between; gap: .85rem; }
+.ym-lib-masthead { padding-block: .15rem 1.25rem; }
+.ym-lib-summary { margin-top: .65rem; gap: .4rem 1.15rem; font-weight: 600; color: var(--theme-muted); }
+.ym-lib-summary span, .ym-lib-tally span, .ym-lib-tags span, .ym-lib-counts dt { display: inline-flex; gap: .4rem; align-items: center; }
+.ym-lib-summary span:nth-child(1) svg, .ym-lib-drive h3 svg { color: var(--color-accent); }
+.ym-lib-summary span:nth-child(2) svg { color: var(--lib-purple); }
+.ym-lib-summary span:nth-child(3) svg { color: var(--lib-green); }
+.ym-lib-summary span:nth-child(4) { color: var(--lib-gold); }
+.ym-lib-drive { padding: 1rem 1.25rem; border-radius: 1.25rem; background: color-mix(in srgb, var(--color-accent) 7%, var(--theme-card)); }
+.ym-lib-drive > div:first-child { flex: 1 1 16rem; gap: .5rem 1rem; }
+.ym-lib-drive h3 svg { width: 1.6rem; height: 1.6rem; }
+.ym-lib-drive p { font-weight: 600; }
+.ym-lib-stamp, .ym-lib-tags span { color: var(--color-accent); background: color-mix(in srgb, currentColor 10%, transparent); }
+.ym-lib-stamp { padding: .2rem .62rem; border-radius: .6rem; font: 650 .91rem/1.45 var(--lib-display); }
+.ym-lib-tags { gap: .375rem; }
+.ym-lib-tags span { gap: .25rem; padding: .125rem .5rem; border-radius: .4rem; font: 500 .8125rem/1.45 var(--lib-display); }
+.ym-lib-tags span:nth-child(2) { color: var(--lib-green); }
+.ym-lib-tags .ym-lib-stamp { color: var(--color-danger); }
+.ym-lib-tags span svg { width: 1em; height: 1em; }
+.ym-lib-notice, .ym-lib-warning, .ym-lib-editor {
+  margin-block: 1rem; padding: clamp(1rem, 2.3cqi, 1.45rem); border-radius: 1rem;
+  background: var(--theme-card); box-shadow: var(--lib-shadow);
+}
+.ym-lib-editor, .ym-lib-warning, .ym-lib-sheet, .ym-lib-editor fieldset { display: grid; gap: 1rem; }
+.ym-lib-editor fieldset { grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); align-items: start; }
+.ym-lib-editor :where(label), .ym-lib-sheet label, .ym-lib-warning label, .ym-lib-paths { display: grid; gap: .4rem; }
+.ym-lib-editor .ym-lib-tools label { display: inline-flex; align-items: center; min-height: 2.5rem; }
+.ym-lib-editor fieldset > .ym-lib-tools { align-self: center; gap: 1.2rem; }
+.ym-lib-paths { grid-column: 1 / -1; }
+.ym-lib-paths > div { display: flex; gap: .4rem; }
+.ym-lib-paths input { flex: 1; }
+.ym-lib-index { padding-block: 1.5rem 1rem; }
+.ym-lib-index label { position: relative; width: min(21rem, 100%); }
+.ym-lib-index svg { position: absolute; left: .9rem; top: 50%; transform: translateY(-50%); color: var(--theme-muted); pointer-events: none; }
+.ym-lib-index input[type="search"] { padding-inline-start: 2.6rem; }
+.ym-lib-empty { padding-block: 3rem; text-align: center; color: var(--theme-muted); }
+.ym-lib-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 1.25rem; align-items: start; }
+.ym-lib-entry {
+  --lib-control-size: 2.25rem;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: .625rem;
+  container: bookcase / inline-size; padding: clamp(1rem, 2.15cqi, 1.5rem);
+  border-radius: 1rem; box-shadow: var(--lib-shadow); background: var(--theme-card);
+  transition: background .15s, box-shadow .15s;
+}
+.ym-lib-entry:has(> .ym-lib-editor) { grid-column: 1/-1; }
+.ym-lib-entry[data-menu-open="true"] { z-index: 4; }
+.ym-lib-entry[data-dragging=true] { opacity: .68; }
+.ym-lib-entry[data-target=true] { box-shadow: 0 0 0 3px var(--color-accent); background: var(--theme-card-hover); }
+.ym-lib-line { position: relative; flex-wrap: nowrap; align-items: flex-start; gap: .375rem; }
+.ym-lib-line > button, .ym-lib-menu button, .ym-lib-body .ym-lib-tools > button {
+  min-height: var(--lib-control-size); padding: .375rem .625rem; gap: .35rem;
+  border-radius: .55rem; font-size: .875rem; font-weight: 500;
+}
+.ym-lib-line > button { width: var(--lib-control-size); flex: none; padding: 0; color: var(--theme-muted); }
+.ym-lib-line > button.ym-lib-grip { margin-left: -.55rem; touch-action: none; cursor: grab; user-select: none; }
+.ym-lib-line > button.ym-lib-grip:disabled { cursor: default; touch-action: auto; }
+.ym-lib-entry[data-dragging=true] button.ym-lib-grip { cursor: grabbing; }
+.ym-lib-title { flex: 1; display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .75rem; min-height: var(--lib-control-size); }
+.ym-lib-title h3 { font-size: 1.125rem; font-weight: 600; }
+.ym-lib-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.125rem; }
+.ym-lib-body svg, .ym-lib-menu svg { width: 1rem; height: 1rem; }
+.ym-lib-meta { display: grid; gap: .25rem; font-size: .875rem; font-weight: 400; }
+.ym-lib-meta p { display: flex; gap: .5rem; align-items: flex-start; }
+.ym-lib-meta svg { color: var(--color-accent); margin-top: .2em; }
+.ym-lib-scan-time { padding-inline-start: 1.5rem; }
+.ym-lib-counts { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .625rem; }
+.ym-lib-counts > div {
+  display: grid; align-content: center; justify-items: center; gap: .25rem; min-width: 0;
+  border-radius: .75rem; padding: .6875rem .25rem; text-align: center;
+  color: var(--color-accent); background: color-mix(in srgb, currentColor 6%, var(--theme-card));
+}
+.ym-lib-counts > div:nth-child(2) { color: var(--lib-purple); }
+.ym-lib-counts > div:nth-child(3) { color: var(--lib-green); }
+.ym-lib-counts > div:last-child { color: var(--lib-gold); }
+.ym-lib-counts dt { justify-content: center; line-height: 1.4; font-size: .8125rem; font-weight: 500; gap: .25rem; }
+.ym-lib-counts dd { font: 600 1.25rem/1.25 var(--lib-display); }
+.ym-lib-body .ym-lib-tools { gap: .5rem; }
+.ym-lib-body .ym-lib-tools > small { flex-basis: 100%; grid-column: 1 / -1; font-size: .875rem; }
+.ym-lib-body .ym-lib-tools > .ym-lib-action { font-weight: 600; }
+.ym-lib-actions button:not(.ym-lib-action), .ym-lib-sync .ym-lib-tools > button:not(.ym-lib-action) { background: var(--theme-surface); }
+.ym-lib-actions button:not(.ym-lib-action):hover:not(:disabled), .ym-lib-sync .ym-lib-tools > button:not(.ym-lib-action):hover:not(:disabled) { background: var(--theme-card-hover); color: var(--color-accent); }
+.ym-lib-sync { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; font-size: .875rem; font-weight: 400; }
+.ym-lib-sync [role="status"] { font-size: .9375rem; font-weight: 600; }
+.ym-lib-task { padding: .75rem 1rem; background: var(--theme-surface); border-radius: .75rem; }
+.ym-lib-status b { font-size: 1.0625rem; color: var(--color-accent); }
+.ym-lib-sync progress { display: block; width: 100%; height: .62rem; margin-block: .55rem .75rem; border: 0; border-radius: 1rem; appearance: none; background: var(--theme-border); accent-color: var(--color-accent); overflow: hidden; }
+.ym-lib-sync progress::-webkit-progress-bar { background: var(--theme-border); }
+.ym-lib-sync progress::-webkit-progress-value { background: var(--color-accent); border-radius: 1rem; }
+.ym-lib-sync progress::-moz-progress-bar { background: var(--color-accent); border-radius: 1rem; }
+.ym-lib-tally { margin-top: .25rem; font-weight: 500; gap: .375rem 1rem; }
+.ym-lib-tally svg { color: var(--lib-green); }
+.ym-lib-task > :is(ul, [role="alert"]) { margin-top: .5rem; }
+.ym-lib-task ul { display: grid; gap: .25rem; overflow-wrap: anywhere; }
+.ym-lib-menu { position: absolute; top: calc(100% + .25rem); right: 0; z-index: 2; display: grid; width: min(14rem, 100%); padding: .4rem; border-radius: 1rem; background: var(--theme-elevated); box-shadow: var(--shadow-modal); }
+.ym-lib-menu button { justify-content: flex-start; }
+.ym-lib-menu button:last-child { color: var(--color-danger); }
+.ym-lib-dialog {
+  width: min(32rem, calc(100% - 1.5rem)); max-height: calc(100dvh - 2rem);
+  margin: auto; padding: 0; border: 0; border-radius: 1.3rem;
+  background: var(--theme-card); color: var(--theme-foreground); overflow-y: auto; overscroll-behavior: contain;
+}
+.ym-lib-dialog::backdrop { background: rgb(0 0 0 / .52); }
+.ym-lib-sheet { padding: clamp(1rem, 4vw, 1.5rem); background: var(--theme-card); grid-template-columns: minmax(0, 1fr); }
+.ym-lib-auth { width: min(23rem, calc(100% - 1.5rem)); text-align: center; }
+.ym-lib-auth .ym-lib-sheet > svg { display: block; justify-self: center; max-width: 100%; height: auto; }
+.ym-lib-trail { gap: .1rem; }
+.ym-lib-trail button { padding: .25rem; max-width: 100%; text-align: start; }
+.ym-lib-trail button[aria-current] { opacity: 1; color: var(--color-accent); cursor: default; }
+.ym-lib-folders { max-height: min(17rem, 32dvh); overflow-y: auto; overscroll-behavior: contain; padding: .25rem; border-radius: .8rem; background: var(--theme-surface); }
+.ym-lib-folders > button { width: 100%; text-align: start; gap: .7rem; min-height: 2.75rem; }
+.ym-lib-folders button span { flex: 1; }
+.ym-lib-folders p { padding: 1rem; text-align: center; }
+@media (pointer: coarse) {
+  .ym-lib-entry { --lib-control-size: 2.75rem; }
+}
+@container bookcase (max-width: 26rem) {
+  .ym-lib-line, .ym-lib-body { --lib-control-size: 2.75rem; }
+  .ym-lib-body { gap: 1rem; }
+  .ym-lib-body .ym-lib-tools > button { padding-inline: .5rem; }
+  .ym-lib-sync .ym-lib-tools:has(> button:nth-of-type(4)) {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container bookcase (max-width: 25rem) {
+  .ym-lib-counts:has(> div:nth-child(4)) { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ym-lib-tools { gap: .4rem; }
+  .ym-lib-tools button { padding-inline: .7rem; }
+}
+@container library (max-width: 34rem) {
+  .ym-lib-drive { padding: 1rem; }
+  .ym-lib-index label { width: 100%; }
+  .ym-lib-summary { font-size: .94rem; gap: .45rem .9rem; }
+  .ym-lib-grid { gap: 1rem; }
+}

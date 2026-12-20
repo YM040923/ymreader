@@ -66,7 +66,6 @@ export function startGuide() {
   state.focusedItemId = null;
   state.batchEditMode = false;
   state.helpPanelOpen = false;
-  state.collectionPanelOpen = false;
   notify();
 }
 
@@ -159,7 +158,6 @@ export function checkAutoStartGuide() {
     state.focusedItemId = null;
     state.batchEditMode = false;
     state.helpPanelOpen = false;
-    state.collectionPanelOpen = false;
     notify();
   }
 }

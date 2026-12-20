@@ -1,723 +1,317 @@
 "use client";
 
-/**
- * RealisticBookView — Production-ready realistic page-flip reader view.
- *
- * Rendering approach: Stable single-pass page fold using offscreen canvas.
- * The fold region is rendered to a separate offscreen buffer first, then
- * composited onto the main canvas. This avoids the read-after-write bug
- * where drawing from the same canvas being written to causes texture
- * corruption (vertical stripes, misalignment).
- *
- * Visual effects:
- * - Page fold with perspective skew
- * - Fold shadow (darkening under the fold)
- * - Fold highlight (light edge on the fold)
- * - Back page visible through the fold
- * - Spine shadow at the fold line
- * - Drop shadow behind the turning page
- * - Eased animation for natural feel
- */
-
-import { useCallback, useEffect, useRef, useState } from "react";
-
-const FLIP_THRESHOLD = 0.32;
-const FINISH_DURATION = 320;
-const CANCEL_DURATION = 260;
-const MAX_DPR = 2;
-
-type FlipState =
-  | "idle"
-  | "dragging-next"
-  | "dragging-prev"
-  | "animating-complete"
-  | "animating-cancel";
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useImagePreloader } from "@/hooks/useImagePreloader";
+import type { FitMode } from "@/types/reader";
+import { BookFlip, BookTextures, layoutLeaves, spreadPages, type BookLayout, type Fold } from "./realisticFlip";
 
 export interface RealisticBookViewProps {
   pages: string[];
   currentPage: number;
   totalPages: number;
-  direction: "ltr" | "rtl";
+  mode?: BookLayout["mode"];
+  coverAlone?: boolean;
+  direction: BookLayout["direction"];
   readerTheme: string;
-  fitMode?: string;
+  fitMode?: FitMode;
   containerWidth?: string;
+  imageFilter?: string;
+  preloadCount?: number;
+  comicId?: string;
+  physicalPage?: number;
+  physicalTotal?: number;
   onPageChange: (page: number) => void;
+  onBoundaryReached?: (direction: "next" | "prev") => void;
   onTapCenter?: () => void;
   disabled?: boolean;
 }
 
-// ── Math helpers ──
+type Leaf = {
+  page: number;
+  image?: HTMLImageElement;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
 
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
-}
+type Context = CanvasRenderingContext2D;
 
-function easeOutCubic(t: number) {
-  return 1 - Math.pow(1 - t, 3);
-}
-
-function easeInOutCubic(t: number) {
-  return t < 0.5
-    ? 4 * t * t * t
-    : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
-
-// ── Canvas drawing primitives ──
-
-function drawSpineShadow(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  const grad = ctx.createLinearGradient(w * 0.46, 0, w * 0.56, 0);
-  grad.addColorStop(0, "rgba(0,0,0,0.18)");
-  grad.addColorStop(0.6, "rgba(0,0,0,0.06)");
-  grad.addColorStop(1, "rgba(0,0,0,0.00)");
-  ctx.fillStyle = grad;
-  ctx.fillRect(w * 0.46, 0, w * 0.12, h);
-}
-
-function drawPageTexture(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement | null,
-  w: number,
-  h: number,
-  fallbackIndex: number,
-) {
-  if (img && img.complete && img.naturalWidth > 0) {
-    ctx.drawImage(img, 0, 0, w, h);
+function drawLeaf(ctx: Context, { page, image, x, y, w, h }: Leaf) {
+  if (image?.complete && image.naturalWidth && image.naturalHeight) {
+    ctx.drawImage(image, x, y, w, h);
   } else {
-    // Dark placeholder matching reader background
-    ctx.fillStyle = "#07070a";
-    ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = "rgba(255,255,255,0.08)";
-    ctx.font = `bold ${Math.round(Math.min(w, h) * 0.06)}px system-ui, sans-serif`;
+    ctx.fillStyle = "#17171b";
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = "#999";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(`${fallbackIndex + 1}`, w / 2, h / 2);
+    ctx.font = `${Math.max(14, Math.min(w, h) * 0.05)}px system-ui`;
+    ctx.fillText(String(page + 1), x + w / 2, y + h / 2);
   }
 }
 
-/**
- * Draw a page fold effect using an offscreen canvas buffer.
- *
- * This renders the fold region to a separate canvas first, then composites
- * it onto the main canvas with proper clipping. No read-after-write.
- */
-function drawPageFold(
-  ctx: CanvasRenderingContext2D,
-  offscreen: HTMLCanvasElement,
-  img: HTMLImageElement | null,
-  fallbackIdx: number,
-  w: number,
-  h: number,
-  /** foldX: the x-coordinate of the fold line */
-  foldX: number,
-  /** progress: 0-1 how far the fold has progressed */
-  progress: number,
-  /** directionIsNext: true if turning forward (fold from right) */
-  directionIsNext: boolean,
-) {
-  // The fold region width
-  const foldWidth = directionIsNext
-    ? Math.max(0, w - foldX)
-    : Math.max(0, foldX);
+function drawSpread(ctx: Context, leaves: Leaf[]) {
+  for (const leaf of leaves) drawLeaf(ctx, leaf);
+  if (leaves.length !== 2) return;
+  const spine = leaves[1].x;
+  const h = Math.min(leaves[0].h, leaves[1].h);
+  const r = Math.min(leaves[0].w, leaves[1].w) * 0.04;
+  const shade = ctx.createLinearGradient(spine - r, 0, spine + r, 0);
+  shade.addColorStop(0, "rgba(0,0,0,0)");
+  shade.addColorStop(0.5, "rgba(0,0,0,0.20)");
+  shade.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = shade;
+  ctx.fillRect(spine - r, (ctx.canvas.height - h) / 2, 2 * r, h);
+}
 
-  if (foldWidth < 1) return;
+/** Clip in crease coordinates, but paint the flat pages in canvas coordinates.
+ * A spread turns one leaf about the spine: its verso is the incoming inner
+ * page. For a single sheet we see the print through its reflected paper back.
+ * All textures come from the original images, never from the output canvas. */
+function drawFold(ctx: Context, source: Leaf[], target: Leaf[], fold: Fold) {
+  const { progress: p, fromRight, tilt } = fold;
+  if (p <= 0) return drawSpread(ctx, source);
+  if (p >= 1) return drawSpread(ctx, target);
+  const { width, height } = ctx.canvas;
+  const sign = fromRight ? 1 : -1;
+  const double = source.length === 2 && target.length === 2;
+  const front = source[fromRight ? source.length - 1 : 0];
+  const back = target[fromRight ? 0 : target.length - 1];
+  const center = width / 2;
+  const radius = Math.max(center - source[0].x, center - target[0].x,
+    source[source.length - 1].x + source[source.length - 1].w - center,
+    target[target.length - 1].x + target[target.length - 1].w - center);
+  const crease = center + sign * (double ? front.w * (1 - p) : radius * (1 - 2 * p));
+  const lift = Math.sin(Math.PI * p);
+  const angle = sign * (0.035 + 0.14 * tilt) * lift;
+  const reach = width + height;
+  const sheetHeight = double ? front.h + (back.h - front.h) * p : Math.max(...source.map(l => l.h));
+  const sheetWidth = double ? p * back.w : 2 * radius * p;
+  const edge = -sign * sheetWidth;
 
-  // 1) Render the page texture to the offscreen buffer
-  offscreen.width = Math.ceil(foldWidth);
-  offscreen.height = Math.ceil(h);
-  const offCtx = offscreen.getContext("2d");
-  if (!offCtx) return;
-
-  offCtx.clearRect(0, 0, foldWidth, h);
-
-  // Draw the relevant portion of the source image onto the offscreen canvas.
-  // For "next" direction: we want the right portion of the current page
-  // (which is the part that will fold over). The image source is the current page.
-  // For "prev" direction: we want the left portion of the previous page.
-  if (img && img.complete && img.naturalWidth > 0) {
-    // Map the fold region from the full image
-    if (directionIsNext) {
-      // Source region: from foldX to w in the full canvas
-      const sx = (foldX / w) * img.naturalWidth;
-      const sw = ((w - foldX) / w) * img.naturalWidth;
-      offCtx.drawImage(img, sx, 0, sw, img.naturalHeight, 0, 0, foldWidth, h);
-    } else {
-      // Source region: from 0 to foldX in the full canvas
-      const sw = (foldX / w) * img.naturalWidth;
-      offCtx.drawImage(img, 0, 0, sw, img.naturalHeight, 0, 0, foldWidth, h);
-    }
-  } else {
-    offCtx.fillStyle = "#07070a";
-    offCtx.fillRect(0, 0, foldWidth, h);
-    offCtx.fillStyle = "rgba(255,255,255,0.08)";
-    offCtx.font = `bold ${Math.round(Math.min(foldWidth, h) * 0.06)}px system-ui, sans-serif`;
-    offCtx.textAlign = "center";
-    offCtx.textBaseline = "middle";
-    offCtx.fillText(`${fallbackIdx + 1}`, foldWidth / 2, h / 2);
+  function flatSide(leaves: Leaf[], side: number) {
+    ctx.save();
+    ctx.translate(crease, height / 2);
+    ctx.rotate(angle);
+    ctx.beginPath();
+    ctx.rect(0, -reach, side * reach, reach * 2);
+    ctx.clip();
+    ctx.rotate(-angle);
+    ctx.translate(-crease, -height / 2);
+    // Hide any unmatched margins when the two spreads differ in aspect ratio.
+    if (double && leaves === source) ctx.globalAlpha = Math.min(1, (1 - p) * 6);
+    drawSpread(ctx, leaves);
+    ctx.restore();
   }
+  flatSide(target, sign);
+  flatSide(source, -sign);
 
-  // 2) Composite the offscreen buffer onto the main canvas with fold clip
   ctx.save();
+  if (!double) {
+    // Once the free edge leaves the book, do not paint a reflected sheet
+    // across the surrounding letterbox (especially on ultrawide screens).
+    ctx.beginPath();
+    ctx.rect(center - radius, 0, radius * 2, height);
+    ctx.clip();
+  }
+  ctx.translate(crease, height / 2);
+  ctx.rotate(angle);
+  const shadowWidth = Math.min(radius * 0.12, sheetWidth);
+  const shadow = ctx.createLinearGradient(edge, 0, edge - sign * shadowWidth, 0);
+  shadow.addColorStop(0, `rgba(0,0,0,${0.42 * lift})`);
+  shadow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = shadow;
+  ctx.fillRect(edge, -sheetHeight / 2, -sign * shadowWidth, sheetHeight);
+
   ctx.beginPath();
-  if (directionIsNext) {
-    // Clip to left of foldX (the fold region for forward flip)
-    ctx.rect(0, 0, foldX, h);
-  } else {
-    // Clip to right of foldX (the fold region for backward flip)
-    ctx.rect(foldX, 0, w - foldX, h);
-  }
+  ctx.rect(0, -sheetHeight / 2, edge, sheetHeight);
   ctx.clip();
-
-  // Apply perspective-like skew for the fold
-  const curlAmplitude = Math.sin(progress * Math.PI) * w * 0.03;
-  const skewFactor = progress * 0.08;
-
+  ctx.fillStyle = "#f5f2eb";
+  ctx.fillRect(0, -sheetHeight / 2, edge, sheetHeight);
   ctx.save();
-  if (directionIsNext) {
-    // Draw the fold region mirrored horizontally, positioned at foldX
-    ctx.translate(foldX, 0);
-    ctx.scale(-1, 1);
-    // Apply a subtle vertical wave to simulate paper curl
-    ctx.transform(1, skewFactor, 0, 1, 0, curlAmplitude);
-    ctx.drawImage(offscreen, 0, 0, foldWidth, h, 0, 0, foldWidth, h);
+  if (double) {
+    // Lay the verso down in reading orientation, with its free edge leading.
+    ctx.translate(sign * (1 - p) * back.w - center, -height / 2);
+    drawLeaf(ctx, back);
   } else {
-    // Draw the fold region at its natural position
-    ctx.translate(foldX, 0);
     ctx.scale(-1, 1);
-    ctx.transform(1, -skewFactor, 0, 1, 0, -curlAmplitude);
-    ctx.drawImage(offscreen, 0, 0, foldWidth, h, -foldWidth, 0, foldWidth, h);
+    ctx.rotate(-angle);
+    ctx.translate(-crease, -height / 2);
+    ctx.globalAlpha = 0.28;
+    drawSpread(ctx, source);
   }
   ctx.restore();
 
-  // 3) Fold shadow — darkening under the fold area
-  const shadowGrad = ctx.createLinearGradient(
-    directionIsNext ? 0 : foldX,
-    0,
-    directionIsNext ? foldX : w,
-    0,
-  );
-  shadowGrad.addColorStop(0, "rgba(0,0,0,0.25)");
-  shadowGrad.addColorStop(0.3, "rgba(0,0,0,0.12)");
-  shadowGrad.addColorStop(0.8, "rgba(0,0,0,0.03)");
-  shadowGrad.addColorStop(1, "rgba(0,0,0,0.00)");
-  ctx.fillStyle = shadowGrad;
-  if (directionIsNext) {
-    ctx.fillRect(0, 0, foldX, h);
-  } else {
-    ctx.fillRect(foldX, 0, w - foldX, h);
-  }
-
-  // 4) Fold highlight — bright edge at the fold line
-  const hlWidth = Math.max(4, w * 0.015);
-  const hlGrad = ctx.createLinearGradient(
-    foldX - hlWidth,
-    0,
-    foldX + hlWidth,
-    0,
-  );
-  hlGrad.addColorStop(0, "rgba(255,255,255,0.00)");
-  hlGrad.addColorStop(0.4, "rgba(255,255,255,0.12)");
-  hlGrad.addColorStop(0.6, "rgba(255,255,255,0.15)");
-  hlGrad.addColorStop(1, "rgba(255,255,255,0.00)");
-  ctx.fillStyle = hlGrad;
-  ctx.fillRect(foldX - hlWidth, 0, hlWidth * 2, h);
-
+  // A broad curl, narrow highlight and contact shadow along the fold.
+  const curl = ctx.createLinearGradient(edge, 0, 0, 0);
+  curl.addColorStop(0, `rgba(0,0,0,${0.14 * lift})`);
+  curl.addColorStop(0.48, "rgba(0,0,0,0)");
+  curl.addColorStop(0.86, `rgba(255,255,255,${0.33 * lift})`);
+  curl.addColorStop(1, `rgba(0,0,0,${0.35 * lift})`);
+  ctx.fillStyle = curl;
+  ctx.fillRect(0, -sheetHeight / 2, edge, sheetHeight);
   ctx.restore();
 }
-
-// ── Component ──
 
 export default function RealisticBookView({
-  pages,
-  currentPage: externalPage,
-  totalPages,
-  direction,
-  onPageChange,
-  onTapCenter,
+  pages, currentPage, totalPages, mode = "single", coverAlone = false, direction,
+  readerTheme, fitMode = "container", containerWidth, imageFilter, preloadCount = 2,
+  comicId, physicalPage, physicalTotal, onPageChange, onBoundaryReached, onTapCenter, disabled,
 }: RealisticBookViewProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const requestRender = useRef<(() => void) | null>(null);
+  const textures = useMemo(() => new BookTextures(() => requestRender.current?.()), []);
+  const preloads = useImagePreloader(pages, currentPage, preloadCount, comicId, physicalPage, physicalTotal,
+    { mode, coverAlone, visibleImage: textures.visibleImage });
+  const total = Math.min(pages.length, totalPages);
+  const book = useMemo(() => ({ mode, coverAlone, direction, total }), [mode, coverAlone, direction, total]);
+  // Never animate across chapters, users or incompatible layouts. A fresh array
+  // containing the same URLs must not interrupt an in-flight turn.
+  const flip = useMemo(() => new BookFlip(book), [book, preloads, pages[0], pages[total - 1]]);
+  const [failed, setFailed] = useState<number[]>([]);
+  const failedRef = useRef<number[]>([]);
 
-  // Internal page state: synced with external, but updated internally during animation
-  const [internalPage, setInternalPage] = useState(externalPage);
-  const [flipState, setFlipState] = useState<FlipState>("idle");
-  const [reducedMotion, setReducedMotion] = useState(false);
+  useLayoutEffect(() => () => textures.trim(), [textures, preloads]);
 
-  const textureCache = useRef(new Map<string, HTMLImageElement>());
-
-  const metricsRef = useRef({
-    width: 0,
-    height: 0,
-    dpr: 1,
-  });
-
-  const stateRef = useRef({
-    flipState: "idle" as FlipState,
-    internalPage: 0,
-    flipProgress: 0,
-    startPointerX: 0,
-    startPointerY: 0,
-    currentPointerX: 0,
-    flipDirection: "next" as "next" | "prev",
-    animationStart: 0,
-    animationFrom: 0,
-    animationTo: 0,
-    needsRender: true,
-    pointerId: 0,
-    tapStartX: 0,
-    tapStartY: 0,
-  });
-
-  // Ensure offscreen canvas exists
-  const getOffscreen = useCallback(() => {
-    if (!offscreenRef.current) {
-      offscreenRef.current = document.createElement("canvas");
-    }
-    return offscreenRef.current;
-  }, []);
-
-  // ── Sync external → internal ──
-  useEffect(() => {
-    // Only sync when not mid-animation
-    if (stateRef.current.flipState === "idle") {
-      setInternalPage(externalPage);
-      stateRef.current.internalPage = externalPage;
-    }
-  }, [externalPage]);
-
-  // Sync internal → stateRef
-  useEffect(() => {
-    stateRef.current.internalPage = internalPage;
-  }, [internalPage]);
-
-  // ── Reduced motion detection ──
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const handler = () => setReducedMotion(mq.matches);
-    handler();
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-
-  // ── Image cache ──
-  const ensureImage = useCallback((url: string) => {
-    if (!url) return null;
-    const cached = textureCache.current.get(url);
-    if (cached) return cached;
-    const img = new Image();
-    img.decoding = "async";
-    img.src = url;
-    textureCache.current.set(url, img);
-    return img;
-  }, []);
-
-  // Preload adjacent pages
-  useEffect(() => {
-    const indices = [internalPage - 1, internalPage, internalPage + 1, internalPage + 2];
-    for (const idx of indices) {
-      if (idx >= 0 && idx < totalPages) {
-        const img = ensureImage(pages[idx]);
-        img?.decode().catch(() => {});
-      }
-    }
-  }, [internalPage, pages, totalPages, ensureImage]);
-
-  // ── Canvas resize ──
-  const resize = useCallback(() => {
-    const container = containerRef.current;
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!container || !canvas) return;
-
-    const rect = container.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    const width = Math.max(1, Math.round(rect.width * dpr));
-    const height = Math.max(1, Math.round(rect.height * dpr));
-
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
-    }
-
-    metricsRef.current.width = width;
-    metricsRef.current.height = height;
-    metricsRef.current.dpr = dpr;
-    stateRef.current.needsRender = true;
-  }, []);
-
-  useEffect(() => {
-    resize();
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let raf: number | null = null;
+    const schedule = () => {
+      if (raf === null && !document.hidden) raf = requestAnimationFrame(render);
+    };
+    const stop = () => {
+      if (raf !== null) cancelAnimationFrame(raf);
+      raf = null;
+    };
+    const render = () => {
+      raf = null;
+      if (document.hidden) return;
+      const fold = flip.frame(performance.now(), motion.matches);
+      const keep = new Set<string>();
+      const errors: number[] = [];
+      function spread(page: number) {
+        const indices = spreadPages(book, page);
+        const images = indices.map(index => {
+          const url = pages[index];
+          keep.add(url);
+          const image = textures.get(url, preloads);
+          if (!fold && image?.complete && !image.naturalWidth) errors.push(index);
+          return image;
+        });
+        const ratios = images.map(img => img?.naturalHeight && img.naturalWidth ? img.naturalWidth / img.naturalHeight : 0.7);
+        const boxes = layoutLeaves(ratios, canvas!.width, canvas!.height, fitMode);
+        return indices.map((page, i) => ({ page, image: images[i], ...boxes[i] }));
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (fold) drawFold(ctx, spread(fold.from), spread(fold.to), fold);
+      else drawSpread(ctx, spread(currentPage));
+      // Idle canvas owns exactly the visible spread, even with zero preloads.
+      textures.trim(keep);
+      if (errors.length !== failedRef.current.length || errors.some((v, i) => v !== failedRef.current[i])) {
+        failedRef.current = errors;
+        setFailed(errors);
+      }
+      if (flip.animating) schedule();
+    };
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const width = Math.max(1, Math.round(rect.width * dpr));
+      const height = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      schedule();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+        flip.reset();
+        textures.trim();
+      } else {
+        resize();
+        stop();
+        render();
+      }
+    };
+    requestRender.current = schedule;
+    flip.sync(currentPage, performance.now());
+    if (disabled) flip.reset();
+    // Install both visible textures before the preloader observes their load.
+    onVisibility();
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas);
     window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
-  }, [resize]);
+    motion.addEventListener("change", schedule);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      requestRender.current = null;
+      stop();
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+      motion.removeEventListener("change", schedule);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [book, currentPage, pages, preloads, fitMode, flip, disabled, textures]);
 
-  // ── Render frame ──
-  const renderFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const { width, height } = metricsRef.current;
-    if (!width || !height) return;
-
-    const local = stateRef.current;
-    const pageIdx = local.internalPage;
-
-    const currentImg = ensureImage(pages[pageIdx] ?? "");
-    const nextImg = ensureImage(pages[pageIdx + 1] ?? "");
-    const prevImg = ensureImage(pages[pageIdx - 1] ?? "");
-
-    ctx.clearRect(0, 0, width, height);
-    ctx.save();
-
-    const progress = clamp(local.flipProgress, 0, 1);
-    const isDragging =
-      local.flipState === "dragging-next" || local.flipState === "dragging-prev";
-    const isActiveFlip =
-      local.flipState === "animating-complete" ||
-      local.flipState === "animating-cancel" ||
-      isDragging;
-    const directionIsNext = local.flipDirection === "next";
-
-    if (isActiveFlip) {
-      const easedProgress = isDragging ? progress : easeInOutCubic(progress);
-
-      // foldX: the line where the page folds
-      const foldX = directionIsNext
-        ? width * (1 - easedProgress)
-        : width * easedProgress;
-
-      if (directionIsNext) {
-        // ── Forward flip ──
-        // 1) Draw current page as background (full)
-        drawPageTexture(ctx, currentImg, width, height, pageIdx);
-        drawSpineShadow(ctx, width, height);
-
-        // 2) Draw the revealed next page behind the fold region
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(foldX, 0, width - foldX, height);
-        ctx.clip();
-        drawPageTexture(ctx, nextImg, width, height, pageIdx + 1);
-        ctx.restore();
-
-        // 3) Draw the page fold (turning page from current page image)
-        const offscreen = getOffscreen();
-        drawPageFold(
-          ctx, offscreen, currentImg, pageIdx,
-          width, height, foldX, progress, true,
-        );
-
-        // 4) Drop shadow behind the turning page
-        const dropAlpha = 0.15 + 0.1 * Math.sin(progress * Math.PI);
-        const dropGrad = ctx.createLinearGradient(
-          foldX - width * 0.1, 0, foldX, 0,
-        );
-        dropGrad.addColorStop(0, `rgba(0,0,0,0.00)`);
-        dropGrad.addColorStop(1, `rgba(0,0,0,${dropAlpha.toFixed(3)})`);
-        ctx.fillStyle = dropGrad;
-        ctx.fillRect(foldX - width * 0.1, 0, width * 0.1, height);
-
-      } else {
-        // ── Backward flip ──
-        // 1) Draw previous page as background
-        drawPageTexture(ctx, prevImg, width, height, Math.max(0, pageIdx - 1));
-        drawSpineShadow(ctx, width, height);
-
-        // 2) Draw the revealed current page on the right side of fold
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(foldX, 0, width - foldX, height);
-        ctx.clip();
-        drawPageTexture(ctx, currentImg, width, height, pageIdx);
-        ctx.restore();
-
-        // 3) Draw the page fold (turning page from previous page image)
-        const offscreen = getOffscreen();
-        drawPageFold(
-          ctx, offscreen, prevImg, Math.max(0, pageIdx - 1),
-          width, height, foldX, progress, false,
-        );
-
-        // 4) Drop shadow behind the turning page
-        const dropAlpha = 0.15 + 0.1 * Math.sin(progress * Math.PI);
-        const dropGrad = ctx.createLinearGradient(
-          foldX, 0, foldX + width * 0.1, 0,
-        );
-        dropGrad.addColorStop(0, `rgba(0,0,0,${dropAlpha.toFixed(3)})`);
-        dropGrad.addColorStop(1, `rgba(0,0,0,0.00)`);
-        ctx.fillStyle = dropGrad;
-        ctx.fillRect(foldX, 0, width * 0.1, height);
-      }
-
-      // 5) Spine shadow at the fold line (always on top)
-      const spineAlpha = 0.22 + 0.18 * Math.sin(progress * Math.PI);
-      const spineGrad = ctx.createLinearGradient(
-        foldX - width * 0.06, 0, foldX + width * 0.04, 0,
-      );
-      spineGrad.addColorStop(0, `rgba(0,0,0,0.00)`);
-      spineGrad.addColorStop(0.45, `rgba(0,0,0,${(spineAlpha * 0.7).toFixed(3)})`);
-      spineGrad.addColorStop(0.55, `rgba(0,0,0,${spineAlpha.toFixed(3)})`);
-      spineGrad.addColorStop(1, `rgba(0,0,0,0.00)`);
-      ctx.fillStyle = spineGrad;
-      ctx.fillRect(foldX - width * 0.06, 0, width * 0.1, height);
-
-    } else {
-      // Idle: draw current page
-      drawPageTexture(ctx, currentImg, width, height, pageIdx);
-      drawSpineShadow(ctx, width, height);
+  function down(e: PointerEvent<HTMLDivElement>) {
+    if (disabled || !e.isPrimary || e.button !== 0) return;
+    const { left, top, width, height } = e.currentTarget.getBoundingClientRect();
+    if (flip.down(e.pointerId, e.clientX - left, e.clientY - top, width, height, performance.now())) {
+      e.currentTarget.setPointerCapture(e.pointerId);
     }
+  }
 
-    ctx.restore();
-  }, [ensureImage, pages, getOffscreen]);
+  function move(e: PointerEvent<HTMLDivElement>) {
+    if (disabled || !e.isPrimary || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const { left, top } = e.currentTarget.getBoundingClientRect();
+    flip.move(e.pointerId, e.clientX - left, e.clientY - top);
+    requestRender.current?.();
+  }
 
-  // ── Animation loop ──
-  useEffect(() => {
-    let raf = 0;
-    const loop = () => {
-      const local = stateRef.current;
+  function up(e: PointerEvent<HTMLDivElement>) {
+    if (disabled) return;
+    const { left, top } = e.currentTarget.getBoundingClientRect();
+    const action = flip.up(e.pointerId, e.clientX - left, e.clientY - top, performance.now());
+    requestRender.current?.();
+    if (action === "center") onTapCenter?.();
+    else if (action === "next" || action === "prev") onBoundaryReached?.(action);
+    else if (action) onPageChange(action.page);
+  }
 
-      if (
-        local.flipState === "animating-complete" ||
-        local.flipState === "animating-cancel"
-      ) {
-        const elapsed = performance.now() - local.animationStart;
-        const duration =
-          local.flipState === "animating-complete"
-            ? FINISH_DURATION
-            : CANCEL_DURATION;
-        const t = clamp(elapsed / duration, 0, 1);
-        const eased =
-          local.flipState === "animating-complete"
-            ? easeOutCubic(t)
-            : easeInOutCubic(t);
-        local.flipProgress =
-          local.animationFrom +
-          (local.animationTo - local.animationFrom) * eased;
+  function cancel(e: PointerEvent<HTMLDivElement>) {
+    flip.cancel(e.pointerId, performance.now());
+    requestRender.current?.();
+  }
 
-        if (t >= 1) {
-          if (local.flipState === "animating-complete") {
-            const targetPage =
-              local.flipDirection === "next"
-                ? Math.min(totalPages - 1, local.internalPage + 1)
-                : Math.max(0, local.internalPage - 1);
-            setInternalPage(targetPage);
-            local.internalPage = targetPage;
-            // Notify parent only after animation completes
-            onPageChange(targetPage);
-          }
-          local.flipState = "idle";
-          local.flipProgress = 0;
-          setFlipState("idle");
-        }
-      }
-
-      renderFrame();
-      raf = requestAnimationFrame(loop);
-    };
-
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [totalPages, renderFrame, onPageChange]);
-
-  // ── Pointer handlers ──
-  const beginFlip = useCallback(
-    (
-      clientX: number,
-      clientY: number,
-      pointerId: number,
-      dir: "next" | "prev",
-    ) => {
-      const local = stateRef.current;
-      if (local.flipState !== "idle") return;
-      if (dir === "next" && local.internalPage >= totalPages - 1) return;
-      if (dir === "prev" && local.internalPage <= 0) return;
-
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      canvas.setPointerCapture(pointerId);
-
-      local.flipState = dir === "next" ? "dragging-next" : "dragging-prev";
-      local.flipDirection = dir;
-      local.startPointerX = clientX;
-      local.startPointerY = clientY;
-      local.currentPointerX = clientX;
-      local.flipProgress = 0;
-      local.pointerId = pointerId;
-      local.tapStartX = clientX;
-      local.tapStartY = clientY;
-
-      setFlipState(local.flipState);
-    },
-    [totalPages],
-  );
-
-  const moveFlip = useCallback((clientX: number) => {
-    const local = stateRef.current;
-    if (
-      local.flipState !== "dragging-next" &&
-      local.flipState !== "dragging-prev"
-    )
-      return;
-
-    local.currentPointerX = clientX;
-    const dx =
-      local.flipDirection === "next"
-        ? local.startPointerX - clientX
-        : clientX - local.startPointerX;
-    const containerWidth =
-      containerRef.current?.getBoundingClientRect().width ?? 1;
-    local.flipProgress = clamp(dx / containerWidth, 0, 1);
-  }, []);
-
-  const endFlip = useCallback(() => {
-    const local = stateRef.current;
-    if (
-      local.flipState !== "dragging-next" &&
-      local.flipState !== "dragging-prev"
-    )
-      return;
-
-    const finish = local.flipProgress >= FLIP_THRESHOLD;
-    local.flipState = finish ? "animating-complete" : "animating-cancel";
-    local.animationStart = performance.now();
-    local.animationFrom = local.flipProgress;
-    local.animationTo = finish ? 1 : 0;
-    setFlipState(local.flipState);
-  }, []);
-
-  const onPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      if (reducedMotion) return;
-      const containerRect = containerRef.current?.getBoundingClientRect();
-      if (!containerRect) return;
-
-      const localX = e.clientX - containerRect.left;
-      const half = containerRect.width / 2;
-      const isNext =
-        direction === "ltr" ? localX > half : localX < half;
-      beginFlip(e.clientX, e.clientY, e.pointerId, isNext ? "next" : "prev");
-    },
-    [beginFlip, direction, reducedMotion],
-  );
-
-  const onPointerMove = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      moveFlip(e.clientX);
-    },
-    [moveFlip],
-  );
-
-  const onPointerUp = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      const local = stateRef.current;
-
-      // Detect tap (very small movement) → onTapCenter
-      const dx = Math.abs(e.clientX - local.tapStartX);
-      const dy = Math.abs(e.clientY - local.tapStartY);
-      if (dx < 6 && dy < 6 && local.flipState === "idle") {
-        const containerRect =
-          containerRef.current?.getBoundingClientRect();
-        if (containerRect) {
-          const relX = (e.clientX - containerRect.left) / containerRect.width;
-          // Center third is a tap
-          if (relX > 0.3 && relX < 0.7) {
-            onTapCenter?.();
-            return;
-          }
-        }
-      }
-
-      endFlip();
-    },
-    [endFlip, onTapCenter],
-  );
-
-  const onPointerCancel = useCallback(() => {
-    endFlip();
-  }, [endFlip]);
-
-  // ── Reduced motion: fallback to instant page change ──
-  const handleClick = useCallback(
-    (e: React.MouseEvent<HTMLCanvasElement>) => {
-      if (!reducedMotion) return;
-      const containerRect =
-        containerRef.current?.getBoundingClientRect();
-      if (!containerRect) return;
-
-      const relX = (e.clientX - containerRect.left) / containerRect.width;
-      const relY = (e.clientY - containerRect.top) / containerRect.height;
-
-      // Center third → tap center
-      if (relX > 0.3 && relX < 0.7 && relY > 0.3 && relY < 0.7) {
-        onTapCenter?.();
-        return;
-      }
-
-      const local = stateRef.current;
-      if (local.flipState !== "idle") return;
-
-      const isNext =
-        direction === "ltr" ? relX > 0.5 : relX < 0.5;
-      if (isNext) {
-        const next = Math.min(totalPages - 1, local.internalPage + 1);
-        setInternalPage(next);
-        onPageChange(next);
-      } else {
-        const prev = Math.max(0, local.internalPage - 1);
-        setInternalPage(prev);
-        onPageChange(prev);
-      }
-    },
-    [reducedMotion, direction, totalPages, onPageChange, onTapCenter],
-  );
-
-  // ── Keyboard navigation ──
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const local = stateRef.current;
-      if (local.flipState !== "idle") return;
-
-      if (e.key === "ArrowRight") {
-        const next =
-          direction === "ltr"
-            ? Math.min(totalPages - 1, local.internalPage + 1)
-            : Math.max(0, local.internalPage - 1);
-        if (next !== local.internalPage) {
-          setInternalPage(next);
-          onPageChange(next);
-        }
-      } else if (e.key === "ArrowLeft") {
-        const prev =
-          direction === "ltr"
-            ? Math.max(0, local.internalPage - 1)
-            : Math.min(totalPages - 1, local.internalPage + 1);
-        if (prev !== local.internalPage) {
-          setInternalPage(prev);
-          onPageChange(prev);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [direction, totalPages, onPageChange]);
-
+  const visible = spreadPages(book, currentPage);
   return (
-    <div
-      ref={containerRef}
-      className="relative mx-auto flex h-dvh w-full items-center justify-center overflow-hidden"
-      style={{ background: "transparent" }}
-    >
-      <canvas
-        ref={canvasRef}
-        className="block h-full w-full cursor-grab active:cursor-grabbing"
-        style={{ touchAction: "none" }}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerCancel}
-        onClick={handleClick}
-      />
+    <div className="relative h-dvh w-full overflow-hidden select-none">
+      <div
+        className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
+        onPointerDown={down} onPointerMove={move} onPointerUp={up}
+        onPointerCancel={cancel} onLostPointerCapture={cancel}
+      >
+        <canvas
+          ref={canvasRef}
+          className="mx-auto block h-full max-w-full"
+          style={{ width: containerWidth || "100%", filter: imageFilter || undefined }}
+        />
+      </div>
+      {visible.map((index, i) => failed.includes(index) && (
+        <button
+          key={index} type="button" disabled={disabled} onClick={() => textures.retry(pages[index])}
+          className={`absolute top-1/2 min-h-[44px] -translate-x-1/2 -translate-y-1/2 rounded-lg px-4 py-2 text-sm ${
+            readerTheme === "day" ? "bg-white text-gray-800" : "bg-gray-800 text-white"
+          }`}
+          style={{ left: `${(i + 0.5) * 100 / visible.length}%` }}
+        >
+          第 {index + 1} 页加载失败，重试
+        </button>
+      ))}
     </div>
   );
 }

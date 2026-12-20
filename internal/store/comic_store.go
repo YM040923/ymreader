@@ -18,32 +18,75 @@ import (
 // PathToID 生成防碰撞的 ID。
 // 兼容老数据：如果该路径/文件名生成的旧 ID 已经在库中存在，并且属于当前书库（或尚未分配书库），则直接返回旧 ID。
 func PathToID(libraryID string, relativePath string) string {
-	baseName := filepath.Base(relativePath)
-
-	// 尝试两种旧哈希可能（以前的版本可能用 relativePath 或 filename 生成 hash）
-	for _, oldStr := range []string{relativePath, baseName} {
-		oldHash := md5.Sum([]byte(oldStr))
-		oldID := fmt.Sprintf("%x", oldHash)[:12]
-
-		var existLib, existRel string
-		err := db.QueryRow(`SELECT "libraryId", "relativePath" FROM "Comic" WHERE "id" = ?`, oldID).Scan(&existLib, &existRel)
-		if err == nil {
-			// 如果找到旧 ID，且该旧记录的书库等于当前书库（或旧记录无书库），且路径匹配（或旧记录无路径），则复用旧 ID
-			if (existLib == libraryID || existLib == "") && (existRel == relativePath || existRel == "") {
-				return oldID
-			}
+	for _, id := range legacyPathIDs(relativePath) {
+		var lib, path string
+		err := db.QueryRow(`SELECT "libraryId", "relativePath" FROM "Comic" WHERE "id" = ?`, id).Scan(&lib, &path)
+		if err == nil && (lib == libraryID || lib == "") && (path == relativePath || path == "") {
+			return id
 		}
 	}
+	return scopedPathID(libraryID, relativePath)
+}
 
-	// 新文件，使用高防撞哈希
+func scopedPathID(libraryID, path string) string {
 	if libraryID != "" {
-		newHash := md5.Sum([]byte(libraryID + ":" + relativePath))
-		return fmt.Sprintf("%x", newHash)[:12]
+		path = libraryID + ":" + path
 	}
+	hash := md5.Sum([]byte(path))
+	return fmt.Sprintf("%x", hash[:6])
+}
 
-	// fallback
-	newHash := md5.Sum([]byte(relativePath))
-	return fmt.Sprintf("%x", newHash)[:12]
+func legacyPathIDs(path string) []string {
+	ids := []string{scopedPathID("", path)}
+	if base := filepath.Base(path); base != path {
+		ids = append(ids, scopedPathID("", base))
+	}
+	return ids
+}
+
+// 分批只查候选旧 ID，保持相对路径优先于文件名，避免把全库常驻内存。
+func ScannedPathIDs(libraryID string, paths []string) ([]string, error) {
+	ids := make([]string, len(paths))
+	for start := 0; start < len(paths); start += 400 {
+		batch := paths[start:min(start+400, len(paths))]
+		candidates := make([][]string, len(batch))
+		args := []any{libraryID}
+		for i, path := range batch {
+			candidates[i] = legacyPathIDs(path)
+			for _, id := range candidates[i] {
+				args = append(args, id)
+			}
+		}
+		marks := strings.Repeat(",?", len(args)-2)
+		rows, err := db.Query(`SELECT "id", "relativePath" FROM "Comic"
+			WHERE "libraryId" IN (?, '') AND "relativePath" IS NOT NULL AND "id" IN (?`+marks+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		existing := make(map[string]string)
+		for rows.Next() {
+			var id, path string
+			if err := rows.Scan(&id, &path); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			existing[id] = path
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for i, path := range batch {
+			id := scopedPathID(libraryID, path)
+			for _, old := range candidates[i] {
+				if rel, ok := existing[old]; ok && (rel == "" || rel == path) {
+					id = old
+					break
+				}
+			}
+			ids[start+i] = id
+		}
+	}
+	return ids, nil
 }
 
 // FilenameToTitle 从文件名推导出标题（去掉扩展名）。
@@ -1239,4 +1282,10 @@ var traditionalToSimplifiedMap = map[rune]rune{
 	'靜': '静', '響': '响', '頂': '顶', '須': '须', '預': '预', '領': '领',
 	'題': '题', '騎': '骑', '驅': '驱', '驚': '惊', '願': '愿', '類': '类',
 	'異': '异', '範': '范', '築': '筑', '齊': '齐', '實': '实', '寫': '写',
+
+	// 搜索归一化补漏：标题里高频但原表未覆盖的字
+	'迴': '回', '這': '这', '來': '来', '時': '时', '裡': '里', '裏': '里',
+	'為': '为', '於': '于', '稱': '称', '嗎': '吗', '著': '着', '麼': '么',
+	'樣': '样', '兒': '儿', '兩': '两', '並': '并', '僅': '仅', '數': '数',
+	'問': '问',
 }

@@ -11,21 +11,22 @@ import (
 
 // Build info — set by main package
 var (
-	AppVersion = "dev"
-	startTime  = time.Now()
+	AppVersion   = "dev"
+	AppBuildTime = ""
+	startTime    = time.Now()
 )
 
-// SetupRoutes registers all API routes on the given Gin engine.
-func SetupRoutes(r *gin.Engine) {
-	api := r.Group(config.JoinBasePath("/api"))
-
+func registerHealthRoutes(api *gin.RouterGroup) {
 	api.GET("/health", func(c *gin.Context) {
 		var memStats runtime.MemStats
 		runtime.ReadMemStats(&memStats)
+		uptime := time.Since(startTime)
 		c.JSON(200, gin.H{
-			"status":  "ok",
-			"version": AppVersion,
-			"uptime":  time.Since(startTime).String(),
+			"status":        "ok",
+			"version":       AppVersion,
+			"buildTime":     AppBuildTime,
+			"uptime":        uptime.String(),
+			"uptimeSeconds": int64(uptime / time.Second),
 			"runtime": gin.H{
 				"go":         runtime.Version(),
 				"os":         runtime.GOOS,
@@ -40,6 +41,12 @@ func SetupRoutes(r *gin.Engine) {
 		c.Header("Content-Type", "application/json; charset=utf-8")
 		c.Status(200)
 	})
+}
+
+func SetupRoutes(r *gin.Engine) {
+	api := r.Group(config.JoinBasePath("/api"))
+	registerHealthRoutes(api)
+	registerUpstreamRoutes(r.Group(config.JoinBasePath("/upstream/api")))
 
 	// System diagnostic endpoints — require auth
 	sysGroup := api.Group("/system")
@@ -52,8 +59,11 @@ func SetupRoutes(r *gin.Engine) {
 	registerAuthRoutes(api)
 	registerComicRoutes(api)
 	registerSeriesRoutes(api)
+	registerWorkRoutes(api)
 	registerContentRoutes(api)
 	registerMetadataRoutes(api)
 	registerLibraryRoutes(api)
+	registerDrive115Routes(api)
 	registerUserGroupRoutes(api)
+	registerKomgaRoutes(api)
 }

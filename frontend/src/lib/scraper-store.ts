@@ -10,9 +10,7 @@
  * - stores/library-actions.ts  — 书库管理 actions
  * - stores/ai-chat-actions.ts  — AI 聊天 actions
  * - stores/guide-actions.ts    — 引导教程 actions
- * - stores/collection-actions.ts — 合集管理 actions
  * - stores/folder-actions.ts   — 文件夹模式 actions
- * - stores/group-scraper-actions.ts — 系列刮削 actions
  *
  * SSE 连接和进度状态保存在模块作用域中，
  * 页面组件卸载/重新挂载不会丢失正在进行的刮削进度。
@@ -36,26 +34,14 @@ export type {
   BatchRenameResult,
   AIChatMessage,
   AIChatQuickCommand,
-  CollectionGroup,
-  CollectionGroupDetail,
-  CollectionGroupComic,
-  AutoDetectSuggestion,
   GuideStep,
   ViewMode,
   MetadataFolderFile,
   MetadataFolderNode,
-  ScraperGroup,
-  GroupMetaFilter,
-  GroupSortBy,
-  GroupDirtyIssue,
-  GroupCleanupResult,
-  BatchScrapePreviewItem,
-  BatchScrapeResultSummary,
   ScraperState,
 } from "./stores/scraper-types";
 
 /* ── 常量 re-export ── */
-export { BATCH_SCRAPE_FIELDS } from "./stores/scraper-types";
 
 /* ── 核心 state + 订阅机制 re-export ── */
 export { subscribe, getSnapshot } from "./stores/scraper-core";
@@ -64,7 +50,6 @@ export { subscribe, getSnapshot } from "./stores/scraper-core";
 export {
   setBatchMode,
   setScrapeScope,
-  setShowResults,
   setUpdateTitle,
   setSkipCover,
   loadStats,
@@ -124,30 +109,6 @@ export {
   checkAutoStartGuide,
 } from "./stores/guide-actions";
 
-/* ── 合集管理 actions re-export ── */
-export {
-  openCollectionPanel,
-  closeCollectionPanel,
-  openAddToGroupDialog,
-  closeAddToGroupDialog,
-  setCollectionEditingId,
-  setCollectionEditingName,
-  loadCollectionGroups,
-  loadCollectionDetail,
-  clearCollectionDetail,
-  createCollection,
-  updateCollection,
-  deleteCollection,
-  addComicsToCollection,
-  removeComicFromCollection,
-  reorderCollectionComics,
-  autoDetectCollections,
-  batchCreateCollections,
-  batchDeleteCollections,
-  mergeCollections,
-  setCollectionCreateDialog,
-} from "./stores/collection-actions";
-
 /* ── 文件夹模式 actions re-export ── */
 export {
   setViewMode,
@@ -157,38 +118,3 @@ export {
   startFolderScrape,
   cancelFolderScrape,
 } from "./stores/folder-actions";
-
-/* ── 系列刮削 actions re-export ── */
-export {
-  loadScraperGroups,
-  setScraperGroupFocusedId,
-  setScraperGroupSearch,
-  setScraperGroupContentType,
-  setScraperGroupMetaFilter,
-  setScraperGroupSortBy,
-  setGroupPage,
-  setGroupPageSize,
-  toggleSelectGroup,
-  selectAllVisibleGroups,
-  clearGroupSelection,
-  startGroupBatchScrape,
-  cancelGroupBatchScrape,
-  clearGroupBatchDone,
-  openGroupBatchScrapeDialog,
-  closeGroupBatchScrapeDialog,
-  setGroupBatchScrapeMode,
-  toggleGroupBatchScrapeField,
-  setGroupBatchScrapeAllFields,
-  setGroupBatchScrapeOverwrite,
-  setGroupBatchScrapeSyncTags,
-  setGroupBatchScrapeSyncToVolumes,
-  toggleGroupBatchScrapeSource,
-  previewGroupBatchScrape,
-  applyGroupBatchScrape,
-  clearGroupBatchScrapeResult,
-  detectDirtyData,
-  runCleanup,
-  fixGroupName,
-  clearCleanupResult,
-  clearDirtyIssues,
-} from "./stores/group-scraper-actions";

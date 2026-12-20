@@ -1,7 +1,19 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { apiPath } from "@/lib/base-path";
+import { useSyncExternalStore } from "react";
+import { apiPath, appPath } from "@/lib/base-path";
+
+// 同格式替换会复用服务器文件名。只在图标变更成功时换版本，按站点保留到下次加载。
+const iconEndpoint = apiPath("/api/site-settings/icon");
+const iconVersionKey = `nowen:icon:${iconEndpoint}`;
+let iconVersion = 0;
+try {
+  iconVersion = Number(localStorage.getItem(iconVersionKey)) || 0;
+} catch { /* 存储不可用时仅在当前页面共享 */ }
+
+export function getSiteIconUrl() {
+  return iconVersion ? `${iconEndpoint}?v=${iconVersion}` : iconEndpoint;
+}
 
 interface SiteSettings {
   siteName: string;
@@ -12,72 +24,67 @@ interface SiteSettings {
 const defaultSettings: SiteSettings = {
   siteName: "NowenReader",
   siteIcon: "",
-  scraperEnabled: false,
+  scraperEnabled: true,
 };
 
 // 模块级缓存，避免每个组件都重复请求
 let cachedSettings: SiteSettings | null = null;
 let fetchPromise: Promise<SiteSettings> | null = null;
+const listeners = new Set<() => void>();
+
+function getSnapshot() {
+  return cachedSettings ?? defaultSettings;
+}
+
+function publish(settings: SiteSettings) {
+  cachedSettings = settings;
+  const link = document.querySelector<HTMLLinkElement>("link[rel~='icon']");
+  const href = settings.siteIcon ? getSiteIconUrl() : appPath("/icons/icon-192.png");
+  if (link && link.getAttribute("href") !== href) link.href = href;
+  listeners.forEach((notify) => notify());
+}
 
 async function fetchSiteSettings(): Promise<SiteSettings> {
   try {
     const res = await fetch(apiPath("/api/site-settings"));
-    if (!res.ok) return defaultSettings;
+    if (!res.ok) return getSnapshot();
     const data = await res.json();
     return {
       siteName: data.siteName || "NowenReader",
       siteIcon: data.siteIcon || "",
-      scraperEnabled: data.scraperEnabled ?? false,
+      scraperEnabled: data.scraperEnabled ?? true,
     };
   } catch {
-    return defaultSettings;
+    return getSnapshot();
   }
 }
 
-/**
- * 获取站点设置的 hook，主要用于获取 scraperEnabled 等全局开关状态。
- * 使用模块级缓存，多个组件共享同一份数据。
- * 同时自动同步浏览器 favicon 为用户上传的站点图标。
- */
-export function useSiteSettings(): SiteSettings {
-  const [settings, setSettings] = useState<SiteSettings>(cachedSettings || defaultSettings);
-
-  useEffect(() => {
-    if (cachedSettings) {
-      setSettings(cachedSettings);
-      return;
-    }
-
-    if (!fetchPromise) {
-      fetchPromise = fetchSiteSettings().then((s) => {
-        cachedSettings = s;
-        fetchPromise = null;
-        return s;
-      });
-    }
-
-    fetchPromise.then((s) => setSettings(s));
-  }, []);
-
-  // 同步浏览器 favicon
-  useEffect(() => {
-    const link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
-    if (!link) return;
-
-    if (settings.siteIcon) {
-      link.href = apiPath(`/api/site-settings/icon?t=${Date.now()}`);
-    } else {
-      link.href = "./icons/icon-192.png";
-    }
-  }, [settings.siteIcon]);
-
-  return settings;
+// 首次订阅或保存设置后刷新；旧请求不能覆盖期间上传或移除的图标。
+export function invalidateSiteSettings() {
+  const version = iconVersion;
+  const request = fetchSiteSettings();
+  fetchPromise = request;
+  request.then((settings) => {
+    if (fetchPromise !== request) return;
+    fetchPromise = null;
+    publish(version === iconVersion ? settings : { ...settings, siteIcon: getSnapshot().siteIcon });
+  });
 }
 
-/**
- * 使缓存失效，下次调用 useSiteSettings 时会重新请求。
- */
-export function invalidateSiteSettings() {
-  cachedSettings = null;
-  fetchPromise = null;
+export function updateSiteIcon(siteIcon: string) {
+  iconVersion = Math.max(Date.now(), iconVersion + 1);
+  try {
+    localStorage.setItem(iconVersionKey, String(iconVersion));
+  } catch { /* 存储不可用时仍刷新当前页面 */ }
+  publish({ ...getSnapshot(), siteIcon });
+}
+
+function subscribe(notify: () => void) {
+  listeners.add(notify);
+  if (!cachedSettings && !fetchPromise) invalidateSiteSettings();
+  return () => listeners.delete(notify);
+}
+
+export function useSiteSettings(): SiteSettings {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
