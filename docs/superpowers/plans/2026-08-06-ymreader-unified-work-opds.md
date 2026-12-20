@@ -83,7 +83,7 @@
 ### Task 5: Cleanup and deploy
 
 **Targets:**
-- NAS test root: `/vol3/1000/ymreader-unified-work-clean`
+- NAS test root: `<isolated-test-root>/ymreader-unified-work-clean` (retired; see [current setup](../../INSTALL.md))
 - Test service: `17680`
 
 - [ ] Inventory fixture files, libraries, containers, images, and build directories.

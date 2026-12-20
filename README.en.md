@@ -1,63 +1,77 @@
 # YMReader
 
-**Organize local and 115 cloud comics by series and pick up where you left off in the reader you prefer.**
+**One shelf entry per series, whether you collect chapters, volumes or multi-chapter archives.** YMReader is a self-hosted comic library and reader for local folders and 115 cloud storage. You can still read novels, too.
 
-[简体中文](./README.md) · English · [Project history](https://github.com/YM040923/ymreader/blob/main/docs/PROJECT_HISTORY.md) · [Upstream](https://github.com/cropflre/nowen-reader) · [GPL v3](./LICENSE)
-
-YMReader is an unofficial fork of [Nowen Reader (弄文阅读)](https://github.com/cropflre/nowen-reader), maintained independently by [YM040923](https://github.com/YM040923/ymreader). Thank you to **cropflre** and everyone who contributed to Nowen Reader. Its library manager, comic and novel readers, reading history and OPDS catalog made this project possible.
+[简体中文](./README.md) · [Installation](./docs/INSTALL.en.md) · [Configuration](./docs/CONFIGURATION.en.md) · [Upgrade and rollback](./docs/UPGRADING.md) · [Changelog](./CHANGELOG.md) · [Issues](https://github.com/YM040923/ymreader/issues)
 
 ## Why a fork?
 
-Nowen Reader serves people who read both comics and novels. I mostly read comics. My collection mixes manga volumes, individual chapters and archives containing dozens of chapters. I wanted one entry per series, with the volumes and chapters in reading order, so I could spend less time looking through folders. I also wanted to switch from the web reader to a tablet or a third-party app without losing my place.
+I mostly read comics. Some of my books come as one file per volume, others as one file per chapter, and sometimes a single archive contains dozens of chapters. I want to find a series on the shelf, pick a chapter, then switch to a tablet or a different reader without having to find my place again.
 
-That is why development here focuses on comics, from finding the right cover to turning the page and resuming on another device. **Novel reading is still supported.**
+[Nowen Reader (弄文阅读)](https://github.com/cropflre/nowen-reader) already had library management, comic and novel readers, reading history and an OPDS catalog. Thanks to **cropflre** and all the upstream contributors for making their work available and giving me a place to start.
+
+[YMReader](https://github.com/YM040923/ymreader) is an **unofficial fork maintained independently by YM040923**. Development and support are separate from upstream. See [project history](./docs/PROJECT_HISTORY.md) for the decisions and commits behind this fork.
 
 ## What changes for comic readers?
 
-- **Metadata and covers.** Bilibili Manga and Tencent Comic join AniList, Bangumi, MangaDex, MangaUpdates and Kitsu for a total of seven online comic metadata sources. Choose sources and their priority per library, compare covers, authors and translated titles, and select which fields to replace. You can also fetch just a missing cover.
-- **115 cloud libraries.** Connect your 115 account and choose an existing folder. Browse local and cloud comics in the same interface, with on-demand access and caching. Depending on the format and the provider’s response, some archives still need to be read in full.
-- **Shelf and motion.** Switch between a dimensional shelf, a flat cover grid and a list. The flat grid keeps covers and titles aligned. Series pages organize volumes and chapters, and the reader offers page transitions and an experimental realistic page turn for image comics on larger screens.
-- **Reading modes.** The web reader supports single pages, double-page spreads, vertical scrolling and horizontal strips. Choose a reading direction and continue across chapters. This fork pays particular attention to chapter boundaries, page transitions and resuming inside a collected volume.
-- **Reader compatibility.** Series browsing and continuous reading extend the original OPDS catalog. A Komga-compatible interface lets more third-party apps use the library, alongside a compatibility endpoint for the original Nowen Reader client.
+| Task | How YMReader handles it |
+| --- | --- |
+| Find the right cover and metadata | Bilibili Manga and Tencent Comic join AniList, Bangumi, MangaDex, MangaUpdates and Kitsu. Choose sources and priority per library, compare translated titles and covers, and decide which fields to replace. |
+| Read local and cloud collections | Mount local folders or authorize a 115 account and select an existing subfolder. The cloud library is read-only. Syncing the directory and filling missing covers are separate actions. Some archives require a full read, depending on the format and provider response. |
+| Organize a series | Switch between a dimensional shelf, flat cover grid and list. Browse volumes, chapters and extras. If the automatic grouping is wrong, preview a different rule for that folder before applying it. |
+| Switch screens | The web reader supports single pages, spreads, vertical scrolling and horizontal strips. Choose a reading direction, continue across chapters and use page transitions. Realistic page turns are experimental and limited to larger screens with image comics. |
+| Connect another app | Series browsing and continuous reading extend the upstream OPDS catalog. Komga and original-client compatibility let more readers use the same library. |
 
-> **Versions:** This overview describes the development version of YMReader. The public `main` branch may not contain every feature listed here. See [sync/upstream-deploy](https://github.com/YM040923/ymreader/tree/sync/upstream-deploy) for public development on series, continuous OPDS reading and Komga support. Check the branch or build you plan to install.
+## First installation
 
-## Connecting a reader
-
-All four interfaces use the same library and account permissions. `SITE` is your YMReader home address, including any reverse-proxy subpath and excluding the trailing slash. On builds with the new settings page, copy the addresses from **Settings → About → Connect a reader**.
-
-| Client | Address to enter | Server API prefix | Reading progress |
-| --- | --- | --- | --- |
-| YMReader web or native client | `SITE` | `/api` | Read and write, including series resume |
-| Original Nowen Reader client | `SITE/upstream` | `/upstream/api` | Read and write with chapter offsets |
-| Komga-compatible comic reader | Usually `SITE` | `/api/v1` | Read and write if the client supports it |
-| OPDS reader | `SITE/api/opds` | `/api/opds` | Existing progress may be exposed; no write-back |
-
-Do not add `/api/v1` twice if your Komga client appends it automatically. If your client needs a separate key, manage it under **Settings → Account → API keys**. Do not share addresses containing credentials.
-
-For example, if the first chapter has two pages, page 2 of chapter 2 in a Komga client is page 4 of the archive. The server tracks both positions so you can resume on the same page in the web reader. Cross-device resume requires the same account and a client that actually submits progress. Compatibility does not imply complete feature parity with any other server.
-
-## Building and using YMReader
-
-Choose a branch in the [YMReader repository](https://github.com/YM040923/ymreader). Some inherited guides and Compose examples still point to `cropflre/nowen-reader`. Pulling that image installs **upstream Nowen Reader**, not YMReader.
-
-With Go, Node.js, npm and Make installed, run this from the root of your chosen branch:
+**Start with the source on `main`.** You need Git, Docker and Compose V2. The initial build downloads base images and dependencies, not a prebuilt YMReader image.
 
 ```sh
-make build-full
+git clone --branch main https://github.com/YM040923/ymreader.git
+cd ymreader
+docker compose up -d --build
 ```
 
-This builds the web client and embeds it in the server. Before upgrading, back up the database, configuration and deployment files, and keep a separate copy of your books. Reading exports provide a copy of your personal records. Library snapshots restore grouping rules, series assignments and related metadata. Neither replaces a full site backup.
+1. Open `http://localhost:6682` on the host, or replace `localhost` with its address. Create the administrator account on a trusted network before deciding whether to allow registration.
+2. Put comics you are entitled to use in `ymreader-storage/comics` and novels in `ymreader-storage/novels`. For an existing collection, mount a folder and select its **container path** in library management.
+3. Choose metadata sources in settings. Neither a 115 account nor an AI service is required for local reading.
 
-- [Configuration and file formats](./docs/CONFIGURATION.en.md) · [FAQ](./docs/FAQ.md)
-- [Development](./docs/DEVELOPMENT.md) · [Build targets](./Makefile) · [API reference](./docs/API.md) · [Mobile builds](./flutter_app/README.md)
+See [installation](./docs/INSTALL.en.md) for NAS, reverse-proxy subpaths and building a binary. [Container notes](./DOCKERHUB.md) and [fnOS packaging](./docs/FNOS-APP.md) are in Chinese. Templates, tags and client sources do not imply that binaries are available. Check [YMReader Releases](https://github.com/YM040923/ymreader/releases) for actual published artifacts.
 
-Some documentation retains upstream names and examples. Check the code on your selected branch for differences.
+> **Already running Nowen Reader? Use a separate instance.** Client compatibility does not imply database compatibility. Some migration numbers mean different things in the two projects. Never swap server images over a shared database or cache, or edit migration numbers. For an existing YMReader instance, keep its port, mounts, configuration and database filename. Read [upgrade and rollback](./docs/UPGRADING.md) first.
 
-## Feedback and license
+## Connect a reader
 
-YMReader is not an official Nowen Reader release. Please direct fork-specific feedback to the [YMReader project](https://github.com/YM040923/ymreader) maintainer, not to upstream. Include your build, reader and connection method. Remove server addresses, account information, keys and private library details before sharing.
+Copy the address in **Settings → About → Connect a reader**. `SITE` is your home address, including any proxy subpath, without the final slash.
 
-Copyright remains with the respective rights holders. Modified by YM040923 on 2026-12-18, with changes to comic libraries, metadata, cloud storage, reading and protocol compatibility.
+| Reader | Enter | API prefix | Progress and limits |
+| --- | --- | --- | --- |
+| YMReader web, Zhejiao or Zhejiao Next | `SITE` | `/api` | Series resume. Features vary by client version. |
+| Original Nowen Reader app | `SITE/upstream` | `/upstream/api` | Chapter progress and bookmarks, compatible novel highlights and settings. No legacy collection management. |
+| Komga-compatible app | Usually `SITE` | `/api/v1` | Per-chapter progress, completion and reset. Do not append `/api/v1` twice. |
+| OPDS reader | `SITE/api/opds` | `/api/opds` | Can expose existing progress but cannot write it back. Prefetching images does not mark them read. |
 
-This project continues under the [GNU General Public License v3.0](./LICENSE) (GPL-3.0), without warranty. When redistributing, preserve copyright and license notices and the full license text, identify changes and their dates, and license derivative works under GPL v3. For binaries, container images and other non-source distributions, provide the complete corresponding source for that version as required by the license.
+If chapter 1 has two pages, page 2 of chapter 2 in a Komga reader corresponds to page 4 of the archive. Use the same account on both devices and a reader that sends progress. Manage API keys under **Settings → Account**. Never embed a key in a shared URL. Compatibility covers selected operations, not entire third-party products.
+
+## Data, privacy and backups
+
+- The database, history and configuration live on your server. `ymreader-storage/cache` also contains settings and authorization data. **Do not delete the whole directory to clear thumbnails.**
+- Connecting 115, searching metadata, loading covers and invoking AI contact the relevant services. Depending on the operation, filenames, titles, images or text may leave your server. Check each provider’s policies, permissions and fees. This project does not supply books or grant rights to third-party services.
+- JSON and CSV exports contain personal reading data. A library snapshot can restore grouping and metadata, including edited fields even when no files change series. Review the affected fields first. Neither export nor snapshot replaces a full backup.
+
+## Documentation and participation
+
+Most detailed guides below are in Chinese. English reports and contributions are welcome.
+
+- [FAQ](./docs/FAQ.md) · [Report a bug or request a feature](https://github.com/YM040923/ymreader/issues/new/choose) · [Security reporting](./SECURITY.md)
+- [Contributing](./CONTRIBUTING.md) · [Community guidelines](./CODE_OF_CONDUCT.md) · [Development](./docs/DEVELOPMENT.md) · [API reference](./docs/API.md)
+- [Zhejiao](./flutter_app/README.md) · [Zhejiao Next](./zhejiao_app/README.md) · [Fushi / Mihon extension](./fushi-source/README.md)
+- [Release guide](./docs/RELEASING.md) · [Third-party notices](./THIRD_PARTY_NOTICES.md) · [Project history](./docs/PROJECT_HISTORY.md)
+
+Send pull requests to `main` in **YMReader**. Please do not send fork-specific reports upstream. Keep account details, credentials, databases and private library screenshots out of public reports.
+
+## License and attribution
+
+Copyright remains with the respective rights holders. YM040923 modified the library, metadata, cloud access, reader and protocol implementations on 2026-12-18 and updated independent packaging and project documentation on 2026-12-20. See the [changelog](./CHANGELOG.md).
+
+YMReader continues under the [GNU General Public License v3.0](./LICENSE), without warranty. When distributing modified versions, preserve copyright, license and warranty notices, identify changes and their dates, and license covered derivative works under GPL v3. For binaries, images or APKs, provide complete corresponding source and the required build scripts for that exact version under GPL v3 section 6. Third-party components retain their [own notices and licenses](./THIRD_PARTY_NOTICES.md).

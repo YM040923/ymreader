@@ -1,0 +1,29 @@
+name: 功能建议 / Feature request
+description: 说明阅读或管理书库时遇到的问题，以及你希望如何解决。
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有讨论。建议只描述自己的使用场景，不要附私人书库、授权文件或付费内容。
+        Please use fictional filenames and avoid private data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题 / Problem
+      description: 你用什么设备、阅读器或接入方式？现在要经过哪些步骤？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 希望怎样工作 / Desired behavior
+      description: 举一个具体例子，说明怎样才算解决。涉及数据变更时请说明哪些内容应保持不变。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 目前的替代方法 / Alternatives
+      description: 如果已有类似功能，哪里还不合用？

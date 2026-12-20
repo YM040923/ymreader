@@ -1,134 +1,74 @@
-# Installation Guide
+# YMReader Installation Guide
 
 English · [简体中文](./INSTALL.md)
 
-NowenReader provides 5 deployment methods. Choose the one that best fits your environment:
+These commands are for **new installations**. Start in the complete [YMReader source tree](https://github.com/YM040923/ymreader) and choose one method. The Compose project and container are named `ymreader`. Host port `6682` maps to container port `3000`.
 
-| Method | Use Case | Recommended |
-|:---|:---|:---:|
-| [Docker Hub Image](#method-1-docker-hub-image-recommended) | Most users, out-of-the-box | ⭐⭐⭐⭐⭐ |
-| [NAS Deployment](#method-2-nas-deployment-synology--qnap--ugreen--terramaster) | Synology / QNAP / UGreen / TerraMaster, etc. | ⭐⭐⭐⭐⭐ |
-| [Build from Source (Docker)](#method-3-build-from-source-docker) | Users needing customized builds | ⭐⭐⭐ |
-| [Compile from Source](#method-4-compile-from-source) | Non-Docker environments | ⭐⭐⭐ |
-| [Pre-built Binaries](#method-5-pre-built-binaries) | Run without compilation | ⭐⭐⭐⭐ |
+**Existing users:** keep your current configuration, port, database filename and mounts. Do not replace a working configuration with a new template. Never migrate, merge or share the original NowenReader database, cache or library. Back up your application data and books and verify actual mounts before updating. `/data/nowen-reader.db` inside the container is a compatibility path, not a connection to another instance.
 
----
+Before changing an existing installation, read [upgrade, backup and rollback](./UPGRADING.md). **Do not wipe `cache`: it can contain settings and authorization data.**
 
-## Method 1: Docker Hub Image (Recommended)
+## Build Docker locally without a published image
 
-> Suitable for most users, ready out of the box.
+If no stable image is confirmed or you want to use local changes, use Docker Compose V2 with the repository's `docker-compose.yml`:
 
 ```bash
-# Download the compose file
-curl -O https://raw.githubusercontent.com/cropflre/nowen-reader/main/docker-compose.prod.yml
-
-# Start
-docker compose -f docker-compose.prod.yml up -d
-
-# Visit http://localhost:6680
+docker compose up -d --build
 ```
 
-**Update:**
+This builds directly from source for the host architecture. It still requires base images and dependencies. Repeat after updating the source. If dependency downloads fail, configure the `NPM_REGISTRY`, `GOPROXY` or `APK_FALLBACK` build arguments as needed without disabling verification.
+
+## Published stable image
+
+Use this method only after confirming the image and target architecture in [YMReader releases](https://github.com/YM040923/ymreader/releases). The repository is `ghcr.io/ym040923/ymreader`; `vX.Y.Z` describes the tag format, not an available release. Set the Compose project variable `YMREADER_VERSION` to the actual published number without `v`. In Bash:
 
 ```bash
-docker compose -f docker-compose.prod.yml pull
-docker compose -f docker-compose.prod.yml up -d
+read -r -p 'Published version X.Y.Z: ' YMREADER_VERSION
+export YMREADER_VERSION
+docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
 ```
 
----
+Production, NAS and fnOS templates stop if the version is missing. To update, verify the new release and your backups, change the variable and repeat `pull` and `up -d` with the same file.
 
-## Method 2: NAS Deployment (Synology / QNAP / UGreen / TerraMaster)
+## NAS and fnOS
 
-> Optimized for NAS, with a 512 MB memory limit. Lightweight and reliable.
+For a confirmed stable image, choose one of these files instead of the production template. Check the volume, user paths and access grants, adjust all host paths and set the version as above. Before a release is available, use the same isolated mounts in the local build template and follow the first section.
 
-```bash
-# Download the NAS compose file
-curl -O https://raw.githubusercontent.com/cropflre/nowen-reader/main/docker-compose.nas.yml
+| Template | Example host root | Start command |
+|---|---|---|
+| `docker-compose.nas.yml` | `/volume1/docker/ymreader` | `docker compose -f docker-compose.nas.yml up -d` |
+| `docker-compose.fnos.yml` | `/vol1/1000/docker/ymreader` | `docker compose -f docker-compose.fnos.yml up -d` |
 
-# Edit and adjust paths to match your NAS
-vi docker-compose.nas.yml
+Docker selects the architecture. The fnOS Compose file and [App Center FPK](./FNOS-APP.md) use the same container name and port; do not deploy both. Adjust the NAS templates' 512 MB memory limit to suit your device.
 
-# Start
-docker compose -f docker-compose.nas.yml up -d
-```
+### Storage and permissions
 
-### Volume Mapping (Synology example)
+Local and production templates use `./ymreader-storage` as their host root. On NAS, use the verified root above.
 
-| Container Path | Host Path Example | Description |
-|:---|:---|:---|
-| `/data` | `/volume1/docker/nowen-reader/data` | Database (important, do not delete) |
-| `/app/.cache` | `/volume1/docker/nowen-reader/cache` | Thumbnails & page cache |
-| `/app/comics` | `/volume1/comics` | Manga main directory |
-| `/app/novels` | `/volume1/novels` | Novels main directory (optional) |
+| Subdirectory | Container path | Contents |
+|---|---|---|
+| `data` | `/data` | Database; do not delete |
+| `cache` | `/app/.cache` | Application data, thumbnails and page cache |
+| `comics` | `/app/comics` | Manga |
+| `novels` | `/app/novels` | Novels |
 
-> 💡 **Multiple directories**: If your manga/novels are scattered across folders, mount them all into the container (e.g. `/mnt/manga`, `/mnt/novels2`), then add the corresponding paths under **Settings → Extra Manga Directories / Extra Novel Directories** in the web UI.
->
-> 🔑 **Permission issues**: If you encounter `permission denied` on NAS, first set `PUID` / `PGID` in the compose `environment` section to match the actual UID/GID of your host files (check via `ls -ln`). If an SMB/NFS mount still cannot be written because `chown` is not supported, set `PERMISSION_FIX_MODE=relaxed`.
+Mount additional authorized folders separately and add their container paths in web settings. For `permission denied`, check directory permissions and `ls -ln`, then set `PUID` and `PGID` to match actual ownership. If SMB/NFS does not support `chown`, consider `PERMISSION_FIX_MODE=relaxed` only for trusted directories after reviewing the permissions.
 
----
+## Compile a standalone binary
 
-## Method 3: Build from Source (Docker)
+Use Go 1.23+, Node.js 22.13+, npm, Make and a POSIX-compatible shell. `make build-full` installs locked frontend dependencies and copies the built SPA into `web/dist` before compiling Go. Linux/macOS example:
 
 ```bash
-git clone https://github.com/cropflre/nowen-reader.git
-cd nowen-reader
-
-# One-click build and start
-docker compose up -d
-
-# Visit http://localhost:6680
-```
-
----
-
-## Method 4: Compile from Source
-
-> For non-Docker environments or developers needing customization.
-
-**Prerequisites**: Go 1.23+, Node.js 20+ (optional, only required for frontend builds)
-
-```bash
-git clone https://github.com/cropflre/nowen-reader.git
-cd nowen-reader
-
-# Build backend only (API-only mode, no frontend)
-make build
-
-# Build full version with frontend (recommended)
 make build-full
-
-# Run
-./nowen-reader
+mkdir -p ymreader-storage/data ymreader-storage/cache ymreader-storage/comics ymreader-storage/novels
+PORT=6682 DATABASE_URL=./ymreader-storage/data/nowen-reader.db DATA_DIR=./ymreader-storage/cache COMICS_DIR=./ymreader-storage/comics NOVELS_DIR=./ymreader-storage/novels ./ymreader
 ```
 
----
+The Windows executable is `ymreader.exe`. Do not share these runtime directories with a Docker instance. Only use prebuilt binaries if the project release actually lists one for your platform.
 
-## Method 5: Pre-built Binaries
+## Deploy under a subpath
 
-Download the binary for your platform from [GitHub Releases](https://github.com/cropflre/nowen-reader/releases) — no compilation required:
-
-| Platform | Filename |
-|:---|:---|
-| Linux x86_64 | `nowen-reader-linux-amd64` |
-| Linux ARM64 | `nowen-reader-linux-arm64` |
-| macOS x86_64 | `nowen-reader-darwin-amd64` |
-| macOS ARM64 (Apple Silicon) | `nowen-reader-darwin-arm64` |
-| Windows x86_64 | `nowen-reader-windows-amd64.exe` |
-
-```bash
-# Linux / macOS
-chmod +x nowen-reader-linux-amd64
-./nowen-reader-linux-amd64
-
-# Windows
-nowen-reader-windows-amd64.exe
-```
-
----
-
-## Deploy Under a Subpath
-
-To publish the service at `https://example.com/reader/`, set the following environment variables for Docker or the binary:
+For `https://example.com/reader/`, set these environment variables. Only trust proxy headers behind a trusted reverse proxy:
 
 ```yaml
 environment:
@@ -136,31 +76,21 @@ environment:
   - TRUST_PROXY_HEADERS=true
 ```
 
-Enable `TRUST_PROXY_HEADERS=true` only behind a trusted reverse proxy. Nginx must preserve the `/reader` prefix:
+Preserve the `/reader` prefix in Nginx:
 
 ```nginx
 location /reader/ {
-    proxy_pass http://127.0.0.1:6680;
+    proxy_pass http://127.0.0.1:6682;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
-Open `https://example.com/reader/` after deployment. The health endpoint is `/reader/api/health`. Do not expose root `/api`, `/assets`, or `/sw.js` paths alongside the subpath deployment. See [Configuration](./CONFIGURATION.en.md#subpath-deployment) for details.
+The health endpoint is `/reader/api/health`. Do not also expose root `/api`, `/assets` or `/sw.js` paths.
 
----
+## First use
 
-## First Use
+Visit `http://localhost:6682` (replace `localhost` with the host IP for remote access) and register an administrator. Place manga and novels in the isolated `comics` and `novels` folders for scanning, or upload through the web UI.
 
-1. Visit `http://localhost:6680` in your browser
-2. Register an admin account
-3. Place manga files in the `./comics/` directory and novels in the `./novels/` directory
-4. The system will scan them automatically
-5. Or upload files directly via the web UI
-
-## Next Steps
-
-- 📖 [Configuration](./CONFIGURATION.en.md) — Environment variables, site settings, AI config
-- 📚 [FAQ](./FAQ.md) — Common questions about deployment, permissions, thumbnails, etc.
-- 🛠️ [Development Guide](./DEVELOPMENT.md) — Local development & contributing
+See [Configuration](./CONFIGURATION.en.md), [FAQ](./FAQ.md) and [Development](./DEVELOPMENT.md). YM040923 independently maintains this fork. [Report YMReader issues here](https://github.com/YM040923/ymreader/issues). Thanks to cropflre and the [Nowen Reader](https://github.com/cropflre/nowen-reader) contributors. Licensed under [GPL-3.0](../LICENSE).

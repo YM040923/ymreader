@@ -433,17 +433,13 @@ Archive the complete Git HEAD, excluding `.git`, build output, caches and `node_
 
 - [ ] **Step 4: Back up production configuration**
 
-On the NAS, create a timestamped backup of:
-
-- `/vol3/1000/docker/nowen-reader/data`
-- `/vol3/1000/docker/nowen-reader/cache/ai-config.json`
-- `/vol1/1000/compose/NowenReader/docker-compose.yml`
+This is a historical plan. For a new upgrade, use the actual database, application data and deployment paths described in [Upgrade and rollback](../../UPGRADING.md).
 
 - [ ] **Step 5: Build a new NAS image**
 
-Replace `/vol3/1000/ymreader-unified-work-clean-src` with the complete source archive and build an incremented image tag.
+Build from a clean source checkout and use a distinct version tag.
 
-- [ ] **Step 6: Replace only the formal `nowen-reader` container**
+- [ ] **Step 6: Update only the intended test instance**
 
 Preserve all existing mounts, environment, account data and libraries. Do not start old test containers and do not create manga directories.
 

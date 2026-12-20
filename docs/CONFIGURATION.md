@@ -1,166 +1,97 @@
-# 配置说明
+# YMReader 配置说明
 
-[English](./CONFIGURATION.en.md) · 简体中文
+[English](CONFIGURATION.en.md) · [项目首页](../README.md) · [安装指南](INSTALL.md) · [常见问题](FAQ.md)
 
-## 环境变量
+## 新安装与已有实例
 
-| 变量 | 默认值 | 说明 |
-|:---|:---|:---|
-| `PORT` | `3000` | HTTP 服务监听端口 |
-| `BASE_PATH` | `/` | 子路径部署前缀（例如 `/reader` 或 `/reader/`，留空或 `/` 为根部署） |
-| `TRUST_PROXY_HEADERS` | `false` | 是否信任 `X-Forwarded-Proto`、`X-Forwarded-Host` 和 `X-Forwarded-Prefix`；仅在可信反向代理后启用 |
-| `DATABASE_URL` | `./data/nowen-reader.db` | SQLite 数据库文件路径 |
-| `COMICS_DIR` | `./comics` | 漫画主目录 |
-| `NOVELS_DIR` | `./novels` | 电子书主目录 |
-| `DATA_DIR` | `./.cache` | 数据/缓存目录（缩略图、页面缓存、`site-config.json`、`ai-config.json`） |
-| `FRONTEND_DIR` | — | 开发模式下指向独立前端构建产物；生产环境留空以使用嵌入前端 |
-| `GIN_MODE` | `debug` | Gin 运行模式（`debug` 详细日志 / `release` 静默） |
-| `TZ` | `Asia/Shanghai` | 时区 |
-| `PUID` / `PGID` | `1001` / `1001` | Docker 内进程的 UID / GID（用于解决 bind-mount 权限问题） |
-| `UMASK` | `0002` | Docker 内新建文件/目录的权限掩码；`0002` 适合 NAS/共享目录的同组写入 |
-| `PERMISSION_FIX_MODE` | `auto` | Docker 启动时的权限修复模式：`auto` 自动修复，`relaxed` 在 NAS/SMB/NFS 无法 `chown` 时回退到更宽松权限，`off` 只检测不修复 |
+新安装默认使用 `main` 完整源码，在项目根目录运行 `docker compose up -d --build`。默认 Compose 在本机构建，映射 `6682:3000`，本机访问 `http://localhost:6682`。**已有实例保留原端口、挂载、数据库文件名和配置**，不要用新模板覆盖。
 
-## 子路径部署
+下表区分 Go 服务未配置时的回退值和默认 Compose 的容器路径。相对路径以服务工作目录为准。
 
-Docker 中设置 `BASE_PATH=/reader` 后，Web、API、PWA 和 OPDS 都会挂载到 `/reader`：
+| 环境变量 | Go 回退值 | Compose 容器路径 | 宿主机目录 |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | `./data/nowen-reader.db` | `/data/nowen-reader.db` | `./ymreader-storage/data` |
+| `DATA_DIR` | `./.cache` | `/app/.cache` | `./ymreader-storage/cache` |
+| `COMICS_DIR` | `./comics` | `/app/comics` | `./ymreader-storage/comics` |
+| `NOVELS_DIR` | `./novels` | `/app/novels` | `./ymreader-storage/novels` |
 
-```yaml
-environment:
-  - BASE_PATH=/reader
-  - TRUST_PROXY_HEADERS=true
-```
+这四处挂载都应由 YMReader 独立使用。`DATABASE_URL` 不随 `DATA_DIR` 变化。**不要整删 `DATA_DIR`**：`thumbnails/`、`pages/` 与站点配置 `site-config.json`、AI 配置 `ai-config.json`、115 授权 `private/drive115.json` 共用这个目录。限制目录及备份的访问权限。
 
-`TRUST_PROXY_HEADERS` 仅应在服务位于可信反向代理后时启用。Nginx 示例：
+- `PORT` 默认 `3000`。只改访问端口时，改映射左侧即可。默认 Compose 设置 `GIN_MODE=release`、`TZ=Asia/Shanghai`。`FRONTEND_DIR` 可指定前端构建目录；使用内嵌前端时留空。
+- Docker 的 `PUID`、`PGID` 按宿主机实际权限设置。`UMASK` 控制新文件权限。`PERMISSION_FIX_MODE` 可选 `auto`、`off` 或 `relaxed`；宽松模式可能扩大权限，先核对共享目录的访问控制。
+- `BASE_PATH` 留空或填 `/` 表示根路径。部署到 `/reader` 时设置 `BASE_PATH=/reader`，代理须保留前缀。仅当可信代理会重写转发头且客户端不能绕过它时，才启用 `TRUST_PROXY_HEADERS=true`。
+
+同机 Nginx 示例（使用新安装的宿主机端口），可通过 `/reader/api/health` 验证：
 
 ```nginx
 location /reader/ {
-    proxy_pass http://127.0.0.1:3000;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
+    proxy_pass http://127.0.0.1:6682;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /reader;
 }
 ```
 
-代理必须保留 `/reader` 前缀，不要在转发时将其剥离。配置完成后可通过 `/reader/api/health` 检查服务状态。
+## 本地书库与扫描
 
-## 站点设置
+在 **设置 → 书库管理** 创建漫画、小说或混合库，填写一个或多个根目录，检查访问权限和自动扫描。Docker 先挂载再填**容器内路径**，例如挂载 `./ymreader-storage/extra:/mnt/extra:ro` 后填 `/mnt/extra`。只读目录不能上传或移动原件。不要把同一根目录分给多个库。
 
-可通过 Web UI 的 **设置** 面板修改，或直接编辑 `{DATA_DIR}/site-config.json`：
+默认漫画、小说目录依次取环境变量、`site-config.json` 的 `comicsDir` / `novelsDir`、上表回退值。`extraComicsDirs`、`extraNovelsDirs` 是兼容旧配置的 JSON 字段，不是环境变量。优先使用设置页；手改 JSON 前停服备份，只改所需字段。
 
-```json
-{
-  "siteName": "NowenReader",
-  "comicsDir": "/app/comics",
-  "extraComicsDirs": ["/mnt/manga", "/mnt/comics2"],
-  "novelsDir": "/app/novels",
-  "extraNovelsDirs": ["/mnt/novels2"],
-  "thumbnailWidth": 400,
-  "thumbnailHeight": 560,
-  "pageSize": 24,
-  "language": "zh-CN",
-  "theme": "dark",
-  "registrationMode": "open",
-  "scannerConfig": {
-    "syncCooldownSec": 30,
-    "fsDebounceMs": 2000,
-    "fullSyncBatchSize": 50,
-    "quickSyncIntervalSec": 60,
-    "fullSyncIntervalSec": 120,
-    "md5Workers": 2
-  }
-}
-```
+`registrationMode` 缺省为 `open`（开放注册），另有 `invite`（邀请）和 `closed`（关闭自行注册）。对外开放前确认注册策略。缩略图默认 400 × 560，`pageSize` 默认 24。
 
-### 扫描器参数详解
+| `site-config.json` 中的 `scannerConfig` 字段 | 缺省值 | 用途 |
+| --- | --- | --- |
+| `syncCooldownSec` | 30 | 同步冷却时间（秒） |
+| `fsDebounceMs` | 2000 | 文件变化后等待时间（毫秒） |
+| `fullSyncBatchSize` | 50 | 完整同步每批条数 |
+| `quickSyncIntervalSec` | 60 | 快速轮询间隔（秒） |
+| `fullSyncIntervalSec` | 120 | 完整同步间隔（秒） |
+| `md5Workers` | 2 | 校验并发数，网络挂载可降至 1 |
 
-| 参数 | 默认值 | 说明 |
-|:---|:---|:---|
-| `syncCooldownSec` | 30 | 两次同步之间的最小冷却时间（秒） |
-| `fsDebounceMs` | 2000 | 文件变更后延迟触发同步的防抖时间（毫秒） |
-| `fullSyncBatchSize` | 50 | 完整同步每批处理的漫画数量 |
-| `quickSyncIntervalSec` | 60 | 快速同步轮询间隔（秒），作为 fsnotify 兜底 |
-| `fullSyncIntervalSec` | 120 | 完整同步间隔（秒），处理页数统计与 MD5 计算 |
-| `md5Workers` | 2 | MD5 计算的并发数；网盘挂载场景建议设为 1–2 |
+**设置 → 扫描与整理** 中，路径排除针对书库内的相对路径。`ebookTypeAutoDetect` 默认 `comics`，只在漫画目录按图片占比识别 EPUB、MOBI、AZW3；`off` 只看目录，`all` 也检测小说目录。保存识别策略不会启动扫描。入库后整理另行配置，移动原件前先备份并预览；硬链接要求源和目标在同一文件系统。
 
-### 注册模式（registrationMode）
+### 支持的文件格式
 
-| 取值 | 说明 |
-|:---|:---|
-| `open` | 开放注册（默认），任何人可自行注册 |
-| `invite` | 仅限邀请，管理员生成邀请码后方可注册 |
-| `closed` | 关闭注册，仅管理员可创建账号 |
+| 类型 | 扩展名 |
+| --- | --- |
+| 漫画与压缩包 | `.zip` `.cbz` `.cbr` `.rar` `.7z` `.cb7` `.pdf` `.azw3` |
+| 小说与电子书 | `.txt` `.epub` `.mobi` `.azw3` `.html` `.htm` `.pdf` |
+| 包内图片 | `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.avif` |
 
-## AI 配置
+手动部署时按需检查 7-Zip、PDF 渲染工具（`pdftoppm`、`mutool`）和 WebP 编码器 `cwebp`。PDF 工具依次查找 `PDF_RENDERER` 指定的位置、未设置该变量时的 `pdfRendererPath`，再尝试系统 `PATH`。
 
-通过 Web UI 的 **设置 → AI 面板** 配置，或编辑 `{DATA_DIR}/ai-config.json`。AI 功能完全可选，不配置不影响任何核心功能。
+## 115 网盘
 
-**国际供应商**：OpenAI / Anthropic / Google Gemini / Groq / Mistral / Cohere / Together AI / Perplexity / Fireworks 等
+管理员在 **设置 → 书库管理 → 115 网盘** 扫码授权，选择已有文件夹创建私密、只读的漫画库，然后点 **手动同步**。远端目录固定，不参与本地自动扫描。文件变化后再次同步；缺封面或章节目录时可选 **补齐封面和目录**。
 
-**国内供应商**：通义千问 / DeepSeek / 智谱 GLM / 百川 / 月之暗面 Kimi / 零一万物 / MiniMax / 讯飞星火 等
+同步、补齐和阅读会访问网盘。文件按需读取并在本机缓存，部分格式或网盘响应需要下载整包。解绑会保留已建书库和本机缓存，不会删除网盘原件。
 
-进入 **设置 → AI 面板**，选择供应商、填入 API Key、选择模型，点击「测试连接」验证后保存即可。
+## 漫画资料源与可选 AI
 
-## 支持的文件格式
+在 **设置 → 元数据刮削** 确认全站开关（默认开启）。关闭时保留来源设置；重新开启并保存后才能编辑来源。七个在线源为哔哩哔哩漫画、腾讯动漫、AniList、Bangumi、MangaDex、MangaUpdates 和 Kitsu。
 
-| 类型 | 格式 |
-|:---|:---|
-| 漫画 / 压缩包 | `.zip` `.cbz` `.cbr` `.rar` `.7z` `.cb7` `.pdf` `.azw3` |
-| 小说 / 电子书 | `.txt` `.epub` `.mobi` `.azw3` `.html` `.htm` |
-| 图片（压缩包内） | `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.avif` |
+- **全局**：在「刮削源与优先级」启停、排序并单独保存。保存不会启动任务。资料语言用于批量刮削和全库翻译，不改变界面语言。
+- **单库**：在书库管理选「本库刮削源」，选择「自定义本库」可独立设置；选「跟随全局设置」恢复继承。先核对候选和字段，再批量补缺。115 批量检索使用书名，不读取网盘原件。
 
-## 外部依赖（Docker 已内置）
+不配置 AI 也能建库和阅读。需要时在 **设置 → AI 服务** 配置云端地址、模型和密钥，选择默认服务或按功能分配。测试使用当前表单，不会自动保存。使用本地模型时也请检查是否启用了云端服务和回退选项。不能接受数据外发时，不要启用外部服务或向其发起测试。
 
-| 工具 | 用途 | 是否必须 |
-|:---|:---|:---|
-| `p7zip` | 解压 .7z / .cb7 文件 | 可选 |
-| `mupdf-tools` (mutool) | PDF 页面渲染 | 可选 |
-| `libwebp-tools` (cwebp) | WebP 缩略图生成 | 可选（降级为 JPEG） |
+按所用功能，服务商可能收到文件名、书名、简介、封面或页面图片、待译文字和提问。测试、重试、批量任务都可能计费。先确认数据政策、调用权限和预算，再小批量试用。
 
-> Docker 镜像已内置所有依赖，手动安装二进制时按需安装即可。
+## 阅读器、书签与恢复
 
-## 书库管理与多目录配置（推荐）
+在 **设置 → 关于 → 接入阅读器** 复制地址。以下「站点」包含子路径，不带末尾斜杠。
 
-新版支持在**管理后台 → 书库管理**中创建独立书库（漫画库、小说库、混合库），每个书库可配置：
+| 客户端 | 填写地址 | 进度 |
+| --- | --- | --- |
+| YMReader 网页或原生客户端 | `站点` | 可读写 |
+| Nowen Reader 原版客户端 | `站点/upstream` | 按章节换算，不能管理旧版合集 |
+| Komga 兼容阅读器 | `站点`，仅要求 API 地址时加 `/api/v1` | 客户端提交时可回写 |
+| OPDS | `站点/api/opds` | 可读取已有进度，不回写，逐页阅读也不例外 |
 
-| 设置 | 说明 |
-|:---|:---|
-| `rootPath` | 书库根目录（支持目录浏览选择） |
-| `defaultAccess` | 访问控制：`public`（所有登录用户可访问）/ `private`（仅授权用户可访问） |
-| `scanEnabled` | 是否参与自动扫描 |
+在 **设置 → 我的账户 → API 密钥** 创建独立密钥。OPDS 的用户名填账号名，密码填该账号的完整 API 密钥，不填登录密码；还需书库下载权限。使用 HTTPS，不要把密钥拼进地址。网页漫画书签按账号保存到服务端；跨设备查看须使用同一账号并确认同步成功。
 
-管理员还可以为每个用户或用户组分配书库访问权限，实现**多用户资源隔离**。
+**原版客户端兼容不等于数据库兼容。** 不要共用或互换两边的数据库、缓存和书库。升级前停服备份数据库目录、`DATA_DIR` 和部署文件，另存书籍原件。迁移冲突时停服保留现场，不改迁移编号；用原版本和配套备份恢复，详见[常见问题](FAQ.md)。
 
-### 旧版目录配置
-
-旧版的 `ComicsDir`、`ExtraComicsDirs`、`NovelsDir`、`ExtraNovelsDirs` 环境变量和"站点设置 → 额外漫画目录"仍然生效，但推荐使用书库管理统一管理。
-
-1. **Docker 环境**：先在 `docker-compose.yml` 中挂载对应宿主机目录到容器内路径
-
-   ```yaml
-   volumes:
-     - /your/manga/path1:/mnt/manga
-     - /your/manga/path2:/mnt/comics2
-   ```
-
-2. 在**管理后台 → 书库管理**中创建书库，选择对应的**容器内路径**，例如 `/mnt/manga`，不要填写宿主机路径 `/your/manga/path1`
-3. 系统会自动扫描所有已启用且 scanEnabled=true 的书库
-
-### 上传目标书库
-
-管理员可在首页上传区域选择目标书库：
-
-- **选择具体书库**：文件写入该书库的 `rootPath`，并按书库类型校验文件格式
-- **选择"默认目录"**（不选书库）：文件写入旧 `comicsDir` / `novelsDir`，兼容旧配置
-
-只有满足以下条件的书库才会出现在选择列表中：
-- `enabled = true`
-- `rootPath` 非空
-- 书库类型与当前页面内容类型匹配（漫画页显示 comic/mixed，小说页显示 novel/mixed）
-
-**推荐**：新用户优先使用书库管理创建 `rootPath` 明确的书库，上传后系统会通过自动扫描将文件入库。
-
-## 相关文档
-
-- 📦 [安装指南](./INSTALL.md)
-- 📚 [常见问题](./FAQ.md)
-- 🛠️ [开发指南](./DEVELOPMENT.md)
+[问题反馈](https://github.com/YM040923/ymreader/issues) · [安全说明](../SECURITY.md)

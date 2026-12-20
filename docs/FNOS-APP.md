@@ -1,82 +1,47 @@
-# 飞牛应用中心上架资料
+# YMReader 飞牛应用包说明
 
-应用名称：弄文阅读
+YMReader 是由 [YM040923](https://github.com/YM040923/ymreader) 独立维护的自托管漫画与小说阅读应用。支持书库扫描、封面与标签整理、单页与双页阅读、条漫模式、小说章节阅读、进度同步、OPDS 和多用户权限。在线元数据和可选 AI 服务需要联网，第三方服务可能收费。
 
-一句话简介：把 NAS 变成你的私人漫画与小说书房。
+感谢原作者 cropflre 和 [Nowen Reader](https://github.com/cropflre/nowen-reader) 贡献者。沿用 [GPL-3.0](../LICENSE) 授权。本分支的构建、发布和支持由 YM040923 负责，请到 [YMReader Issues](https://github.com/YM040923/ymreader/issues) 反馈问题。
 
-## 应用简介
+## 安装方式
 
-收藏了很多好书，却总在文件夹里翻找？让弄文阅读帮你把散落在 NAS 里的漫画与小说，整理成一座有封面、有分类、记得阅读进度的私人书房。
+这里描述的是 Docker 型 FPK 模板，不代表已有正式包或通过应用中心审核。未发布稳定镜像或 FPK 时，请在完整源码根目录执行 `docker compose up -d --build`，详见[安装指南](./INSTALL.md)。普通 Compose 和 FPK 默认都使用 `ymreader` 容器和 `6682` 端口，请二选一。
 
-弄文阅读是一款免费开源的自托管漫画与小说管理阅读应用。自动扫描本地书籍，按封面浏览、用标签整理、把喜欢的作品加入收藏；在电脑上细读，在平板上翻漫画，在手机上接着看。书籍与阅读记录存放在自己的 NAS，什么时候读、怎么整理，由你做主。
+**原版用户请保留原实例及配置，不要把本包作为原版升级包，不要迁移、合并或共用原版数据库、缓存和书库。** 升级已有 YMReader 实例时先核对身份、端口和挂载，备份应用数据及书籍。卸载前核实飞牛的数据清理选项。
 
-## 主要功能
+- FPK 安装依赖 Docker 和可联网拉取的匹配架构镜像。首次打开飞牛桌面入口或 `http://飞牛IP:6682`，按引导创建管理员账号。
+- 默认应用 ID、Docker 项目、容器和共享目录为 `ymreader`，应用用户与组为 `docker-ymreader`，桌面入口为 `ymreader.Application`。
+- 共享目录下的 `comics` 和 `novels` 分别用于漫画和小说。只挂载应用自己的书籍共享目录，其他书库不会自动接入。需要额外挂载时优先采用普通 Compose 并核对授权。
+- 数据库和缓存分开保存在应用自己的 `TRIM_PKGVAR/data` 和 `TRIM_PKGVAR/cache` 下。`install_init` 不提前创建目录；平台完成授权后，`install_callback` 以应用用户身份准备数据目录及 `cache/thumbnails`、`cache/pages`。同一应用升级沿用已有数据目录。
 
-- **漫画、小说，一处收藏**：支持 ZIP、CBZ、CBR、RAR、7Z、CB7、PDF 漫画，以及 TXT、EPUB、MOBI、AZW3、HTML 电子书，适用于无 DRM 的本地文件。
-- **文件夹变书架**：自动扫描入库，支持封面与元数据管理、标签分类、收藏评分、批量操作和重复检测，让藏书更容易找到。
-- **按你的习惯阅读**：漫画支持单页、双页和条漫模式，搭配缩放、图片滤镜与书签；小说支持章节阅读，让长篇阅读更连贯。
-- **换个屏幕，接着读**：通过浏览器、PWA 或配套客户端访问，同一账号同步阅读进度；也可通过 OPDS 连接兼容阅读器。
-- **家人的书架，各有空间**：支持多用户和书库权限管理，每位用户独立记录阅读状态与进度。
-- **AI 辅助，按需开启**：配置兼容的模型服务后，可使用智能摘要、语义搜索、标签建议等功能。AI 与在线元数据服务需要联网，AI 服务可能另行收费。
+## 维护者打包
 
-把好故事留在自己的书架上，把时间留给阅读。
+使用 Python 3.10+ 和飞牛官方 `fnpack`。`scripts/fpk/release.json` 仅保存默认身份和图标前缀，不预置镜像、版本或摘要。应用中心简介来自 `scripts/fpk/app-description.html`。目前沿用上游 `docs/assets/nowen-reader-fnos-icon-{64,256}.png` 图标素材；使用自有素材时通过 `--icon-prefix` 指定 `docs/assets` 下不含 `-尺寸.png` 的文件名前缀。
 
-## 安装与使用
+先确认自建镜像已发布至 `ghcr.io/ym040923/ymreader`，取得与稳定标签 `vX.Y.Z` 对应的注册表摘要和实际架构。不能使用本地镜像 ID、容器 ID 或 FPK 校验值替代。多架构包须使用覆盖目标架构的镜像索引摘要；只有确认同时覆盖 amd64、arm64 才能选 `all`。单架构分别选 `x86` 或 `arm`。
 
-本 FPK 为 Docker 应用包，安装时需要联网拉取镜像；镜像包含 amd64 与 arm64 版本。默认访问地址为 `http://飞牛IP:6680`，也可点击飞牛桌面图标打开。
-
-首次访问按页面引导创建管理员账号。安装后，应用创建 `nowen-reader` 共享目录；将漫画放入其中的 `comics` 文件夹，将小说放入 `novels` 文件夹。也可通过网页上传书籍。数据库和缩略图缓存放在应用的运行时数据目录，与共享书籍分开保存。
-
-本包只挂载应用自己的共享目录，不会自动接入 NAS 上其他现有书库。需要接入其他位置时，请按实际权限配置额外挂载，或使用仓库内的 Docker Compose 部署方式。卸载前请备份书籍和应用数据，并仔细确认飞牛卸载界面的数据清理选项。
-
-## 项目信息
-
-- 项目主页：<https://github.com/cropflre/nowen-reader>
-- 问题反馈：<https://github.com/cropflre/nowen-reader/issues>
-- QQ 交流群：1093473044
-- 微信公众号：Nowen 开源实验室
-- 开源协议：GPL-3.0
-
-## 图标设计
-
-深靛蓝底色对应安静的私人书房，纸白书页组合出隐含的 N 字形；右页的漫画分格与左页的整幅书页分别代表漫画与小说，琥珀色书签呼应继续阅读。
-
-源图：`docs/assets/nowen-reader-fnos-icon.png`。飞牛包使用同一设计导出的 64、256 像素 PNG；另提供 512 和 1024 像素版本用于上架。
-
-使用内置 imagegen 生成。完整生成提示词见 `docs/assets/nowen-reader-fnos-icon-prompt.txt`。
-
-## 打包
-
-使用 Python 3 和官方 fnpack 1.2.3，无需安装前端或 Go 依赖：
+在 Bash 中逐项提供真实值（`fnpack` 已在 PATH 中，或另传 `--fnpack` 绝对路径）：
 
 ```bash
-python3 scripts/fpk/build-fpk.py --fnpack /path/to/fnpack-1.2.3-linux-amd64
+read -r -p '已发布稳定版 X.Y.Z（不带 v）: ' YMREADER_VERSION
+read -r -p '注册表摘要（含 sha256: 前缀）: ' YMREADER_DIGEST
+read -r -p '已核实的目标平台 x86/arm/all: ' FPK_PLATFORM
+python3 scripts/fpk/build-fpk.py --version "$YMREADER_VERSION" --platform "$FPK_PLATFORM" --image "ghcr.io/ym040923/ymreader:v${YMREADER_VERSION}@${YMREADER_DIGEST}"
 ```
 
-输出：`dist/fpk/nowen-reader-1.2.3.fpk`、`SHA256SUMS` 与 `package-info.json`。
+`--image` 必填，仓库必须匹配，标签必须与 `--version` 一致，摘要必须是 `sha256:` 加 64 位小写十六进制。脚本在调用 fnpack 前拒绝缺失和格式错误的参数；离线检查不能证明镜像存在、摘要归属或平台支持，须由发布者核实。
 
-### 分叉或自建镜像
+`--appname` 会同时影响共享目录、应用身份、容器、FPK 数据库文件名和桌面入口，不能用于覆盖原版。`--display-name` 仅改展示名，`--port` 改宿主机端口。包内仍监听 `3000`。
 
-默认打包身份是 `nowen-reader` / 弄文阅读 / 6680 端口，镜像取自 `release.json`。使用自己的构建产物时，必须换成自己的带摘要镜像，并同时改掉应用名和端口，避免和已有实例 clash：
+脚本校验归档内的身份、镜像、入口、权限和图标，输出 `dist/fpk/ymreader-<版本>.fpk`、`SHA256SUMS` 和 `package-info.json`。本地包不等于签名上架包。
 
-```bash
-python3 scripts/fpk/build-fpk.py --fnpack /path/to/fnpack-1.2.3-linux-amd64 \
-  --appname ymreader \
-  --display-name "你的应用名" \
-  --port 6690 \
-  --image ghcr.io/<owner>/ymreader:v1.2.3@sha256:<digest>
-```
-
-`--appname` 同时决定数据目录、共享目录、Docker 容器名、数据库文件名和桌面入口键；`--display-name` 只改展示名。版本仍由 `release.json` 提供，必要时用 `--version` 覆盖。改动后输出文件名为 `<appname>-<version>.fpk`。
-
-版本及镜像摘要见 `scripts/fpk/release.json`；更新版本时应先确认对应镜像存在，并同步更新摘要。应用中心简介来自 `scripts/fpk/app-description.html`。打包脚本会检查归档中的配置、脚本权限和图标，并写入构建记录。
-
-`install_init` 不创建数据目录；平台准备好应用运行时目录和权限后，由 `install_callback` 以应用用户身份创建数据库目录及 `cache/thumbnails`、`cache/pages`。升级时沿用已有数据目录。
-
-Linux 下可运行安装时序回归测试，覆盖平台尚未创建应用目录、回调目录权限和重复初始化保留数据的场景：
+## 本地回归测试
 
 ```bash
 python3 -B scripts/fpk/test_lifecycle.py -v
 ```
 
-包结构遵循飞牛官方文档：[Docker 应用案例](https://developer.fnnas.com/docs/examples/docker/)、[Manifest](https://developer.fnnas.com/docs/core-concepts/manifest/)、[应用资源](https://developer.fnnas.com/docs/core-concepts/resource/)。本地打包和容器测试不能代替真实飞牛设备的安装、启动、升级与卸载验收。
+身份、模板和摘要校验可离线测试。安装时序、目录权限和升级数据保留用例需 Linux 与 Bash。模板测试不能替代真机安装、启动、升级和卸载验收。
+
+飞牛参考资料：[Docker 应用案例](https://developer.fnnas.com/docs/examples/docker/)、[Manifest](https://developer.fnnas.com/docs/core-concepts/manifest/)、[应用资源](https://developer.fnnas.com/docs/core-concepts/resource/)。

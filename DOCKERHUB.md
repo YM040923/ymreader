@@ -1,225 +1,68 @@
-# NowenReader
+# YMReader 容器安装
 
-[![Docker Pulls](https://img.shields.io/docker/pulls/cropflre/nowen-reader?style=flat-square)](https://hub.docker.com/r/cropflre/nowen-reader)
-[![Docker Image Size](https://img.shields.io/docker/image-size/cropflre/nowen-reader/latest?style=flat-square)](https://hub.docker.com/r/cropflre/nowen-reader/tags)
-[![GitHub Stars](https://img.shields.io/github/stars/cropflre/nowen-reader?style=flat-square)](https://github.com/cropflre/nowen-reader)
-[![License](https://img.shields.io/github/license/cropflre/nowen-reader?style=flat-square)](https://github.com/cropflre/nowen-reader/blob/main/LICENSE)
+YMReader 是由 YM040923 独立维护的自托管漫画与小说阅读平台。Go 后端内嵌 Web 前端，默认使用 SQLite。支持漫画与小说扫描、标签与收藏、阅读进度同步、OPDS、多用户书库权限和可选 AI 服务。
 
-**高性能、轻量、NAS 友好的自托管漫画与小说管理阅读平台。**
+- [项目主页](https://github.com/YM040923/ymreader) · [问题反馈](https://github.com/YM040923/ymreader/issues) · [安装指南](./docs/INSTALL.md)
+- 本项目的发布镜像仓库为 `ghcr.io/ym040923/ymreader`。此文件名沿用旧版，不代表已在 Docker Hub 或 GHCR 发布。
+- 感谢原作者 cropflre 和 [Nowen Reader](https://github.com/cropflre/nowen-reader) 贡献者，沿用 [GPL-3.0](./LICENSE)。本分支的发布和支持由 YM040923 负责。
 
-NowenReader 使用 Go 单二进制后端和内嵌 React 前端，默认采用 SQLite，无需额外数据库服务。镜像支持 `linux/amd64` 和 `linux/arm64`，适合群晖、威联通、绿联、铁威马、家庭服务器和普通 Linux 主机。
+## 新安装：从本地源码构建
 
-- 项目主页：https://github.com/cropflre/nowen-reader
-- 完整文档：https://github.com/cropflre/nowen-reader/tree/main/docs
-- 问题反馈：https://github.com/cropflre/nowen-reader/issues
-- QQ 交流群：`1093473044`
-
-## 功能特性
-
-- 漫画、小说和 PDF 统一管理与阅读
-- 自动扫描入库、标签、分类、收藏、评分和阅读状态
-- 漫画单页、双页、条漫和 Webtoon 阅读模式
-- 小说章节阅读、继续阅读、进度同步和阅读统计
-- AniList、Bangumi、MangaDex、MangaUpdates、Kitsu 元数据抓取
-- 可选 AI 摘要、标签建议、语义搜索、翻译和阅读辅助
-- OPDS 支持，可连接 KOReader、Moon+ Reader 等客户端
-- 多用户与书库权限管理
-- Web、PWA 和 Flutter 原生客户端
-- 深色模式、中英双语界面
-
-## 支持格式
-
-**漫画：** ZIP、CBZ、CBR、RAR、7Z、CB7、PDF
-
-**小说：** TXT、EPUB、MOBI、AZW3、HTML
-
-## 快速开始
-
-### Docker Compose（推荐）
+在 YMReader 完整源码根目录运行，**不需要已有的 YMReader 镜像**：
 
 ```bash
-curl -O https://raw.githubusercontent.com/cropflre/nowen-reader/main/docker-compose.prod.yml
-docker compose -f docker-compose.prod.yml up -d
+docker compose up -d --build
 ```
 
-启动后访问：
+打开 `http://localhost:6682`，首次访问创建管理员账号。远程访问时把 `localhost` 换成宿主机 IP。容器名是 `ymreader`，端口映射为 `6682:3000`。
 
-```text
-http://localhost:6680
-```
+**已有实例请保留原配置和挂载，不要迁移、合并或共用原版数据库、缓存及书库。** 下列模板是替代方式，不是追加安装步骤。更新前先备份数据和书籍。
 
-首次访问会引导注册管理员账号。将漫画放入 `./comics/`，小说放入 `./novels/`，系统会自动扫描入库。
+### 不使用 Compose
 
-### 完整 Compose 示例
-
-```yaml
-services:
-  nowen-reader:
-    image: cropflre/nowen-reader:latest
-    container_name: nowen-reader
-    restart: unless-stopped
-    ports:
-      - "6680:3000"
-    volumes:
-      - ./data:/data
-      - ./comics:/app/comics
-      - ./novels:/app/novels
-      - ./cache:/app/.cache
-    environment:
-      - GIN_MODE=release
-      - DATABASE_URL=/data/nowen-reader.db
-      - COMICS_DIR=/app/comics
-      - NOVELS_DIR=/app/novels
-      - DATA_DIR=/app/.cache
-      - PORT=3000
-      - TZ=Asia/Shanghai
-```
-
-保存为 `docker-compose.yml` 后运行：
+在 Bash 中从源码构建本地镜像，启动时禁止拉取同名远端镜像：
 
 ```bash
-docker compose up -d
+docker build -t ymreader:local . && \
+docker run -d --pull=never --name ymreader --restart unless-stopped \
+  -p 6682:3000 \
+  -v "$PWD/ymreader-storage/data:/data" \
+  -v "$PWD/ymreader-storage/cache:/app/.cache" \
+  -v "$PWD/ymreader-storage/comics:/app/comics" \
+  -v "$PWD/ymreader-storage/novels:/app/novels" \
+  ymreader:local
 ```
 
-### Docker Run
+## 从已发布的稳定镜像安装
+
+仅在 [YMReader 发布页](https://github.com/YM040923/ymreader/releases) 确认存在对应版本及设备架构后使用。标签格式为 `vX.Y.Z`。没有可核实的正式版时请用上面的本地构建方式。
+
+在 Bash 中输入实际版本号（不带 `v`），不要填写占位符：
 
 ```bash
-mkdir -p nowen-reader/{data,comics,novels,cache}
-cd nowen-reader
-
-docker run -d \
-  --name nowen-reader \
-  --restart unless-stopped \
-  -p 6680:3000 \
-  -v "$PWD/data:/data" \
-  -v "$PWD/comics:/app/comics" \
-  -v "$PWD/novels:/app/novels" \
-  -v "$PWD/cache:/app/.cache" \
-  -e GIN_MODE=release \
-  -e DATABASE_URL=/data/nowen-reader.db \
-  -e COMICS_DIR=/app/comics \
-  -e NOVELS_DIR=/app/novels \
-  -e DATA_DIR=/app/.cache \
-  -e PORT=3000 \
-  -e TZ=Asia/Shanghai \
-  cropflre/nowen-reader:latest
+read -r -p '已发布稳定版本号 X.Y.Z: ' YMREADER_VERSION
+export YMREADER_VERSION
+docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
 ```
 
-## 数据目录
+NAS 和飞牛分别改用 `docker-compose.nas.yml`、`docker-compose.fnos.yml`，请先修改卷路径和权限。Docker 自动匹配架构。上述三份模板不提供默认标签，未设置版本时停止。更新时先核实新版本，修改变量后用同一份文件重新拉取并启动。本地构建用户更新源码后重新运行 `docker compose up -d --build`。
 
-| 容器路径 | 用途 | 是否必须持久化 |
+## 挂载与权限
+
+| 本地构建和生产模板的宿主机路径 | 容器内路径 | 用途 |
 |---|---|---|
-| `/data` | SQLite 数据库 | **必须** |
-| `/app/comics` | 漫画目录 | 推荐 |
-| `/app/novels` | 小说目录 | 推荐 |
-| `/app/.cache` | 缩略图与页面缓存 | 推荐 |
+| `./ymreader-storage/data` | `/data` | 数据库，勿删 |
+| `./ymreader-storage/cache` | `/app/.cache` | 应用数据、缩略图和页面缓存 |
+| `./ymreader-storage/comics` | `/app/comics` | 漫画 |
+| `./ymreader-storage/novels` | `/app/novels` | 小说 |
 
-> 请勿删除 `/data` 对应的宿主机目录，否则会丢失账号、书库配置、阅读进度和其他数据库数据。
+容器内沿用 `/data/nowen-reader.db` 以保持兼容，宿主机目录独立。NAS 模板分别以 `/volume1/docker/ymreader` 和 `/vol1/1000/docker/ymreader` 为示例根目录，按实际授权修改。其他授权目录可分别挂载并在 Web 设置里添加容器内路径。
 
-## NAS 部署
+遇到 `permission denied`，先用 `ls -ln` 确认目录的实际 UID/GID，再在 Compose 的 `environment` 中设置 `PUID`、`PGID`。同组写入可按需设置 `UMASK=0002`。SMB/NFS 无法 `chown` 时，仅对可信目录考虑 `PERMISSION_FIX_MODE=relaxed`。
 
-下载 NAS 专用配置：
-
-```bash
-curl -O https://raw.githubusercontent.com/cropflre/nowen-reader/main/docker-compose.nas.yml
-```
-
-修改其中的宿主机目录后启动：
+## 查看运行情况
 
 ```bash
-docker compose -f docker-compose.nas.yml up -d
+docker ps --filter name=ymreader
+docker logs -f ymreader
 ```
-
-群晖路径示例：
-
-```yaml
-volumes:
-  - /volume1/docker/nowen-reader/data:/data
-  - /volume1/docker/nowen-reader/cache:/app/.cache
-  - /volume1/comics:/app/comics
-  - /volume1/novels:/app/novels
-```
-
-漫画或小说分散在多个目录时，可以挂载更多路径，然后进入 Web 界面的 **设置 → 额外漫画目录 / 额外电子书目录** 添加对应的容器内路径。
-
-## 文件权限
-
-NAS 上出现 `permission denied` 时，可以设置：
-
-```yaml
-environment:
-  - PUID=1000
-  - PGID=1000
-  - UMASK=0002
-```
-
-通过以下命令查看宿主机目录的 UID/GID：
-
-```bash
-ls -ln
-```
-
-如果使用 SMB、NFS 等无法 `chown` 的挂载，并且 UID/GID 正确后仍无法写入，可以增加：
-
-```yaml
-environment:
-  - PERMISSION_FIX_MODE=relaxed
-```
-
-## 更新镜像
-
-Docker Compose：
-
-```bash
-docker compose pull
-docker compose up -d
-```
-
-使用官方生产配置文件时：
-
-```bash
-docker compose -f docker-compose.prod.yml pull
-docker compose -f docker-compose.prod.yml up -d
-```
-
-Docker Run 用户可以重新拉取镜像并重建容器。只要数据目录挂载不变，升级不会删除数据库和书库数据。
-
-## 常用命令
-
-```bash
-# 查看日志
-docker logs -f nowen-reader
-
-# 查看容器状态
-docker ps --filter name=nowen-reader
-
-# 重启
-docker restart nowen-reader
-
-# 停止
-docker stop nowen-reader
-
-# 删除容器（不会删除已挂载的数据目录）
-docker rm nowen-reader
-```
-
-## 镜像标签
-
-- `latest`：最新稳定镜像
-- `vX.Y.Z`：对应版本发布镜像
-- Git 提交 SHA：自动构建的精确提交镜像
-
-建议生产环境使用明确的版本标签，升级前备份 `/data` 目录。
-
-## 更多文档
-
-- 安装指南：https://github.com/cropflre/nowen-reader/blob/main/docs/INSTALL.md
-- 配置说明：https://github.com/cropflre/nowen-reader/blob/main/docs/CONFIGURATION.md
-- API 文档：https://github.com/cropflre/nowen-reader/blob/main/docs/API.md
-- 常见问题：https://github.com/cropflre/nowen-reader/blob/main/docs/FAQ.md
-- 开发指南：https://github.com/cropflre/nowen-reader/blob/main/docs/DEVELOPMENT.md
-- Flutter 客户端：https://github.com/cropflre/nowen-reader/blob/main/flutter_app/README.md
-
-## 开源协议
-
-NowenReader 使用 [GNU General Public License v3.0](https://github.com/cropflre/nowen-reader/blob/main/LICENSE) 发布。

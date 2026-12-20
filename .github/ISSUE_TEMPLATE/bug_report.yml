@@ -1,0 +1,59 @@
+name: 错误报告 / Bug report
+description: 报告可复现的 YMReader 故障。不要公开安全问题或私人数据。
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有问题。本表单公开可见；敏感问题请先阅读 [安全报告](https://github.com/YM040923/ymreader/blob/main/SECURITY.md)。
+        This form is public. Do not attach a database, a private book, credentials or a full log.
+  - type: input
+    id: version
+    attributes:
+      label: 服务端版本或提交 / Server version or commit
+      description: 设置 → 关于；自行构建请提供提交号。无法启动时请写使用的源码分支或镜像标签。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      description: 安装方式、操作系统和架构、浏览器或阅读器名称与版本。无需真实域名或 IP。
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: 接入方式 / Interface
+      options:
+        - 网页或 PWA / Web
+        - 折角或折角 Next / Native
+        - Nowen Reader 兼容入口
+        - Komga
+        - OPDS
+        - Fushi / Mihon 扩展
+        - 安装、升级或其他 / Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎样复现 / Steps to reproduce
+      description: 书库问题请注明本地或 115、格式、匿名目录结构；阅读问题请注明分卷、分话、页码和方向。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 期望与实际结果 / Expected and actual results
+      description: 如有需要，可附脱敏后的短错误信息。请不要附未获许可的书页或分享链接。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前检查 / Before submitting
+      options:
+        - label: 已移除账号、凭据、真实地址和个人书库信息。 / I removed private data and credentials.
+          required: true

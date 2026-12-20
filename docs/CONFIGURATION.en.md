@@ -1,152 +1,97 @@
-# Configuration
+# YMReader configuration
 
-English · [简体中文](./CONFIGURATION.md)
+[简体中文](CONFIGURATION.md) · [Project overview](../README.md) · [Installation](INSTALL.en.md) · [FAQ (Chinese)](FAQ.md)
 
-## Environment Variables
+## New and existing installations
 
-| Variable | Default | Description |
-|:---|:---|:---|
-| `PORT` | `3000` | HTTP listen port |
-| `BASE_PATH` | `/` | Subpath deployment prefix (e.g., `/reader` or `/reader/`, default empty/`/` for root) |
-| `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Prefix`; enable only behind a trusted reverse proxy |
-| `DATABASE_URL` | `./data/nowen-reader.db` | SQLite database file path |
-| `COMICS_DIR` | `./comics` | Manga main directory |
-| `NOVELS_DIR` | `./novels` | Novels main directory |
-| `DATA_DIR` | `./.cache` | Data/cache directory (thumbnails, page cache, `site-config.json`, `ai-config.json`) |
-| `FRONTEND_DIR` | — | Path to standalone frontend build output (dev only); leave empty in production to use the embedded frontend |
-| `GIN_MODE` | `debug` | Gin mode (`debug` for verbose logs / `release` for silent) |
-| `TZ` | `Asia/Shanghai` | Timezone |
-| `PUID` / `PGID` | `1001` / `1001` | UID / GID of the in-container process (for bind-mount permission) |
-| `UMASK` | `0002` | Permission mask for files/directories created in Docker; `0002` is suitable for group-writable NAS/shared folders |
-| `PERMISSION_FIX_MODE` | `auto` | Docker startup permission repair mode: `auto` repairs automatically, `relaxed` falls back to broader permissions when NAS/SMB/NFS cannot `chown`, `off` only checks writability |
+For a new installation, use the complete `main` source tree and run `docker compose up -d --build` from the project root. The default Compose file builds locally and maps `6682:3000`. Open `http://localhost:6682` on the host. **Keep the ports, mounts, database filename and settings of an existing instance.** Do not overwrite them with the new installation template.
 
-## Subpath Deployment
+The Go defaults below apply when no override is set. Relative paths start at the service working directory.
 
-Set `BASE_PATH=/reader` in Docker to mount the Web UI, API, PWA, and OPDS under `/reader`:
+| Variable | Go fallback | Compose container path | Host directory |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | `./data/nowen-reader.db` | `/data/nowen-reader.db` | `./ymreader-storage/data` |
+| `DATA_DIR` | `./.cache` | `/app/.cache` | `./ymreader-storage/cache` |
+| `COMICS_DIR` | `./comics` | `/app/comics` | `./ymreader-storage/comics` |
+| `NOVELS_DIR` | `./novels` | `/app/novels` | `./ymreader-storage/novels` |
 
-```yaml
-environment:
-  - BASE_PATH=/reader
-  - TRUST_PROXY_HEADERS=true
-```
+Reserve all four mounts for YMReader. Changing `DATA_DIR` does not change `DATABASE_URL`. **Never delete the entire `DATA_DIR` to clear the cache.** It holds `thumbnails/` and `pages/` alongside site settings (`site-config.json`), AI settings (`ai-config.json`) and 115 authorization (`private/drive115.json`). Restrict access to this directory and its backups.
 
-Enable `TRUST_PROXY_HEADERS` only when the service is behind a trusted reverse proxy. Nginx example:
+- `PORT` defaults to `3000`. To change only the public port, edit the left side of the mapping. Compose sets `GIN_MODE=release` and `TZ=Asia/Shanghai`. Set `FRONTEND_DIR` for a separate frontend build or leave it unset for the embedded UI.
+- Match Docker `PUID` and `PGID` to host permissions. `UMASK` controls new file permissions. `PERMISSION_FIX_MODE` accepts `auto`, `off` or `relaxed`. Check share permissions before using `relaxed`, which can broaden access.
+- An empty `BASE_PATH` or `/` serves the site at the root. For `/reader`, set `BASE_PATH=/reader` and preserve the prefix at the proxy. Enable `TRUST_PROXY_HEADERS=true` only if a trusted proxy overwrites forwarded headers and clients cannot bypass it.
+
+Example for Nginx on the same host using the new installation port. Check `/reader/api/health` after deployment.
 
 ```nginx
 location /reader/ {
-    proxy_pass http://127.0.0.1:3000;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
+    proxy_pass http://127.0.0.1:6682;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /reader;
 }
 ```
 
-The proxy must preserve the `/reader` prefix instead of stripping it. After deployment, use `/reader/api/health` to verify the service.
+## Local libraries and scanning
 
-## Site Settings
+In **Settings → Libraries**, create a comic, novel or mixed library. Add one or more roots and check access and automatic scanning. In Docker, mount the folder first, then enter the **container path**. For example, `./ymreader-storage/extra:/mnt/extra:ro` maps to `/mnt/extra`. Read-only mounts cannot accept uploads or moves. Do not assign the same root to multiple libraries.
 
-Modify via the **Settings** panel in the web UI, or edit `{DATA_DIR}/site-config.json` directly:
+Default comic and novel directories resolve in this order: environment variables, `comicsDir` / `novelsDir` in `site-config.json`, then the table above. `extraComicsDirs` and `extraNovelsDirs` are legacy JSON fields, not environment variables. Prefer the settings UI. Before editing JSON manually, stop the service, back up the file and change only the fields you need.
 
-```json
-{
-  "siteName": "NowenReader",
-  "comicsDir": "/app/comics",
-  "extraComicsDirs": ["/mnt/manga", "/mnt/comics2"],
-  "novelsDir": "/app/novels",
-  "extraNovelsDirs": ["/mnt/novels2"],
-  "thumbnailWidth": 400,
-  "thumbnailHeight": 560,
-  "pageSize": 24,
-  "language": "zh-CN",
-  "theme": "dark",
-  "registrationMode": "open",
-  "scannerConfig": {
-    "syncCooldownSec": 30,
-    "fsDebounceMs": 2000,
-    "fullSyncBatchSize": 50,
-    "quickSyncIntervalSec": 60,
-    "fullSyncIntervalSec": 120,
-    "md5Workers": 2
-  }
-}
-```
+`registrationMode` defaults to `open` (self-registration). Alternatives are `invite` (invitation required) and `closed` (no self-registration). Review this before exposing the site. Thumbnails default to 400 × 560 and `pageSize` to 24.
 
-### Scanner Parameters
+| `scannerConfig` field in `site-config.json` | Default | Purpose |
+| --- | --- | --- |
+| `syncCooldownSec` | 30 | Sync cooldown in seconds |
+| `fsDebounceMs` | 2000 | Delay after file changes in milliseconds |
+| `fullSyncBatchSize` | 50 | Items per full sync batch |
+| `quickSyncIntervalSec` | 60 | Quick poll interval in seconds |
+| `fullSyncIntervalSec` | 120 | Full sync interval in seconds |
+| `md5Workers` | 2 | Checksum workers; try 1 on network mounts |
 
-| Parameter | Default | Description |
-|:---|:---|:---|
-| `syncCooldownSec` | 30 | Minimum cooldown between two syncs (seconds) |
-| `fsDebounceMs` | 2000 | Debounce delay after file changes before triggering a sync (ms) |
-| `fullSyncBatchSize` | 50 | Number of items per batch in full sync |
-| `quickSyncIntervalSec` | 60 | Quick sync polling interval (seconds), as a fallback for fsnotify |
-| `fullSyncIntervalSec` | 120 | Full sync interval (seconds); handles page counting and MD5 |
-| `md5Workers` | 2 | Concurrency for MD5 computation; recommended 1–2 for network mounts |
+In **Settings → Scan & organize**, exclusions match paths relative to the library root. `ebookTypeAutoDetect` defaults to `comics`: only comic directories use image density to classify EPUB, MOBI and AZW3. `off` uses the directory alone; `all` also checks novel directories. Saving the policy does not start a scan. Configure post-import actions separately. Back up and preview before moving originals. Hard links require the same filesystem on both sides.
 
-### Registration Mode
+### Supported file formats
 
-| Value | Description |
-|:---|:---|
-| `open` | Open registration (default) — anyone can register |
-| `invite` | Invite-only — admin must generate invite codes |
-| `closed` | Closed — only admins can create accounts |
+| Type | Extensions |
+| --- | --- |
+| Comics and archives | `.zip` `.cbz` `.cbr` `.rar` `.7z` `.cb7` `.pdf` `.azw3` |
+| Novels and ebooks | `.txt` `.epub` `.mobi` `.azw3` `.html` `.htm` `.pdf` |
+| Images in archives | `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.avif` |
 
-## AI Configuration
+For manual installs, check 7-Zip, PDF renderers (`pdftoppm`, `mutool`) and the WebP encoder `cwebp` as needed. PDF tools use `PDF_RENDERER` or, when unset, `pdfRendererPath`, then fall back to the system `PATH`.
 
-Configure via the **Settings → AI** panel in the web UI, or edit `{DATA_DIR}/ai-config.json`. AI features are completely optional; not configuring them does not affect any core functionality.
+## 115 Drive
 
-**International providers**: OpenAI / Anthropic / Google Gemini / Groq / Mistral / Cohere / Together AI / Perplexity / Fireworks, etc.
+As an administrator, open **Settings → Libraries → 115 Drive**, authorize by QR code, choose an existing folder and create a private, read-only comic library. Start a manual sync. The remote folder is fixed and excluded from local automatic scans. Sync again after remote changes. Use the cover and chapter index preparation action for missing items.
 
-**Chinese providers**: Tongyi Qianwen / DeepSeek / Zhipu GLM / Baichuan / Moonshot Kimi / 01.AI / MiniMax / iFlytek Spark, etc.
+Syncing, preparing and reading contact 115. Files are read on demand and cached locally. Some formats or server responses require downloading the entire archive. Disconnecting retains libraries and local caches and does not delete remote originals.
 
-Open **Settings → AI**, select a provider, enter API Key, choose a model, click "Test Connection" to verify, then save.
+## Comic metadata and optional AI
 
-## Supported File Formats
+Check the site-wide switch in **Settings → Metadata** (on by default). Turning it off preserves source preferences. Turn it back on and save before editing sources. The seven online sources are Bilibili Comics, Tencent Comics, AniList, Bangumi, MangaDex, MangaUpdates and Kitsu.
 
-| Type | Formats |
-|:---|:---|
-| Manga / Archive | `.zip` `.cbz` `.cbr` `.rar` `.7z` `.cb7` `.pdf` `.azw3` |
-| Novel / E-book | `.txt` `.epub` `.mobi` `.azw3` `.html` `.htm` |
-| Images (in archives) | `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.avif` |
+- **Global:** Enable, disable and reorder sources, then save source preferences separately. Saving does not start a job. Metadata language applies to batch lookups and library translation, not the UI.
+- **Per library:** Open the library's source settings in Libraries. Customize that library or switch back to global inheritance. Review candidates and fields before filling gaps in bulk. Batch searches for 115 libraries use titles without reading remote originals.
 
-## External Dependencies (Bundled in Docker)
+AI is not required to create libraries or read books. In **Settings → AI services**, configure the cloud endpoint, model and key. Choose a default service or assign services by feature. Testing uses the current form without saving it. Even with a local model, check whether cloud services and fallbacks are enabled. If content must remain local, do not enable or test external services.
 
-| Tool | Purpose | Required |
-|:---|:---|:---|
-| `p7zip` | Extracting .7z / .cb7 files | Optional |
-| `mupdf-tools` (mutool) | PDF page rendering | Optional |
-| `libwebp-tools` (cwebp) | WebP thumbnail generation | Optional (falls back to JPEG) |
+Depending on the feature, providers may receive filenames, titles, descriptions, covers or page images, text for translation and questions. Tests, retries and batch jobs may incur charges. Review data policies, user access and budgets before trying a small batch.
 
-> The Docker image bundles all dependencies. When installing manually, install them as needed.
+## Readers, bookmarks and recovery
 
-## Library Management & Multi-Directory Setup (Recommended)
+Copy addresses from **Settings → About → Connect a reader**. `site` includes the deployment prefix without a trailing slash.
 
-The new version supports creating independent libraries (manga, novel, mixed) in **Admin Panel → Library Management**, each with:
+| Client | Address | Progress |
+| --- | --- | --- |
+| YMReader web or native | `site` | Read and write |
+| Original Nowen Reader app | `site/upstream` | Chapter-relative positions; no legacy collection management |
+| Komga-compatible reader | `site`; append `/api/v1` only for an explicit API URL | Writes back if the client submits progress |
+| OPDS | `site/api/opds` | Can read existing progress; never writes it back, even in page streaming mode |
 
-| Setting | Description |
-|:---|:---|
-| `rootPath` | Library root directory (with directory browser) |
-| `defaultAccess` | Access control: `public` (all logged-in users) / `private` (authorized users only) |
-| `scanEnabled` | Whether to include in automatic scanning |
+Create a dedicated key in **Settings → Account → API keys**. For OPDS, enter the account username and its full API key as the password, not the login password. Library download permission is required. Use HTTPS and keep keys out of URLs. Web comic bookmarks are stored on the server per account. Confirm sync succeeded and use the same account on other devices.
 
-Admins can also assign per-user or per-group library access for **multi-user resource isolation**.
+**Client compatibility does not imply database compatibility.** Never share or swap databases, caches or libraries between the two projects. Before upgrading, stop the service and back up the database directory, `DATA_DIR` and deployment files. Keep separate copies of originals. On migration conflicts, stop and preserve the failed state. Do not edit migration numbers. Restore the previous version with its matching backup. See the [FAQ (Chinese)](FAQ.md).
 
-### Legacy Directory Configuration
-
-The legacy `ComicsDir`, `ExtraComicsDirs`, `NovelsDir`, `ExtraNovelsDirs` environment variables and "Site Settings → Extra Manga Directories" still work, but Library Management is recommended.
-
-1. **Docker**: Mount additional host directories into the container in `docker-compose.yml`:
-
-   ```yaml
-   volumes:
-     - /your/manga/path1:/mnt/manga
-     - /your/manga/path2:/mnt/comics2
-   ```
-
-2. Create a library in **Admin Panel → Library Management** and select the matching **container path**, such as `/mnt/manga`; do not enter the host path `/your/manga/path1`
-3. The system will scan all enabled libraries with scanEnabled=true
-
-## Related Documents
-
-- 📦 [Installation Guide](./INSTALL.en.md)
-- 📚 [FAQ](./FAQ.md)
-- 🛠️ [Development Guide](./DEVELOPMENT.md)
+[Report an issue](https://github.com/YM040923/ymreader/issues) · [Security](../SECURITY.md)

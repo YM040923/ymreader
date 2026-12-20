@@ -1,12 +1,19 @@
-# NowenReader Flutter App
+# 折角 · YMReader 客户端
 
-这是 NowenReader 的 Flutter 客户端，用于 Android（和 iOS）设备。
+折角从 Nowen Reader 的 Flutter 客户端演变而来，使用 YMReader 原生接口。服务器地址填首页地址，包含反向代理子路径，不要加 `/upstream`。想找另一套界面请看[折角 Next](../zhejiao_app/README.md)，想在其他阅读器里加载漫画源请看[扩展模块](../fushi-source/README.md)。
+
+以下介绍 Android 源码构建。仓库中的平台目录和版本字段不表示已经发布对应安装包。项目来源、字体许可见[第三方声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 环境要求
 
-- Flutter SDK >= 3.2.0
-- Dart SDK >= 3.2.0
-- Android Studio / VS Code + Flutter 插件
+- 安装 Flutter、Android SDK 和对应的 Java 工具链，先运行 `flutter doctor`。
+- Dart 版本范围见 [pubspec.yaml](./pubspec.yaml)。具体版本还需满足依赖解析要求，不能把 Dart 的最低版本当作 Flutter 的最低版本。
+
+## Android 安装与签名
+
+折角现以 `com.ymreader.zhejiao` 全新安装，可与原版 `com.nowen.reader` 和折角 Next `com.nowen.reader.zhejiao` 共存。新版不会覆盖使用原版包名的旧折角，也不会自动迁移本地数据。请先在旧版同步阅读记录，导出未同步的记录，确认数据已保留后再卸载旧版。
+
+本地正式打包须在 `flutter_app/android/key.properties` 配置折角原有的私有发布签名，填写 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。`storeFile` 可用绝对路径或相对 `flutter_app/android/app/` 的路径。不要提交配置文件或密钥库。
 
 ## 快速开始
 

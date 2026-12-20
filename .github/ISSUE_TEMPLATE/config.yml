@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全问题 / Security reports
+    url: https://github.com/YM040923/ymreader/blob/main/SECURITY.md
+    about: 请先阅读报告方式，不在公开 Issue 中披露敏感细节。
+  - name: 安装与常见问题 / Setup and FAQ
+    url: https://github.com/YM040923/ymreader/blob/main/docs/FAQ.md
+    about: 检查端口、数据目录、阅读器接入和升级注意事项。

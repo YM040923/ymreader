@@ -1,12 +1,22 @@
 # API 文档
 
-NowenReader 提供完整的 RESTful API，所有功能均可通过 API 调用。
+YMReader 的网页端和客户端共用一套书库。下表列出本分支的主要入口；原版兼容只覆盖阅读相关功能，不包含旧版合集管理。部署后的 `/api-doc.html` 支持按路径搜索。
+
+| 用途 | 请求 | 说明 |
+|---|---|---|
+| 原生阅读 | `GET /api/works`、`GET /api/reading/:id/marks`、`GET /api/reading/preferences` | 文件页码从 0 开始，标记按账号和种类隔离 |
+| 原版客户端 | `GET /upstream/api/comics?seriesView=true`、`GET /upstream/api/comics/:id/bookmarks` | 客户端地址只加 `/upstream`，按章节换算书签和进度 |
+| Komga | `GET /api/v1/series/:id/books`、`GET/PATCH/DELETE /api/v1/books/:id/read-progress` | 页码从 1 开始，合订本使用分话 ID |
+| OPDS | `GET /api/opds` | 目录、连读及已有进度，不支持进度回写 |
+| 115 | `GET /api/admin/drive115/status`、`GET /api/admin/drive115/libraries/:id/sync` | 管理员查看状态；POST 同步或补齐会访问网盘 |
+| 巡检 | `GET /api/admin/data-qa/issues`、`POST /api/admin/data-qa/fix-preview` | 管理员核对明细与指定记录的修复计划 |
+| 书库快照 | `GET /api/admin/libraries/layout-snapshots`、`POST /api/admin/libraries/:id/layout/preview` | 管理员先查看资料覆盖和归属变化；快照不含原件，不能整站还原 |
 
 > 🔒 = 需要认证（登录用户） &emsp; 🔒管理员 = 需要管理员权限
 
 ## Base Path 与请求地址
 
-本文档中的接口路径统一写为业务路径 `/api/...`。当服务配置了 `BASE_PATH` 时，实际请求地址为：
+下文的原生接口使用 `/api/...`，原版客户端适配使用 `/upstream/api/...`。配置 `BASE_PATH` 时，实际请求地址为：
 
 ```text
 服务地址 + BASE_PATH + API 路径
@@ -16,8 +26,8 @@ NowenReader 提供完整的 RESTful API，所有功能均可通过 API 调用。
 
 ```text
 根路径部署：
-http://localhost:6680/api/health
-http://localhost:6680/api/opds
+http://localhost:6682/api/health
+http://localhost:6682/api/opds
 
 BASE_PATH=/reader：
 https://example.com/reader/api/health
@@ -501,9 +511,9 @@ Content-Type: application/json
 | PUT | `/api/comics/:id/categories` | 设置分类 🔒管理员 |
 | DELETE | `/api/comics/:id/categories` | 移除分类 🔒管理员 |
 
-## Unified Works and removed ComicGroup API
+## 作品归组与旧合集
 
-The manga collection (`ComicGroup`) feature has been removed. `/api/groups` and all child paths are no longer registered and return `404`. Manga aggregation now uses the Work model. `ComicSeries` remains the directory relationship and stable metadata host; `UserGroup`, `UserGroupMember`, and `GroupLibraryAccess` remain unchanged for permissions.
+原生接口不再提供旧版漫画合集（`ComicGroup`），`/api/groups` 及其子路径不再注册。作品归组和作品资料使用 `LogicalWork`；目录系列接口保留用于兼容。原版客户端通过 `/upstream/api/groups` 查询时只会得到空列表，不能在此管理旧合集。不要混淆漫画合集与权限组，`UserGroup`、`UserGroupMember` 和 `GroupLibraryAccess` 仍用于书库授权。
 
 ## 可选目录层级（Work 原生）
 
@@ -711,7 +721,7 @@ The manga collection (`ComicGroup`) feature has been removed. `/api/groups` and 
 | GET | `/api/goals` | 获取目标进度 |
 | POST | `/api/goals` | 设定阅读目标 🔒管理员 |
 | DELETE | `/api/goals` | 删除阅读目标 🔒管理员 |
-| GET | `/api/export/json` | JSON 全量导出 |
+| GET | `/api/export/json` | 当前账号可见文件、漫画书签、阅读会话与统计等 JSON 数据，不是整站备份 |
 | GET | `/api/export/csv/sessions` | CSV 会话导出 |
 | GET | `/api/export/csv/comics` | CSV 漫画列表导出 |
 
