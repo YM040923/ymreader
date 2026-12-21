@@ -14,11 +14,15 @@ I mostly read comics. Some of my books come as one file per volume, others as on
 
 ## Comic reader highlights
 
-- **Direct 115 access:** Scan to authorize, then select a cloud folder for a read-only library.
-- **Comic metadata:** Supports Bilibili Comics and Tencent Comics.
-- **Dynamic UI effects**
-- **Multiple reading modes:** Continuous reading and horizontal infinite scrolling.
-- **Multiple protocols:** Compatible with Komga and OPDS.
+### Direct 115 access: Scan to authorize, then pick a folder for a read-only library
+
+### Comic metadata: Bilibili Comics and Tencent Comics
+
+### Dynamic UI effects
+
+### Multiple reading modes: Continuous reading and horizontal scrolling
+
+### Multiple protocols: Komga and OPDS compatibility
 
 ## First installation
 
