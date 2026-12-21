@@ -67,26 +67,26 @@ type komgaAuthor struct {
 }
 
 type komgaSeriesMetadata struct {
-	Status             string        `json:"status"`
-	Created            *string       `json:"created"`
-	LastModified       *string       `json:"lastModified"`
-	Title              string        `json:"title"`
-	TitleSort          string        `json:"titleSort"`
-	Summary            string        `json:"summary"`
-	SummaryLock        bool          `json:"summaryLock"`
-	ReadingDirection   string        `json:"readingDirection"`
-	ReadingDirectionLock bool        `json:"readingDirectionLock"`
-	Publisher          string        `json:"publisher"`
-	PublisherLock      bool          `json:"publisherLock"`
-	AgeRating          *int          `json:"ageRating"`
-	AgeRatingLock      bool          `json:"ageRatingLock"`
-	Language           string        `json:"language"`
-	LanguageLock       bool          `json:"languageLock"`
-	Genres             []string      `json:"genres"`
-	GenresLock         bool          `json:"genresLock"`
-	Tags               []string      `json:"tags"`
-	TagsLock           bool          `json:"tagsLock"`
-	TotalBookCount     *int          `json:"totalBookCount"`
+	Status               string   `json:"status"`
+	Created              *string  `json:"created"`
+	LastModified         *string  `json:"lastModified"`
+	Title                string   `json:"title"`
+	TitleSort            string   `json:"titleSort"`
+	Summary              string   `json:"summary"`
+	SummaryLock          bool     `json:"summaryLock"`
+	ReadingDirection     string   `json:"readingDirection"`
+	ReadingDirectionLock bool     `json:"readingDirectionLock"`
+	Publisher            string   `json:"publisher"`
+	PublisherLock        bool     `json:"publisherLock"`
+	AgeRating            *int     `json:"ageRating"`
+	AgeRatingLock        bool     `json:"ageRatingLock"`
+	Language             string   `json:"language"`
+	LanguageLock         bool     `json:"languageLock"`
+	Genres               []string `json:"genres"`
+	GenresLock           bool     `json:"genresLock"`
+	Tags                 []string `json:"tags"`
+	TagsLock             bool     `json:"tagsLock"`
+	TotalBookCount       *int     `json:"totalBookCount"`
 }
 
 type komgaBooksMetadata struct {
@@ -100,20 +100,20 @@ type komgaBooksMetadata struct {
 }
 
 type komgaSeries struct {
-	ID             string             `json:"id"`
-	LibraryID      string             `json:"libraryId"`
-	Name           string             `json:"name"`
-	URL            string             `json:"url"`
-	Created        *string            `json:"created"`
-	LastModified   *string            `json:"lastModified"`
-	FileLastModified string           `json:"fileLastModified"`
-	BooksCount     int                `json:"booksCount"`
-	BooksReadCount int                `json:"booksReadCount"`
-	BooksUnreadCount int              `json:"booksUnreadCount"`
-	BooksInProgressCount int          `json:"booksInProgressCount"`
-	Metadata       komgaSeriesMetadata `json:"metadata"`
-	BooksMetadata  komgaBooksMetadata  `json:"booksMetadata"`
-	Deleted        bool               `json:"deleted"`
+	ID                   string              `json:"id"`
+	LibraryID            string              `json:"libraryId"`
+	Name                 string              `json:"name"`
+	URL                  string              `json:"url"`
+	Created              *string             `json:"created"`
+	LastModified         *string             `json:"lastModified"`
+	FileLastModified     string              `json:"fileLastModified"`
+	BooksCount           int                 `json:"booksCount"`
+	BooksReadCount       int                 `json:"booksReadCount"`
+	BooksUnreadCount     int                 `json:"booksUnreadCount"`
+	BooksInProgressCount int                 `json:"booksInProgressCount"`
+	Metadata             komgaSeriesMetadata `json:"metadata"`
+	BooksMetadata        komgaBooksMetadata  `json:"booksMetadata"`
+	Deleted              bool                `json:"deleted"`
 }
 
 type komgaMedia struct {
@@ -125,20 +125,20 @@ type komgaMedia struct {
 }
 
 type komgaBookMetadata struct {
-	Title         string        `json:"title"`
-	TitleLock     bool          `json:"titleLock"`
-	Summary       string        `json:"summary"`
-	SummaryLock   bool          `json:"summaryLock"`
-	Number        string        `json:"number"`
-	NumberLock    bool          `json:"numberLock"`
-	NumberSort    float64       `json:"numberSort"`
-	NumberSortLock bool         `json:"numberSortLock"`
-	ReleaseDate   *string       `json:"releaseDate"`
-	ReleaseDateLock bool        `json:"releaseDateLock"`
-	Authors       []komgaAuthor `json:"authors"`
-	AuthorsLock   bool          `json:"authorsLock"`
-	Tags          []string      `json:"tags"`
-	TagsLock      bool          `json:"tagsLock"`
+	Title           string        `json:"title"`
+	TitleLock       bool          `json:"titleLock"`
+	Summary         string        `json:"summary"`
+	SummaryLock     bool          `json:"summaryLock"`
+	Number          string        `json:"number"`
+	NumberLock      bool          `json:"numberLock"`
+	NumberSort      float64       `json:"numberSort"`
+	NumberSortLock  bool          `json:"numberSortLock"`
+	ReleaseDate     *string       `json:"releaseDate"`
+	ReleaseDateLock bool          `json:"releaseDateLock"`
+	Authors         []komgaAuthor `json:"authors"`
+	AuthorsLock     bool          `json:"authorsLock"`
+	Tags            []string      `json:"tags"`
+	TagsLock        bool          `json:"tagsLock"`
 }
 
 type komgaBook struct {
@@ -515,10 +515,10 @@ func (h *KomgaHandler) Collections(c *gin.Context) {
 }
 
 // GET /api/v1/genres|tags|publishers|authors
-func (h *KomgaHandler) Genres(c *gin.Context)  { h.taxonomy(c, "genre") }
-func (h *KomgaHandler) Tags(c *gin.Context)    { h.taxonomy(c, "tag") }
+func (h *KomgaHandler) Genres(c *gin.Context)     { h.taxonomy(c, "genre") }
+func (h *KomgaHandler) Tags(c *gin.Context)       { h.taxonomy(c, "tag") }
 func (h *KomgaHandler) Publishers(c *gin.Context) { h.taxonomy(c, "publisher") }
-func (h *KomgaHandler) Authors(c *gin.Context) { h.taxonomy(c, "author") }
+func (h *KomgaHandler) Authors(c *gin.Context)    { h.taxonomy(c, "author") }
 
 func (h *KomgaHandler) taxonomy(c *gin.Context, kind string) {
 	works, ok := h.loadCatalog(c)
@@ -707,30 +707,30 @@ func komgaSeriesFromWork(work service.Work, userID string) komgaSeries {
 	read, inProgress := komgaReadCounts(work)
 	totalBookCount := work.ItemCount
 	return komgaSeries{
-		ID:               work.ID,
-		LibraryID:        work.LibraryID,
-		Name:             work.Title,
-		URL:              config.JoinBasePath("/api/v1/series/" + work.ID),
-		Created:          optionalKomgaTime(created),
-		LastModified:     optionalKomgaTime(modified),
-		FileLastModified: fileModified,
-		BooksCount:       work.ItemCount,
-		BooksReadCount:   read,
-		BooksUnreadCount: maxInt(0, work.ItemCount-read-inProgress),
+		ID:                   work.ID,
+		LibraryID:            work.LibraryID,
+		Name:                 work.Title,
+		URL:                  config.JoinBasePath("/api/v1/series/" + work.ID),
+		Created:              optionalKomgaTime(created),
+		LastModified:         optionalKomgaTime(modified),
+		FileLastModified:     fileModified,
+		BooksCount:           work.ItemCount,
+		BooksReadCount:       read,
+		BooksUnreadCount:     maxInt(0, work.ItemCount-read-inProgress),
 		BooksInProgressCount: inProgress,
 		Metadata: komgaSeriesMetadata{
-			Status:             komgaSeriesStatus(work.Status, work.ReadingStatus),
-			Created:            optionalKomgaTime(created),
-			LastModified:       optionalKomgaTime(modified),
-			Title:              work.Title,
-			TitleSort:          work.Title,
-			Summary:            work.Description,
-			ReadingDirection:   "LEFT_TO_RIGHT",
-			Publisher:          work.Publisher,
-			Language:           komgaLanguage(work.Language),
-			Genres:             genres,
-			Tags:               tags,
-			TotalBookCount:     &totalBookCount,
+			Status:           komgaSeriesStatus(work.Status, work.ReadingStatus),
+			Created:          optionalKomgaTime(created),
+			LastModified:     optionalKomgaTime(modified),
+			Title:            work.Title,
+			TitleSort:        work.Title,
+			Summary:          work.Description,
+			ReadingDirection: "LEFT_TO_RIGHT",
+			Publisher:        work.Publisher,
+			Language:         komgaLanguage(work.Language),
+			Genres:           genres,
+			Tags:             tags,
+			TotalBookCount:   &totalBookCount,
 		},
 		BooksMetadata: komgaBooksMetadata{
 			Authors:       authors,
@@ -790,6 +790,7 @@ func komgaBookFromUnit(work service.Work, unit service.WorkUnit, userID string) 
 		name = unit.Title
 	}
 	bookID := komgaBookID(work, unit)
+	mediaType, mediaProfile := komgaMediaForFormat(unit.Format)
 	return komgaBook{
 		ID:               bookID,
 		SeriesID:         work.ID,
@@ -804,18 +805,18 @@ func komgaBookFromUnit(work service.Work, unit service.WorkUnit, userID string) 
 		Size:             komgaHumanSize(unit.FileSize),
 		Media: komgaMedia{
 			Status:               "READY",
-			MediaType:            "application/zip",
+			MediaType:            mediaType,
 			PagesCount:           pageCount,
-			MediaProfile:         "DIVINA",
+			MediaProfile:         mediaProfile,
 			EpubDivinaCompatible: false,
 		},
 		Metadata: komgaBookMetadata{
-			Title:        name,
-			Summary:      work.Description,
-			Number:       strconv.Itoa(number),
-			NumberSort:   float64(number),
-			Authors:      authors,
-			Tags:         tags,
+			Title:      name,
+			Summary:    work.Description,
+			Number:     strconv.Itoa(number),
+			NumberSort: float64(number),
+			Authors:    authors,
+			Tags:       tags,
 		},
 	}
 }
@@ -1221,6 +1222,21 @@ func komgaLanguage(language string) string {
 		return "zh"
 	}
 	return value
+}
+
+func komgaMediaForFormat(format string) (mediaType, mediaProfile string) {
+	switch strings.ToUpper(strings.TrimSpace(format)) {
+	case "CBZ", "ZIP":
+		return "application/zip", "DIVINA"
+	case "CBR", "RAR":
+		return "application/x-rar-compressed", "DIVINA"
+	case "EPUB":
+		return "application/epub+zip", "EPUB"
+	case "PDF":
+		return "application/pdf", "PDF"
+	default:
+		return "application/octet-stream", ""
+	}
 }
 
 func komgaMediaTypeForName(name string) string {

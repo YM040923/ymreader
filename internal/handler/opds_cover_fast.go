@@ -17,12 +17,16 @@ import (
 var opdsCoverReadFile = os.ReadFile
 var opdsWorkCoverDownload = service.DownloadWorkCover
 
-// WorkCoverFast serves persisted LogicalWork covers without rebuilding the
-// complete downloadable Work catalog. Unpersisted legacy Works retain the old
-// indexed compatibility path.
+func (h *OPDSHandler) LegacyWorkCoverFast(c *gin.Context) {
+	h.workCoverFast(c, true)
+}
+
 func (h *OPDSHandler) WorkCoverFast(c *gin.Context) {
-	workID := c.Param("id")
-	work, err := store.GetLogicalWork(workID)
+	h.workCoverFast(c, false)
+}
+
+func (h *OPDSHandler) workCoverFast(c *gin.Context, legacy bool) {
+	work, err := store.GetLogicalWork(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get Work"})
 		return
@@ -31,7 +35,7 @@ func (h *OPDSHandler) WorkCoverFast(c *gin.Context) {
 		h.WorkCover(c)
 		return
 	}
-	if work.ContentType != "comic" || work.MissingSince != nil {
+	if work.ContentType != "comic" || work.MissingSince != nil || (legacy && store.IsDrive115Library(work.LibraryID)) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Work not found"})
 		return
 	}
@@ -44,22 +48,14 @@ func (h *OPDSHandler) WorkCoverFast(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Download permission required"})
 		return
 	}
-	h.renderPersistedWorkCover(c, work, false)
-}
-
-// PublicWorkCoverFast serves the cover URL embedded in OPDS feeds. Some OPDS
-// clients do not repeat Basic authentication for image requests.
-func (h *OPDSHandler) PublicWorkCoverFast(c *gin.Context) {
-	work, err := store.GetLogicalWork(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get Work"})
+	if serveWorkCoverSource(c, work, legacy) {
 		return
 	}
-	if work == nil || work.ContentType != "comic" || work.MissingSince != nil || store.IsDrive115Library(work.LibraryID) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Work not found"})
+	if work.CoverComicID != "" {
+		h.renderComicCover(c, work.CoverComicID, legacy)
 		return
 	}
-	h.renderPersistedWorkCover(c, work, true)
+	c.JSON(http.StatusNotFound, gin.H{"error": "Work cover unavailable"})
 }
 
 // Cover serves the authenticated bookshelf, not the OPDS download catalog.
@@ -119,18 +115,14 @@ func (h *WorkHandler) Cover(c *gin.Context) {
 	}
 	etag := fmt.Sprintf(`"%x"`, dataHash(data))
 	c.Header("Content-Type", mimeType)
-	if !workCoverHeadersOnly(c, false, etag, int64(len(data))) {
+	if !workCoverHeadersOnly(c, etag, int64(len(data))) {
 		c.Data(http.StatusOK, mimeType, data)
 	}
 }
 
-func workCoverHeadersOnly(c *gin.Context, public bool, etag string, size int64) bool {
-	if public {
-		c.Header("Cache-Control", "public, max-age=86400, immutable")
-	} else {
-		c.Header("Cache-Control", "private, max-age=300, must-revalidate")
-		c.Header("Vary", "Authorization, Cookie")
-	}
+func workCoverHeadersOnly(c *gin.Context, etag string, size int64) bool {
+	c.Header("Cache-Control", "private, max-age=300, must-revalidate")
+	c.Header("Vary", "Authorization, Cookie")
 	c.Header("ETag", etag)
 	c.Header("Content-Length", strconv.FormatInt(size, 10))
 	if c.GetHeader("If-None-Match") == etag {
@@ -145,31 +137,26 @@ func workCoverHeadersOnly(c *gin.Context, public bool, etag string, size int64) 
 }
 
 // Call only after authorization. Representative thumbnails use protocol-specific checks.
-func serveWorkCoverSource(c *gin.Context, work *store.LogicalWork, public bool) bool {
+func serveWorkCoverSource(c *gin.Context, work *store.LogicalWork, legacyJPEG bool) bool {
 	if cachePath, info, statErr := archive.ResolveThumbnail(archive.WorkCoverCacheName(work.ID)); statErr == nil {
-		if public {
-			data, readErr := opdsCoverReadFile(cachePath)
-			if readErr == nil && len(data) > 0 {
-				if jpegData, convertErr := service.ConvertOPDSImageToJPEG(data); convertErr == nil {
-					data = jpegData
-				}
-				etag := fmt.Sprintf(`"%x"`, dataHash(data))
-				c.Header("Content-Type", "image/jpeg")
-				if !workCoverHeadersOnly(c, true, etag, int64(len(data))) {
-					c.Data(http.StatusOK, "image/jpeg", data)
-				}
-				return true
-			}
-		}
 		etag := fmt.Sprintf(`"%s-%s"`,
 			strconv.FormatInt(info.ModTime().UnixNano(), 36),
 			strconv.FormatInt(info.Size(), 36),
 		)
-		if workCoverHeadersOnly(c, public, etag, info.Size()) {
+		if !legacyJPEG && workCoverHeadersOnly(c, etag, info.Size()) {
 			return true
 		}
 		data, readErr := opdsCoverReadFile(cachePath)
 		if readErr == nil && len(data) > 0 {
+			if legacyJPEG {
+				if jpegData, convertErr := service.ConvertOPDSImageToJPEG(data); convertErr == nil {
+					data = jpegData
+				}
+				c.Header("Content-Type", archive.ThumbnailMimeType(data))
+				if workCoverHeadersOnly(c, fmt.Sprintf(`"%x"`, dataHash(data)), int64(len(data))) {
+					return true
+				}
+			}
 			c.Data(http.StatusOK, archive.ThumbnailMimeType(data), data)
 			return true
 		}
@@ -177,44 +164,13 @@ func serveWorkCoverSource(c *gin.Context, work *store.LogicalWork, public bool) 
 		c.Writer.Header().Del("ETag")
 	}
 	if strings.HasPrefix(work.CoverURL, "http://") || strings.HasPrefix(work.CoverURL, "https://") {
-		if public {
-			c.Header("Cache-Control", "public, max-age=300")
-		} else {
-			c.Header("Cache-Control", "private, no-store")
-			c.Header("Vary", "Authorization, Cookie")
-		}
+		c.Header("Cache-Control", "private, no-store")
+		c.Header("Vary", "Authorization, Cookie")
 		go opdsWorkCoverDownload(work.ID, work.CoverURL)
 		c.Redirect(http.StatusTemporaryRedirect, work.CoverURL)
 		return true
 	}
 	return false
-}
-
-func (h *OPDSHandler) renderPersistedWorkCover(c *gin.Context, work *store.LogicalWork, public bool) {
-	if serveWorkCoverSource(c, work, public) {
-		return
-	}
-	if work.CoverComicID != "" {
-		if public {
-			comic, ok := getOPDSPublication(work.CoverComicID)
-			if ok {
-				thumbnail, mimeType, _, thumbErr := service.GetComicThumbnail(comic.ID)
-				if thumbErr == nil && len(thumbnail) > 0 {
-					if jpegData, convertErr := service.ConvertOPDSImageToJPEG(thumbnail); convertErr == nil {
-						thumbnail = jpegData
-						mimeType = "image/jpeg"
-					}
-					h.renderOPDSImage(c, thumbnail, mimeType, 86400)
-					return
-				}
-			}
-		} else {
-			h.renderCover(c, work.CoverComicID)
-			return
-		}
-	}
-
-	c.JSON(http.StatusNotFound, gin.H{"error": "Work cover unavailable"})
 }
 
 func dataHash(data []byte) []byte {

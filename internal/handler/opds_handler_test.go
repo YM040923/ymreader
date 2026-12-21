@@ -50,6 +50,20 @@ func TestOPDSBasicAPIKeyAuthentication(t *testing.T) {
 	if outsideOPDS.Code != http.StatusUnauthorized {
 		t.Fatalf("Basic API key escaped OPDS scope: /api/comics returned %d", outsideOPDS.Code)
 	}
+
+	for _, path := range []string{
+		"/api/opds/public-work-cover/missing-work",
+		"/api/opds/public-cover/missing-comic",
+		"/api/opds/public-unit-cover/missing-comic?page=0",
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(method, path, nil))
+			if response.Code != http.StatusUnauthorized || (method == http.MethodHead && response.Body.Len() != 0) {
+				t.Fatalf("anonymous %s %s returned %d with %d bytes", method, path, response.Code, response.Body.Len())
+			}
+		}
+	}
 }
 
 func TestOPDSBasicAPIKeyCanFetchSeriesWorkCoverDirectly(t *testing.T) {
@@ -99,28 +113,40 @@ func TestOPDSBasicAPIKeyCanFetchSeriesWorkCoverDirectly(t *testing.T) {
 	opds := router.Group("/api/opds")
 	opds.Use(middleware.OPDSAuthRequired())
 	opds.GET("/work-cover/:id", handler.WorkCover)
+	opds.GET("/public-work-cover/:id", handler.LegacyWorkCoverFast)
+	opds.GET("/public-cover/:id", handler.LegacyComicCover)
+	opds.GET("/public-unit-cover/:id", handler.LegacyUnitCover)
+	opds.GET("/cover/:id", handler.Cover)
 
-	cover := performOPDSBasicRequest(
-		router,
+	anonymous := httptest.NewRecorder()
+	router.ServeHTTP(anonymous, httptest.NewRequest(http.MethodGet, "/api/opds/public-work-cover/opds-series-cover-work", nil))
+	if anonymous.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous legacy Work cover returned %d, want 401", anonymous.Code)
+	}
+
+	row := physicalOPDSComicRow(&store.ComicListItem{ID: comicID, Filename: filename}, nil)
+	if row.CoverHref != "/api/opds/cover/"+comicID+"?v=jpeg2" {
+		t.Fatalf("physical cover URL = %q", row.CoverHref)
+	}
+	for _, path := range []string{
 		"/api/opds/work-cover/opds-series-cover-work",
-		user.Username,
-		token,
-	)
-	if cover.Code != http.StatusOK {
-		t.Fatalf("Basic-auth Work cover returned %d: %s", cover.Code, cover.Body.String())
-	}
-	if location := cover.Header().Get("Location"); location != "" {
-		t.Fatalf("OPDS Work cover redirected to %q instead of returning image bytes", location)
-	}
-	if cacheControl := cover.Header().Get("Cache-Control"); !strings.HasPrefix(cacheControl, "private,") {
-		t.Fatalf("Work cover Cache-Control = %q, want private cache", cacheControl)
-	}
-	vary := cover.Header().Get("Vary")
-	if !strings.Contains(vary, "Authorization") || !strings.Contains(vary, "Cookie") {
-		t.Fatalf("Work cover Vary = %q, want Authorization and Cookie", vary)
-	}
-	if contentType := cover.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "image/") {
-		t.Fatalf("Work cover Content-Type = %q, want image", contentType)
+		"/api/opds/public-work-cover/opds-series-cover-work",
+		"/api/opds/public-cover/" + comicID,
+		"/api/opds/public-unit-cover/" + comicID + "?page=0",
+		row.CoverHref,
+	} {
+		cover := performOPDSBasicRequest(router, path, user.Username, token)
+		if cover.Code != http.StatusOK || cover.Header().Get("Location") != "" || cover.Body.Len() == 0 {
+			t.Fatalf("Basic-auth cover %s returned %d with %d bytes", path, cover.Code, cover.Body.Len())
+		}
+		vary := cover.Header().Get("Vary")
+		if !strings.HasPrefix(cover.Header().Get("Cache-Control"), "private,") || !strings.Contains(vary, "Authorization") || !strings.Contains(vary, "Cookie") {
+			t.Fatalf("cover %s not privately cached: %v", path, cover.Header())
+		}
+		contentType := cover.Header().Get("Content-Type")
+		if !strings.HasPrefix(contentType, "image/") || (path == row.CoverHref && contentType != "image/jpeg") {
+			t.Fatalf("cover %s Content-Type = %q", path, contentType)
+		}
 	}
 }
 
@@ -174,6 +200,15 @@ func TestOPDSFeedRequiresDownloadAccessAndExcludesNovelLibraries(t *testing.T) {
 	if !strings.Contains(body, `<opensearch:totalResults>1</opensearch:totalResults>`) {
 		t.Fatalf("feed total does not reflect permission and type filters: %s", body)
 	}
+	for _, path := range []string{
+		"/api/opds/public-cover/opds-view-comic",
+		"/api/opds/public-unit-cover/opds-view-comic?page=0",
+	} {
+		cover := performOPDSBasicRequest(router, path, user.Username, token)
+		if cover.Code != http.StatusForbidden {
+			t.Fatalf("view-only cover request %s returned %d, want 403: %s", path, cover.Code, cover.Body.String())
+		}
+	}
 
 	works, err := loadOPDSWorksFromResponseFixture(user.ID, "opds-download-lib")
 	if err != nil || len(works) != 1 {
@@ -188,6 +223,9 @@ func TestOPDSFeedRequiresDownloadAccessAndExcludesNovelLibraries(t *testing.T) {
 	}
 	if !strings.Contains(detail.Body.String(), `/api/opds/stream/opds-download-comic?`) {
 		t.Fatalf("comic Unit is missing OPDS-PSE link: %s", detail.Body.String())
+	}
+	if !strings.Contains(detail.Body.String(), `/api/opds/work-cover/`) || strings.Contains(detail.Body.String(), `/api/opds/public-work-cover/`) {
+		t.Fatalf("feed did not use the authenticated Work cover URL: %s", detail.Body.String())
 	}
 
 	novelDownload := performOPDSBasicRequest(router, "/api/opds/download/opds-novel", user.Username, token)

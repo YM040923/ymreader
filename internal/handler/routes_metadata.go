@@ -110,12 +110,6 @@ func registerMetadataRoutes(api *gin.RouterGroup) {
 
 	// OPDS 1.2 protocol — browser session, Bearer API key, or scoped Basic API key.
 	opds := NewOPDSHandler()
-	api.GET("/opds/public-work-cover/:id", opds.PublicWorkCoverFast)
-	api.HEAD("/opds/public-work-cover/:id", opds.PublicWorkCoverFast)
-	api.GET("/opds/public-cover/:id", opds.PublicCover)
-	api.HEAD("/opds/public-cover/:id", opds.PublicCover)
-	api.GET("/opds/public-unit-cover/:id", opds.PublicUnitCover)
-	api.HEAD("/opds/public-unit-cover/:id", opds.PublicUnitCover)
 	opdsGroup := api.Group("/opds")
 	opdsGroup.Use(suppressOPDSHeadResponseBody(), middleware.OPDSAuthRequired())
 	{
@@ -155,6 +149,13 @@ func registerMetadataRoutes(api *gin.RouterGroup) {
 		opdsGroup.HEAD("/search", opds.Search)
 		opdsGroup.GET("/cover/:id", opds.Cover)
 		opdsGroup.HEAD("/cover/:id", opds.Cover)
+		// Keep previously published cover URLs while enforcing the same auth as the feed.
+		opdsGroup.GET("/public-work-cover/:id", opds.LegacyWorkCoverFast)
+		opdsGroup.HEAD("/public-work-cover/:id", opds.LegacyWorkCoverFast)
+		opdsGroup.GET("/public-cover/:id", opds.LegacyComicCover)
+		opdsGroup.HEAD("/public-cover/:id", opds.LegacyComicCover)
+		opdsGroup.GET("/public-unit-cover/:id", opds.LegacyUnitCover)
+		opdsGroup.HEAD("/public-unit-cover/:id", opds.LegacyUnitCover)
 		opdsGroup.GET("/work-cover/:id", opds.WorkCoverFast)
 		opdsGroup.HEAD("/work-cover/:id", opds.WorkCoverFast)
 		opdsGroup.GET("/unit-cover/:id", opds.UnitCover)

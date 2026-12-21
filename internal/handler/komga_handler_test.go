@@ -92,6 +92,81 @@ func TestKomgaAuthBasicAndAPIKey(t *testing.T) {
 	}
 }
 
+func TestKomgaMediaMatchesFileFormat(t *testing.T) {
+	cases := []struct {
+		format, mediaType, profile string
+	}{
+		{"CBZ", "application/zip", "DIVINA"},
+		{"ZIP", "application/zip", "DIVINA"},
+		{"CBR", "application/x-rar-compressed", "DIVINA"},
+		{"RAR", "application/x-rar-compressed", "DIVINA"},
+		{"PDF", "application/pdf", "PDF"},
+		{"EPUB", "application/epub+zip", "EPUB"},
+		{"7Z", "application/octet-stream", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.format, func(t *testing.T) {
+			book := komgaBookFromUnit(service.Work{ID: "work"}, service.WorkUnit{
+				ID: "unit", Format: tc.format, PageCount: 1,
+			}, "user")
+			if book.Media.MediaType != tc.mediaType || book.Media.MediaProfile != tc.profile {
+				t.Fatalf("media = (%q, %q), want (%q, %q)", book.Media.MediaType, book.Media.MediaProfile, tc.mediaType, tc.profile)
+			}
+		})
+	}
+}
+
+func TestKomgaBooksExposeMediaTypeForEachFileFormat(t *testing.T) {
+	router := setupTestRouter(t)
+	createOPDSHandlerLibrary(t, "komga-formats", "comic", true)
+	user, token := createOPDSTestUserAndKey(t, "komga-formats-user", "komga-formats")
+	for _, comic := range []struct{ id, filename string }{
+		{"format-cbz", "CBZ.cbz"},
+		{"format-pdf", "PDF.pdf"},
+		{"format-epub", "EPUB.epub"},
+	} {
+		createOPDSHandlerComic(t, comic.id, comic.filename, "comic", "komga-formats")
+	}
+	if err := store.SetUserLibraryAccess(user.ID, []store.LibraryAccessReq{{LibraryID: "komga-formats", CanView: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	response := komgaRequest(t, router, http.MethodGet, "/api/v1/books?unpaged=true", user.Username, token)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET books returned %d: %s", response.Code, response.Body.String())
+	}
+	var result struct {
+		Content []struct {
+			ID    string `json:"id"`
+			Media struct {
+				Type    string `json:"mediaType"`
+				Profile string `json:"mediaProfile"`
+			} `json:"media"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]string{
+		"format-cbz":  {"application/zip", "DIVINA"},
+		"format-pdf":  {"application/pdf", "PDF"},
+		"format-epub": {"application/epub+zip", "EPUB"},
+	}
+	for _, book := range result.Content {
+		expected, ok := want[book.ID]
+		if !ok {
+			continue
+		}
+		if book.Media.Type != expected[0] || book.Media.Profile != expected[1] {
+			t.Errorf("%s media = (%q, %q), want (%q, %q)", book.ID, book.Media.Type, book.Media.Profile, expected[0], expected[1])
+		}
+		delete(want, book.ID)
+	}
+	if len(want) != 0 {
+		t.Fatalf("Komga response omitted formats: %v", want)
+	}
+}
+
 func TestKomgaSeriesUsesSpringPageWrapper(t *testing.T) {
 	router := setupTestRouter(t)
 	komgaTestLibrary(t)
@@ -162,6 +237,9 @@ func TestKomgaSeriesUsesSpringPageWrapper(t *testing.T) {
 	media, _ := first["media"].(map[string]any)
 	if media["status"] != "READY" {
 		t.Fatalf("book media.status = %v, want READY", media["status"])
+	}
+	if media["mediaType"] != "application/zip" || media["mediaProfile"] != "DIVINA" {
+		t.Fatalf("CBZ media = (%v, %v), want application/zip DIVINA", media["mediaType"], media["mediaProfile"])
 	}
 	if media["pagesCount"].(float64) != 1 {
 		t.Fatalf("book media.pagesCount = %v, want 1", media["pagesCount"])

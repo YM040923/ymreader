@@ -490,7 +490,7 @@ func physicalOPDSComicRow(comic *store.ComicListItem, units []service.WorkUnit) 
 		ComicType:    comic.ComicType,
 		LastReadPage: lastReadPage,
 		LastReadAt:   lastReadAt,
-		CoverHref:    "/api/opds/public-cover/" + url.PathEscape(comic.ID) + "?v=jpeg2",
+		CoverHref:    "/api/opds/cover/" + url.PathEscape(comic.ID) + "?v=jpeg2",
 	}
 }
 
@@ -1058,22 +1058,8 @@ func (h *OPDSHandler) Cover(c *gin.Context) {
 	h.renderCover(c, c.Param("id"))
 }
 
-func (h *OPDSHandler) PublicCover(c *gin.Context) {
-	comic, ok := getOPDSPublication(c.Param("id"))
-	if !ok || store.IsDrive115Comic(c.Param("id")) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Comic not found"})
-		return
-	}
-	thumbnail, mimeType, _, err := service.GetComicThumbnail(comic.ID)
-	if err != nil || len(thumbnail) == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Thumbnail unavailable"})
-		return
-	}
-	if jpegData, convertErr := service.ConvertOPDSImageToJPEG(thumbnail); convertErr == nil {
-		thumbnail = jpegData
-		mimeType = "image/jpeg"
-	}
-	h.renderOPDSImage(c, thumbnail, mimeType, 86400)
+func (h *OPDSHandler) LegacyComicCover(c *gin.Context) {
+	h.renderComicCover(c, c.Param("id"), true)
 }
 
 // GET /api/opds/work-cover/:id
@@ -1216,41 +1202,24 @@ func (h *OPDSHandler) UnitCover(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Unit cover unavailable"})
 		return
 	}
-	sum := sha256.Sum256(result.Data)
-	etag := fmt.Sprintf(`"%x"`, sum[:12])
-	c.Header("Cache-Control", "private, max-age=86400, must-revalidate")
-	c.Header("Vary", "Authorization, Cookie")
-	c.Header("ETag", etag)
-	if c.GetHeader("If-None-Match") == etag {
-		c.Status(http.StatusNotModified)
-		return
-	}
-	c.Data(http.StatusOK, "image/jpeg", result.Data)
+	h.renderOPDSImage(c, result.Data, "image/jpeg", 86400)
 }
 
-func (h *OPDSHandler) PublicUnitCover(c *gin.Context) {
-	comic, ok := getOPDSPublication(c.Param("id"))
-	if !ok || store.IsDrive115Comic(c.Param("id")) {
+func (h *OPDSHandler) LegacyUnitCover(c *gin.Context) {
+	if store.IsDrive115Comic(c.Param("id")) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Comic not found"})
 		return
 	}
-	page, err := strconv.Atoi(c.Query("page"))
-	if err != nil || page < 0 || page >= comic.PageCount {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page"})
-		return
-	}
-	result, err := service.GetOPDSPSEPageImage(comic.ID, page, 0)
-	if err != nil || result == nil || len(result.Data) == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Unit cover unavailable"})
-		return
-	}
-	c.Header("Cache-Control", "public, max-age=86400")
-	c.Data(http.StatusOK, "image/jpeg", result.Data)
+	h.UnitCover(c)
 }
 
 func (h *OPDSHandler) renderCover(c *gin.Context, comicID string) {
+	h.renderComicCover(c, comicID, false)
+}
+
+func (h *OPDSHandler) renderComicCover(c *gin.Context, comicID string, legacy bool) {
 	comic, ok := getOPDSPublication(comicID)
-	if !ok {
+	if !ok || (legacy && store.IsDrive115Comic(comicID)) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Comic not found"})
 		return
 	}
@@ -1261,6 +1230,11 @@ func (h *OPDSHandler) renderCover(c *gin.Context, comicID string) {
 	if err != nil || len(thumbnail) == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Thumbnail unavailable"})
 		return
+	}
+	if legacy || c.Query("v") == "jpeg2" {
+		if jpegData, convertErr := service.ConvertOPDSImageToJPEG(thumbnail); convertErr == nil {
+			thumbnail, mimeType = jpegData, "image/jpeg"
+		}
 	}
 	h.renderOPDSImage(c, thumbnail, mimeType, 300)
 }

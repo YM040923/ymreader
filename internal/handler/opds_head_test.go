@@ -74,6 +74,9 @@ func TestOPDSHeadMatchesGetWithoutResponseBody(t *testing.T) {
 		"/api/opds/cover/" + comicID,
 		"/api/opds/work-cover/" + works[0].ID,
 		"/api/opds/unit-cover/" + comicID + "?page=0",
+		"/api/opds/public-cover/" + comicID,
+		"/api/opds/public-work-cover/" + works[0].ID,
+		"/api/opds/public-unit-cover/" + comicID + "?page=0",
 		"/api/opds/stream/" + comicID + "?page=0",
 		"/api/opds/units/" + works[0].Units[0].ID + "/download",
 	}

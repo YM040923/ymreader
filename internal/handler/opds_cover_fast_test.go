@@ -79,7 +79,7 @@ func TestShelfWorkCoverUsesViewPermissionBeforeCache(t *testing.T) {
 	if w := performAuthedRequest(r, http.MethodGet, work.CoverURL, nil, ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous cover status=%d", w.Code)
 	}
-	for _, path := range []string{"/api/opds/work-cover/" + id, "/api/opds/download/cover-2", "/api/comics/cover-2/download"} {
+	for _, path := range []string{"/api/opds/work-cover/" + id, "/api/opds/public-work-cover/" + id, "/api/opds/download/cover-2", "/api/comics/cover-2/download"} {
 		if w := performAuthedRequest(r, http.MethodGet, path, nil, cookie); w.Code != http.StatusForbidden {
 			t.Fatalf("view-only %s status=%d body=%s", path, w.Code, w.Body.String())
 		}

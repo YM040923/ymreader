@@ -6,7 +6,7 @@ YMReader 的网页端和客户端共用一套书库。下表列出本分支的�
 |---|---|---|
 | 原生阅读 | `GET /api/works`、`GET /api/reading/:id/marks`、`GET /api/reading/preferences` | 文件页码从 0 开始，标记按账号和种类隔离 |
 | 原版客户端 | `GET /upstream/api/comics?seriesView=true`、`GET /upstream/api/comics/:id/bookmarks` | 客户端地址只加 `/upstream`，按章节换算书签和进度 |
-| Komga | `GET /api/v1/series/:id/books`、`GET/PATCH/DELETE /api/v1/books/:id/read-progress` | 页码从 1 开始，合订本使用分话 ID |
+| Komga | `GET /api/v1/series/:id/books`、`GET/PATCH/DELETE /api/v1/books/:id/read-progress` | 页码从 1 开始，合订本使用分话 ID；CBZ/RAR、PDF 和 EPUB 返回对应媒体类型 |
 | OPDS | `GET /api/opds` | 目录、连读及已有进度，不支持进度回写 |
 | 115 | `GET /api/admin/drive115/status`、`GET /api/admin/drive115/libraries/:id/sync` | 管理员查看状态；POST 同步或补齐会访问网盘 |
 | 巡检 | `GET /api/admin/data-qa/issues`、`POST /api/admin/data-qa/fix-preview` | 管理员核对明细与指定记录的修复计划 |
@@ -794,9 +794,9 @@ Content-Type: application/json
 - **媒体类型**：CBZ/ZIP、CBR/RAR、CB7/7Z 和 PDF 分别使用 `application/vnd.comicbook+zip`、`application/x-cbr`、`application/x-cb7` 和 `application/pdf`；EPUB、MOBI、AZW3、TXT 和 HTML/HTM 分别使用 `application/epub+zip`、`application/x-mobipocket-ebook`、`application/vnd.amazon.mobi8-ebook`、`text/plain` 和 `text/html`。
 - **权限**：OPDS 是获取目录，只返回当前用户拥有 `canDownload` 权限的书库内容。公开书库或仅有 `canView` 权限不会自动获得 OPDS 下载权限。
 - **Series 兼容**：`/api/opds/series` 不再建立另一套聚合结果，而是统一 Work 目录的兼容别名。`/api/opds/series/:id` 收到 Work ID 时返回同一 Unit Feed；收到旧 ComicSeries ID 时仍按旧结构返回，避免已有客户端书签立即失效。
-- **直链保护**：Work 列表、Unit Feed、封面、PSE 和下载都以当前用户的 `canDownload` 书库集合为边界。没有任何下载权限时返回空目录，不会退回全库；公开或仅可查看书库不会泄漏。封面、PSE 与下载接口还会再次校验漫画、书库状态和下载权限。
+- **直链保护**：没有下载权限时，Work 列表和 Unit Feed 返回空目录。封面、逐页阅读和下载接口会再次检查书库状态与下载权限。客户端请求封面时也要携带认证信息，否则即使目录加载成功，封面仍会返回 `401`。
 - **OPDS-PSE 1.2**：可逐页阅读的漫画条目提供 `rel=http://vaemendis.net/opds-pse/stream` 链接和 `pse:count` 页数。普通 CBZ/ZIP/PDF Unit 保留物理文件 acquisition；单个 ZIP/CBZ 内拆出的虚拟 Unit 仅发布带 `startPage/pageCount` 的 PSE，不重复发布多个指向同一整包文件的下载链接。
-- **封面**：Work 条目使用 `/api/opds/work-cover/:workId`；普通物理 Unit 使用 Comic 封面；ZIP/CBZ 内部 Unit 使用 `/api/opds/unit-cover/:comicId?page=:startPage`，因此不同章节不会全部指向同一张整包封面。
+- **封面**：作品和单文件作品的目录条目使用 `/api/opds/work-cover/:workId`，多文件作品的分册使用 `/api/opds/cover/:comicId`，ZIP/CBZ 内部章节使用 `/api/opds/unit-cover/:comicId?page=:startPage`。旧版 `/public-cover/`、`/public-unit-cover/` 和 `/public-work-cover/` 路径仍需认证，不用于 115 书库。
 - **逐页范围**：PSE 链接只提供给 `Comic.type=comic`、`pageCount>0` 且可按图片页面解析的 CBZ/ZIP、CBR/RAR、CB7/7Z、PDF，以及已识别为图片漫画的 EPUB、MOBI、AZW3。文本小说、TXT 和 HTML 仍可通过原始 acquisition 链接下载，但不会发布 PSE 链接。
 - **内部 Unit 页窗口**：单 ZIP/CBZ 内部 Unit 的 PSE 模板会附带 `startPage` 和 `pageCount`。客户端仍从 `page=0` 开始请求；服务端将其映射到物理 Comic 的 `startPage + page`，并禁止越过该 Unit 的 `pageCount`。
 - **逐页图片**：`/api/opds/stream/:id` 固定返回 `image/jpeg`。JPEG 原页在无需缩小时直接返回；其他图片格式和 PDF 渲染结果会保持宽高比转换为 JPEG，不放大、不裁剪。
