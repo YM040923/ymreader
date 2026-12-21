@@ -2,7 +2,7 @@
 
 English · [简体中文](./INSTALL.md)
 
-These commands are for **new installations**. Start in the complete [YMReader source tree](https://github.com/YM040923/ymreader) and choose one method. The Compose project and container are named `ymreader`. Host port `6682` maps to container port `3000`.
+For a **new installation**, choose a method available on [YMReader Releases](https://github.com/YM040923/ymreader/releases). Native fnOS packages run on `6683` without Docker. In Docker the Compose project and container are named `ymreader`. Host port `6682` maps to container port `3000`.
 
 **Existing users:** keep your current configuration, port, database filename and mounts. Do not replace a working configuration with a new template. Never migrate, merge or share the original NowenReader database, cache or library. Back up your application data and books and verify actual mounts before updating. `/data/nowen-reader.db` inside the container is a compatibility path, not a connection to another instance.
 
@@ -18,17 +18,13 @@ docker compose up -d --build
 
 This builds directly from source for the host architecture. It still requires base images and dependencies. Repeat after updating the source. If dependency downloads fail, configure the `NPM_REGISTRY`, `GOPROXY` or `APK_FALLBACK` build arguments as needed without disabling verification.
 
-## Published stable image
+## Prebuilt images and offline installation
 
-Use this method only after confirming the image and target architecture in [YMReader releases](https://github.com/YM040923/ymreader/releases). The repository is `ghcr.io/ym040923/ymreader`; `vX.Y.Z` describes the tag format, not an available release. Set the Compose project variable `YMREADER_VERSION` to the actual published number without `v`. In Bash:
+- **Online:** download `compose.yml` from a release into an empty folder and run `docker compose up -d` there. It pins the published version and requires no compiler.
+- **Offline:** download `compose.offline.yml` and the matching `linux-amd64` or `linux-arm64` archive from the same release. Import with `docker load -i <archive.tar.gz>` (replace the placeholder), then run `docker compose -f compose.offline.yml up -d`. This template never pulls the image.
+- **Repository templates:** `docker compose -f docker-compose.prod.yml up -d` uses GHCR `latest` by default. Set `YMREADER_VERSION` without `v` to pin a version, or use `YMREADER_IMAGE` to override the full image reference with one from the release, including Docker Hub when available.
 
-```bash
-read -r -p 'Published version X.Y.Z: ' YMREADER_VERSION
-export YMREADER_VERSION
-docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
-```
-
-Production, NAS and fnOS templates stop if the version is missing. To update, verify the new release and your backups, change the variable and repeat `pull` and `up -d` with the same file.
+Before updating, verify backups and the target version. Preserve the original mounts and project directory.
 
 ## NAS and fnOS
 
@@ -39,7 +35,7 @@ For a confirmed stable image, choose one of these files instead of the productio
 | `docker-compose.nas.yml` | `/volume1/docker/ymreader` | `docker compose -f docker-compose.nas.yml up -d` |
 | `docker-compose.fnos.yml` | `/vol1/1000/docker/ymreader` | `docker compose -f docker-compose.fnos.yml up -d` |
 
-Docker selects the architecture. The fnOS Compose file and [App Center FPK](./FNOS-APP.md) use the same container name and port; do not deploy both. Adjust the NAS templates' 512 MB memory limit to suit your device.
+Docker selects the architecture when pulling. The [native FPK](./FNOS-APP.md) runs independently of Docker. Choose the correct `x86_64` or `arm64` build, install it in App Center, then open the desktop shortcut. Its `ymreader-native` share has `comics` and `novels` folders. Existing data is not migrated. Adjust the Docker templates' 512 MB memory limit to suit your device.
 
 ### Storage and permissions
 

@@ -38,7 +38,24 @@ def metadata(env, commit):
     }
 
 
+def write_compose(folder, tag):
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:local|(?:alpha|beta|rc)\.[1-9][0-9]*))?", tag):
+        raise ValueError("Invalid image tag")
+    template = Path(__file__).resolve().parents[1] / "docker-compose.prod.yml"
+    text = template.read_text(encoding="utf-8")
+    body = text[text.index("name: ymreader"):]
+    image, count = re.subn(r"(?m)^    image: .+$", f"    image: ymreader:{tag}\n    pull_policy: never", body)
+    if count != 1:
+        raise ValueError("Expected one Compose image")
+    (folder / "compose.offline.yml").write_text(image, encoding="utf-8", newline="\n")
+    online = re.sub(r"(?m)^    image: .+$", f"    image: ghcr.io/ym040923/ymreader:{tag}", body)
+    (folder / "compose.yml").write_text(online, encoding="utf-8", newline="\n")
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "compose":
+        write_compose(Path(sys.argv[2]), sys.argv[3])
+        return 0
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     try:
         values = metadata(os.environ, commit)

@@ -3,10 +3,25 @@
 YMReader 是由 YM040923 独立维护的自托管漫画与小说阅读平台。Go 后端内嵌 Web 前端，默认使用 SQLite。支持漫画与小说扫描、标签与收藏、阅读进度同步、OPDS、多用户书库权限和可选 AI 服务。
 
 - [项目主页](https://github.com/YM040923/ymreader) · [问题反馈](https://github.com/YM040923/ymreader/issues) · [安装指南](./docs/INSTALL.md)
-- 本项目的发布镜像仓库为 `ghcr.io/ym040923/ymreader`。此文件名沿用旧版，不代表已在 Docker Hub 或 GHCR 发布。
+- 镜像支持 Linux amd64 和 arm64。以 [Release](https://github.com/YM040923/ymreader/releases) 中列出的 Docker Hub 或 GHCR 完整地址为准，不要仅凭同名搜索结果安装。飞牛也可选[原生版](./docs/FNOS-APP.md)。
 - 感谢原作者 cropflre 和 [Nowen Reader](https://github.com/cropflre/nowen-reader) 贡献者，沿用 [GPL-3.0](./LICENSE)。本分支的发布和支持由 YM040923 负责。
 
-## 新安装：从本地源码构建
+## 在线安装
+
+在发布页下载 `compose.yml`，放到新目录，执行 `docker compose up -d`。默认地址为 `http://localhost:6682`。该文件固定对应版本，不要求用户自己编译。
+
+## 离线安装
+
+从同一版本下载 `compose.offline.yml` 和对应架构的 `ymreader-v版本-linux-amd64.tar.gz` 或 `ymreader-v版本-linux-arm64.tar.gz`。前者适合 Intel/AMD 64 位处理器，后者适合 ARM64。核对对应架构的 SHA256SUMS 后，把镜像压缩包改名为 `ymreader.tar.gz`，执行：
+
+```bash
+docker load -i ymreader.tar.gz
+docker compose -f compose.offline.yml up -d
+```
+
+也可在 NAS 的容器管理器导入镜像并导入同版离线 Compose。模板固定本地标签 `ymreader:v版本`，不会在线拉取。若提示找不到镜像，先核对导入的架构和版本是否一致。
+
+## 从本地源码构建
 
 在 YMReader 完整源码根目录运行，**不需要已有的 YMReader 镜像**：
 
@@ -45,7 +60,7 @@ export YMREADER_VERSION
 docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
 ```
 
-NAS 和飞牛分别改用 `docker-compose.nas.yml`、`docker-compose.fnos.yml`，请先修改卷路径和权限。Docker 自动匹配架构。上述三份模板不提供默认标签，未设置版本时停止。更新时先核实新版本，修改变量后用同一份文件重新拉取并启动。本地构建用户更新源码后重新运行 `docker compose up -d --build`。
+NAS 和飞牛分别改用 `docker-compose.nas.yml`、`docker-compose.fnos.yml`，请先修改卷路径和权限。Docker 自动匹配架构。三份模板未设置版本时使用 GHCR 的 `latest`；`YMREADER_IMAGE` 可指定发布页列出的完整镜像名（优先于 `YMREADER_VERSION`）。更新时先备份，核实新版本后用原文件重新拉取并启动。
 
 ## 挂载与权限
 

@@ -26,7 +26,15 @@
 
 ## 第一次安装
 
-**新安装建议用 `main` 的源码构建。** 需要 Git、Docker 和 Compose V2。首次构建会下载基础镜像及依赖，无需预先拉取 YMReader 镜像。
+先打开 [下载与安装包](https://github.com/YM040923/ymreader/releases)，按设备选一种方式。没有对应附件时，可用下方源码构建。
+
+| 环境 | 安装方式 | 默认端口 |
+| --- | --- | --- |
+| 飞牛 fnOS | 下载 `ymreader-native` 的 `x86_64` 或 `arm64` 原生 FPK，在应用中心手动安装，[无需 Docker](./docs/FNOS-APP.md) | `6683` |
+| Docker | 下载 `compose.yml`，在所在目录执行 `docker compose up -d`，自动匹配架构 | `6682` |
+| 拉不到镜像 | 下载对应 `linux-amd64` 或 `linux-arm64` 的 `.tar.gz` 和 `compose.offline.yml`，按[离线安装](./DOCKERHUB.md)导入 | `6682` |
+
+**从源码构建**（需 Git、Docker 和 Compose V2）：
 
 ```sh
 git clone --branch main https://github.com/YM040923/ymreader.git
@@ -34,8 +42,8 @@ cd ymreader
 docker compose up -d --build
 ```
 
-1. 在部署主机打开 `http://localhost:6682`。远程访问请将 `localhost` 换成主机地址。首次启动先在可信网络创建管理员账号，再决定是否开放注册。
-2. 把有权使用的漫画放进 `ymreader-storage/comics`，小说放进 `ymreader-storage/novels`。已有藏书可额外挂载，在「设置 → 书库管理」选择**容器内路径**。
+1. 飞牛原生版从桌面打开，Docker 版访问 `http://localhost:6682`。远程访问请将 `localhost` 换成主机地址。首次启动先在可信网络创建管理员账号，再决定是否开放注册。
+2. 在飞牛的 `ymreader-native` 共享目录或 Docker 的 `ymreader-storage` 目录下，漫画放 `comics`，小说放 `novels`。已有藏书先授权或挂载，再到「设置 → 书库管理」选择应用能访问的路径。
 3. 在「设置 → 元数据刮削」调整来源。使用 115 或外部 AI 服务不是本地阅读的前提。
 
 [安装指南](./docs/INSTALL.md)包含 NAS、子路径和二进制构建方法。另见[容器说明](./DOCKERHUB.md)和[飞牛应用包](./docs/FNOS-APP.md)。镜像模板、版本标签和客户端源码不等于正式安装包；只有[本项目 Releases](https://github.com/YM040923/ymreader/releases) 实际列出的产物才是对应版本的公开发行物。

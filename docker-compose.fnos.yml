@@ -1,13 +1,13 @@
 # YMReader 飞牛普通 Compose 新安装（非 FPK）：核对实际卷、用户目录和授权。
-# 在项目环境中设置 YMREADER_VERSION 为已发布稳定版 X.Y.Z（不带 v），由 Docker 匹配架构。
+# 默认使用 GHCR 的 latest；YMREADER_VERSION 可固定 X.Y.Z，YMREADER_IMAGE 可指定完整镜像名。
 # docker compose -f docker-compose.fnos.yml up -d
 # 未发布时，在完整源码根目录调整 docker-compose.yml 的挂载后执行 docker compose up -d --build
 # 已有实例保留原配置及挂载；不要迁移、共用或合并原版数据库、缓存及书库。
-# 访问 http://飞牛IP:6682，勿与同名 FPK 同时部署。
+# 访问 http://飞牛IP:6682。原生 FPK 使用 6683，不要共用可写目录。
 name: ymreader
 services:
   ymreader:
-    image: "ghcr.io/ym040923/ymreader:v${YMREADER_VERSION:?Set published stable X.Y.Z or build from source with docker-compose.yml}"
+    image: "${YMREADER_IMAGE:-ghcr.io/ym040923/ymreader:${YMREADER_VERSION:+v}${YMREADER_VERSION:-latest}}"
     container_name: ymreader
     restart: unless-stopped
     ports:

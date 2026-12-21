@@ -1,0 +1,70 @@
+#!/bin/bash
+set -eu
+umask 077
+: "${TRIM_APPDEST:?}" "${TRIM_PKGVAR:?}"
+export PATH="$TRIM_APPDEST/bin:/usr/local/bin:/usr/bin:/bin"
+server="$TRIM_APPDEST/bin/ymreader"
+pidfile="$TRIM_PKGVAR/ymreader.pid"
+log="$TRIM_PKGVAR/ymreader.log"
+
+running() {
+    [[ -f "$pidfile" ]] && read -r pid < "$pidfile" && [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+        [[ "/proc/$pid/exe" -ef "$server" ]]
+}
+
+ready() (
+    exec 8<>"/dev/tcp/127.0.0.1/$PORT" || exit 1
+    printf 'GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&8
+    read -r -t 1 status <&8 && [[ "$status" = HTTP/*' 200 '* ]]
+)
+
+case "${1:-}" in
+    start)
+        exec 9>"$TRIM_PKGVAR/ymreader.lock"
+        flock -x 9
+        if running; then exit 0; fi
+        : "${TRIM_DATA_SHARE_PATHS:?}" "${TRIM_SERVICE_PORT:?}"
+        [[ "$TRIM_SERVICE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || exit 1
+        ((TRIM_SERVICE_PORT <= 65535 && EUID != 0)) || exit 1
+        books=${TRIM_DATA_SHARE_PATHS%%:*}
+        [[ "$books" = /* && "$books" != / && -d "$books" && -x "$server" ]]
+        export PORT="$TRIM_SERVICE_PORT" GIN_MODE=release HOME="$TRIM_PKGVAR"
+        export TZ="${TZ:-${TRIM_SYS_TIMEZONE:-Asia/Shanghai}}"
+        export DATA_DIR="$TRIM_PKGVAR/cache" DATABASE_URL="$TRIM_PKGVAR/data/ymreader.db"
+        export COMICS_DIR="$books/comics" NOVELS_DIR="$books/novels"
+        export XDG_CACHE_HOME="$DATA_DIR" TMPDIR="$TRIM_PKGVAR/tmp"
+        mkdir -p "$TRIM_PKGVAR/data" "$DATA_DIR/thumbnails" "$DATA_DIR/pages" "$TMPDIR"
+        (umask 002; mkdir -p "$COMICS_DIR" "$NOVELS_DIR")
+        cd "$TRIM_PKGVAR"
+        "$server" 9>&- </dev/null >>"$log" 2>&1 &
+        pid=$!
+        printf '%s\n' "$pid" > "$pidfile"
+        for ((i=0; i<120; i++)); do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            if running && ready 2>/dev/null; then
+                running && exit 0
+            fi
+            sleep 0.25
+        done
+        if running; then kill -TERM "$pid"; fi
+        printf 'YMReader 启动失败，请检查端口、数据目录权限和日志：%s\n' "$log" >&2
+        exit 1
+        ;;
+    stop)
+        exec 9>"$TRIM_PKGVAR/ymreader.lock"
+        flock -x 9
+        if running; then
+            kill -TERM "$pid"
+            for ((i=0; i<140; i++)); do
+                if ! running; then break; fi
+                sleep 0.25
+            done
+            if running; then exit 1; fi
+        fi
+        rm -f -- "$pidfile"
+        ;;
+    status)
+        running || exit 3
+        ;;
+    *) exit 1 ;;
+esac

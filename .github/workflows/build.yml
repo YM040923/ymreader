@@ -1,4 +1,4 @@
-name: Release Docker & Android
+name: Release YMReader (Docker, native fnOS, optional Android)
 
 on:
   push:
@@ -39,6 +39,9 @@ jobs:
       build_time: ${{ steps.meta.outputs.build_time }}
       publish: ${{ steps.meta.outputs.publish }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      android: ${{ steps.channels.outputs.android }}
+      sign_fpk: ${{ steps.channels.outputs.sign_fpk }}
+      hub: ${{ steps.channels.outputs.hub }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate version and publication request
@@ -49,6 +52,33 @@ jobs:
           INPUT_PUBLISH: ${{ inputs.publish }}
           BUILD_NUMBER_BASE: ${{ vars.ANDROID_BUILD_NUMBER_BASE || '1000' }}
         run: python3 scripts/release-metadata.py
+      - name: Select configured distribution channels
+        id: channels
+        env:
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+          HAVE_APK: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAVE_KEY: ${{ secrets.FNOS_SIGNING_KEY_BASE64 != '' }}
+          HAVE_CERT: ${{ secrets.FNOS_SIGNING_CERT_BASE64 != '' }}
+          HAVE_HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          echo "android=$HAVE_APK" >> "$GITHUB_OUTPUT"
+          if [[ "$HAVE_KEY" != "$HAVE_CERT" ]]; then
+            echo '::error::Configure both fnOS signing secrets or neither.'; exit 1
+          fi
+          if [[ "$PUBLISH" == true && "$HAVE_KEY" == true ]]; then
+            echo 'sign_fpk=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'sign_fpk=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Unsigned fnOS packages are for local testing only, never attached to a Release.'
+          fi
+          if [[ -z "$HUB_USER" && "$HAVE_HUB_TOKEN" == false ]]; then
+            echo '::notice::Docker Hub is not configured. Publishing to GHCR only.'
+          elif [[ "$HUB_USER" =~ ^[a-z0-9][a-z0-9_-]*$ && "$HAVE_HUB_TOKEN" == true ]]; then
+            echo "hub=$HUB_USER/ymreader" >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN together.'; exit 1
+          fi
       - name: Check publication credentials and existing release
         if: steps.meta.outputs.publish == 'true'
         env:
@@ -79,6 +109,7 @@ jobs:
 
   android:
     needs: metadata
+    if: needs.metadata.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -172,6 +203,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
+          provenance: false
           outputs: type=oci,dest=${{ runner.temp }}/nowen-reader-image.tar
           build-args: |
             VERSION=${{ needs.metadata.outputs.tag }}
@@ -192,7 +224,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/source"
           git archive --format=tar.gz --prefix="ymreader-${TAG}/" --output="$RUNNER_TEMP/source/ymreader-${TAG}-source.tar.gz" "$COMMIT"
           cp LICENSE THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/source/"
-          (cd "$RUNNER_TEMP/source" && sha256sum *.tar.gz LICENSE THIRD_PARTY_NOTICES.md > source-SHA256SUMS)
+          python3 scripts/release-metadata.py compose "$RUNNER_TEMP/source" "$TAG"
+          (cd "$RUNNER_TEMP/source" && sha256sum *.tar.gz *.yml LICENSE THIRD_PARTY_NOTICES.md > source-SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: release-source
@@ -212,9 +245,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  packages:
+    needs: [metadata, docker]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-container
+          path: ${{ runner.temp }}/container
+      - name: Verify source image and install packaging tools
+        run: |
+          (cd "$RUNNER_TEMP/container" && sha256sum -c container-SHA256SUMS)
+          sudo apt-get update
+          sudo apt-get install -y skopeo python3-venv
+          bash scripts/fpk/native/fetch-fnpack.sh "$RUNNER_TEMP/fnpack-1.3.4"
+          python3 -m venv "$RUNNER_TEMP/fpk-venv"
+          "$RUNNER_TEMP/fpk-venv/bin/python" -m pip install --require-hashes -r scripts/fpk/native/requirements.txt
+          echo "$RUNNER_TEMP/fpk-venv/bin" >> "$GITHUB_PATH"
+      - name: Export the matching Docker archive and prepare the native package
+        env:
+          ARCH: ${{ matrix.arch }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          COMMIT: ${{ needs.metadata.outputs.commit }}
+        run: bash scripts/package-server.sh export
+      - name: Build and verify native fnOS package
+        env:
+          ARCH: ${{ matrix.arch }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          SIGN_FPK: ${{ needs.metadata.outputs.sign_fpk }}
+          FNOS_KEY: ${{ needs.metadata.outputs.sign_fpk == 'true' && secrets.FNOS_SIGNING_KEY_BASE64 || '' }}
+          FNOS_CERT: ${{ needs.metadata.outputs.sign_fpk == 'true' && secrets.FNOS_SIGNING_CERT_BASE64 || '' }}
+        run: bash scripts/package-server.sh package
+      - name: Test the packaged application and hash all outputs
+        env:
+          ARCH: ${{ matrix.arch }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          SIGN_FPK: ${{ needs.metadata.outputs.sign_fpk }}
+        run: bash scripts/package-server.sh check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist/server/ymreader-*-linux-*.tar.gz
+            dist/server/*-SHA256SUMS
+            dist/server/ymreader-native-*.fpk
+            !dist/server/*-unsigned*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
   publish:
-    needs: [metadata, server-test, android, docker]
-    if: needs.metadata.outputs.publish == 'true'
+    needs: [metadata, server-test, android, docker, packages]
+    if: >-
+      ${{ !cancelled() && needs.metadata.outputs.publish == 'true' &&
+      needs.server-test.result == 'success' && needs.docker.result == 'success' &&
+      needs.packages.result == 'success' && (needs.android.result == 'success' ||
+      (needs.metadata.outputs.android == 'false' && needs.android.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -222,9 +318,15 @@ jobs:
       packages: write
     steps:
       - uses: actions/download-artifact@v4
+        if: needs.android.result == 'success'
         with:
           name: release-android
           path: artifacts/android
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: artifacts/server
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
           name: release-container
@@ -232,16 +334,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release-metadata
-          path: artifacts/android
+          path: artifacts/metadata
       - uses: actions/download-artifact@v4
         with:
           name: release-source
           path: artifacts/source
       - name: Verify downloaded artifacts
+        env:
+          ANDROID: ${{ needs.metadata.outputs.android }}
+          SIGNED: ${{ needs.metadata.outputs.sign_fpk }}
+          TAG: ${{ needs.metadata.outputs.tag }}
         run: |
-          (cd artifacts/android && sha256sum -c SHA256SUMS)
+          if [ "$ANDROID" = true ]; then (cd artifacts/android && sha256sum -c SHA256SUMS); fi
           (cd artifacts/container && sha256sum -c container-SHA256SUMS)
           (cd artifacts/source && sha256sum -c source-SHA256SUMS)
+          cd artifacts/server
+          sha256sum -c amd64-SHA256SUMS arm64-SHA256SUMS
+          test -s "ymreader-$TAG-linux-amd64.tar.gz" && test -s "ymreader-$TAG-linux-arm64.tar.gz"
+          if [ "$SIGNED" = true ]; then
+            test -s "ymreader-native-$TAG-x86_64.fpk" && test -s "ymreader-native-$TAG-arm64.fpk"
+          fi
       - name: Verify the remote tag still identifies the built commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -266,18 +378,32 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - uses: docker/login-action@v3
+        if: needs.metadata.outputs.hub != ''
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Install container archive publisher
         run: |
           sudo apt-get update
           sudo apt-get install -y skopeo
-      - name: Publish the verified archive to this repository's GHCR namespace
+      - name: Publish the verified multi-platform archive and check public pulls
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
+          HUB_IMAGE: ${{ needs.metadata.outputs.hub }}
         run: |
-          ghcr_image="ghcr.io/${REPOSITORY,,}"
-          skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
-            oci-archive:artifacts/container/nowen-reader-image.tar "docker://$ghcr_image:$RELEASE_TAG"
+          images=("ghcr.io/${REPOSITORY,,}")
+          if [[ -n "$HUB_IMAGE" ]]; then images+=("docker.io/$HUB_IMAGE"); fi
+          for image in "${images[@]}"; do
+            skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+              oci-archive:artifacts/container/nowen-reader-image.tar "docker://$image:$RELEASE_TAG"
+            skopeo inspect --no-creds --raw "docker://$image:$RELEASE_TAG" | \
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]' >/dev/null || {
+                echo "::error::Check $image package visibility and anonymous access before releasing."; exit 1;
+              }
+          done
       - name: Create the matching GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -285,18 +411,37 @@ jobs:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
           COMMIT: ${{ needs.metadata.outputs.commit }}
           PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
+          ANDROID: ${{ needs.metadata.outputs.android }}
+          SIGNED_FPK: ${{ needs.metadata.outputs.sign_fpk }}
+          HUB_IMAGE: ${{ needs.metadata.outputs.hub }}
         run: |
           flags=(--latest)
           if [ "$PRERELEASE" = true ]; then flags=(--prerelease --latest=false); fi
-          gh release create "$RELEASE_TAG" artifacts/android/* artifacts/source/* \
-            --verify-tag --target "$COMMIT" --generate-notes "${flags[@]}"
-      - uses: docker/setup-buildx-action@v3
-        if: needs.metadata.outputs.prerelease == 'false'
-      - name: Promote a completed stable release to latest
+          assets=(artifacts/source/* artifacts/metadata/release-info.json artifacts/server/{amd64,arm64}-SHA256SUMS)
+          for arch in amd64 arm64; do assets+=("artifacts/server/ymreader-$RELEASE_TAG-linux-$arch.tar.gz"); done
+          if [ "$ANDROID" = true ]; then assets+=(artifacts/android/*); fi
+          if [ "$SIGNED_FPK" = true ]; then
+            for arch in x86_64 arm64; do assets+=("artifacts/server/ymreader-native-$RELEASE_TAG-$arch.fpk"); done
+          fi
+          ghcr_image="ghcr.io/${GH_REPO,,}"
+          {
+            if [[ -n "$HUB_IMAGE" ]]; then printf 'Docker Hub：`docker pull %s:%s`\n\n' "$HUB_IMAGE" "$RELEASE_TAG"; fi
+            printf 'GHCR：`docker pull %s:%s`\n\n' "$ghcr_image" "$RELEASE_TAG"
+            printf '离线安装：选择 linux-amd64 或 linux-arm64 镜像和 compose.offline.yml。\n\n'
+            if [[ "$SIGNED_FPK" == true ]]; then printf '飞牛原生版：按设备选择 x86_64 或 arm64 FPK，默认端口 6683，无需 Docker。\n'; fi
+          } > "$RUNNER_TEMP/install.txt"
+          gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --target "$COMMIT" \
+            --notes-file "$RUNNER_TEMP/install.txt" --generate-notes "${flags[@]}"
+      - name: Promote only completed stable releases to latest
         if: needs.metadata.outputs.prerelease == 'false'
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
+          HUB_IMAGE: ${{ needs.metadata.outputs.hub }}
         run: |
-          ghcr_image="ghcr.io/${REPOSITORY,,}"
-          docker buildx imagetools create --tag "$ghcr_image:latest" "$ghcr_image:$RELEASE_TAG"
+          images=("ghcr.io/${REPOSITORY,,}")
+          if [[ -n "$HUB_IMAGE" ]]; then images+=("docker.io/$HUB_IMAGE"); fi
+          for image in "${images[@]}"; do
+            skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+              "docker://$image:$RELEASE_TAG" "docker://$image:latest"
+          done

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and inspect a Docker-based fnOS package using the official fnpack."""
+"""Build a native fnOS package from a Linux rootfs or the legacy Docker template."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -29,8 +29,8 @@ def validate_image(version, image):
         raise ValueError(f"Pass --image {prefix}<registry digest of your published build>")
 
 
-def read_description(branding):
-    lines = (HERE / "app-description.html").read_text(encoding="utf-8").splitlines()
+def read_description(branding, filename="app-description.html"):
+    lines = (HERE / filename).read_text(encoding="utf-8").splitlines()
     description = "".join(line.strip() for line in lines)
     for key in ("appname", "service_port"):
         description = description.replace("{{" + key.upper() + "}}", branding[key])
@@ -88,7 +88,7 @@ def resolve_branding(release, appname=None, display_name=None, port=None, icon_p
     return branding
 
 
-def render_templates(source, version, image, description, branding, platform="all"):
+def render_templates(source, version, image, description, branding, platform="all", files=TEMPLATE_FILES):
     replacements = {
         "VERSION": version,
         "DESCRIPTION": description,
@@ -96,7 +96,7 @@ def render_templates(source, version, image, description, branding, platform="al
         "PLATFORM": platform,
         **{key.upper(): value for key, value in branding.items()},
     }
-    for name in TEMPLATE_FILES:
+    for name in files:
         path = source / name
         text = path.read_text(encoding="utf-8")
         for key, value in replacements.items():
@@ -111,8 +111,10 @@ def normalize_modes(source):
     # 0700 umask (manifest, config, icons) must not stay private to the builder.
     for path in source.rglob("*"):
         path.chmod(0o755 if path.is_dir() else 0o644)
-    for path in (source / "cmd").iterdir():
-        path.chmod(0o755)
+    for folder in (source / "cmd", source / "app/bin", source / "app/runtime"):
+        if folder.is_dir():
+            for path in folder.iterdir():
+                path.chmod(0o755)
 
 
 def verify_package(package, version, image, description, branding, platform="all"):
@@ -175,37 +177,88 @@ def verify_package(package, version, image, description, branding, platform="all
                 raise ValueError(f"Invalid lifecycle script permissions or line endings: {name}")
 
 
+def native_manifest_version(version):
+    # fnpack 1.3.4 accepts only three numeric parts and an optional numeric revision.
+    match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-(local|alpha|beta|rc)(?:\.([1-9][0-9]*))?)?", version)
+    if not match:
+        raise ValueError("Invalid fnOS version")
+    base, channel, revision = match.groups()
+    if channel is None or channel == "local":
+        if revision:
+            raise ValueError("Unexpected local revision")
+        return base
+    if not revision or int(revision) > 999:
+        raise ValueError("FPK preview revision must be 1 to 999")
+    offset = {"alpha": 0, "beta": 1000, "rc": 2000}[channel]
+    return f"{base}-{offset + int(revision)}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fnpack", default=os.environ.get("FNPACK_BIN") or shutil.which("fnpack"))
     parser.add_argument("--out", type=Path, default=ROOT / "dist/fpk")
-    parser.add_argument("--version", required=True, help="Published stable version X.Y.Z (without v)")
-    parser.add_argument("--image", required=True, help=f"{IMAGE_REPO}:vX.Y.Z@sha256:<registry digest>")
+    parser.add_argument("--version", required=True, help="Version without leading v")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--image", help=f"Legacy Docker: {IMAGE_REPO}:vX.Y.Z@sha256:<registry digest>")
+    mode.add_argument("--rootfs", type=Path, help="Native: tar from docker export of the matching YMReader image")
+    parser.add_argument("--nosign", action="store_true", help="Unsigned local test package, not for release")
+    parser.add_argument("--key", type=Path)
+    parser.add_argument("--cert", type=Path)
     parser.add_argument("--appname", help="fnOS app name, e.g. ymreader")
     parser.add_argument("--display-name", help="Application center display name")
-    parser.add_argument("--port", type=int, help="Exposed service port; defaults to 6682")
+    parser.add_argument("--port", type=int, help="Service port: native 6683, legacy Docker 6682")
     parser.add_argument("--icon-prefix", help="Icon basename under docs/assets, without -N.png")
     parser.add_argument("--platform", choices=["x86", "arm", "all"], required=True,
                         help="fnOS platform label; declare only architectures the image actually supports")
     args = parser.parse_args()
     version, image = args.version, args.image
-    try:
-        validate_image(version, image)
-    except ValueError as error:
-        parser.error(str(error))
+    if args.rootfs:
+        if args.platform == "all" or not re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:local|(?:alpha|beta|rc)\.[1-9][0-9]*))?", version):
+            parser.error("A native package needs x86 or arm and a valid version")
+        if args.appname in ("ymreader", "nowen-reader"):
+            parser.error("Native packages need their own application ID")
+        args.appname = args.appname or "ymreader-native"
+        args.display_name = args.display_name or "YMReader 原生版"
+        if args.port is None:
+            args.port = 6683
+    else:
+        try:
+            validate_image(version, image)
+        except ValueError as error:
+            parser.error(str(error))
+    if bool(args.key) != bool(args.cert) or (args.nosign and args.key):
+        parser.error("Choose --nosign or provide both --key and --cert")
+    if os.name == "nt" and not args.nosign:
+        parser.error("For executable Linux permissions, sign on a Linux build host")
     if not args.fnpack:
         parser.error("Pass --fnpack /path/to/official/fnpack or set FNPACK_BIN")
     fnpack = str(Path(args.fnpack).resolve())
     branding = resolve_branding({}, args.appname, args.display_name, args.port, args.icon_prefix)
-    description = read_description(branding)
+    description = read_description(branding, "native/description.html" if args.rootfs else "app-description.html")
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     appname = branding["appname"]
     with tempfile.TemporaryDirectory(prefix=f"{appname}-fpk-") as temporary:
         temporary = Path(temporary)
         source = temporary / appname
-        shutil.copytree(HERE / "template", source)
-        render_templates(source, version, image, description, branding, args.platform)
+        (source / "wizard").mkdir(parents=True)
+        files = TEMPLATE_FILES
+        if args.rootfs:
+            from native.runtime import install_runtime
+            files = [name for name in TEMPLATE_FILES if not name.startswith("app/docker/")]
+        for name in files:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE / "template" / name, source / name)
+        if args.rootfs:
+            shutil.copyfile(HERE / "native/main", source / "cmd/main")
+            (source / "config/resource").write_text(json.dumps({"data-share": {"shares": [{"name": appname}]}}), encoding="utf-8")
+            (source / "config/privilege").write_text(json.dumps({"defaults": {"run-as": "package"}, "username": appname, "groupname": appname}), encoding="utf-8")
+            install_runtime(args.rootfs, source / "app", args.platform)
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                shutil.copyfile(ROOT / name, source / "app" / name)
+            shutil.copytree(ROOT / "licenses", source / "app/licenses")
+        manifest_version = native_manifest_version(version) if args.rootfs else version
+        render_templates(source, manifest_version, image or "", description, branding, args.platform, files)
         for path in (source / "cmd").iterdir():
             path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
             path.chmod(0o755)
@@ -220,23 +273,40 @@ def main():
         normalize_modes(source)
         tool = subprocess.run([fnpack, "--help"], check=True, capture_output=True, text=True).stdout
         print(tool.split("Usage:")[0].strip(), flush=True)
-        subprocess.run([fnpack, "build", "-d", str(source)], cwd=temporary, check=True)
+        command = [fnpack, "build", "-d", str(source)]
+        if args.nosign:
+            command.append("--nosign")
+        elif args.key:
+            command.extend(["--key", str(args.key.resolve(strict=True)), "--cert", str(args.cert.resolve(strict=True))])
+        subprocess.run(command, cwd=temporary, check=True)
         candidates = list(temporary.rglob("*.fpk"))
         if len(candidates) != 1:
             raise ValueError(f"Expected one generated FPK, found {len(candidates)}")
         package = candidates[0]
-        verify_package(package, version, image, description, branding, args.platform)
-        destination = args.out / f"{appname}-{version}.fpk"
+        if os.name == "nt" and args.nosign:
+            from native.runtime import windows_debug_modes
+            windows_debug_modes(package)
+        suffix = "-unsigned" if args.nosign else ""
+        if args.rootfs:
+            from native.runtime import verify_native
+            verify_native(package, source, args.platform, branding)
+            arch = {"x86": "x86_64", "arm": "arm64"}[args.platform]
+            destination = args.out / f"{appname}-v{version}-{arch}{suffix}.fpk"
+        else:
+            verify_package(package, version, image, description, branding, args.platform)
+            destination = args.out / f"{appname}-{version}{suffix}.fpk"
         shutil.copyfile(package, destination)
     digest = hashlib.sha256(destination.read_bytes()).hexdigest()
-    (args.out / "SHA256SUMS").write_text(f"{digest}  {destination.name}\n", encoding="utf-8", newline="\n")
-    metadata = {**branding, "version": version, "image": image, "platform": args.platform,
+    prefix = f"{destination.stem}-" if args.rootfs else ""
+    (args.out / (prefix + "SHA256SUMS")).write_text(f"{digest}  {destination.name}\n", encoding="utf-8", newline="\n")
+    metadata = {**branding, "version": version, "manifest_version": manifest_version, "image": image, "platform": args.platform,
+                "kind": "native" if args.rootfs else "docker", "signed": not args.nosign,
                 "package": destination.name,
                 "bytes": destination.stat().st_size,
                 "sha256": digest, "built_at": datetime.now(timezone.utc).isoformat(),
                 "fnpack": tool.split("Usage:")[0].strip(), "package_contents_verified": True,
                 "physical_fnos_acceptance": "not performed"}
-    (args.out / "package-info.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (args.out / (prefix + "package-info.json")).write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Verified: {destination}\nSHA-256: {digest}")
 
 

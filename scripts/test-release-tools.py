@@ -33,6 +33,21 @@ class ReleaseToolsTest(unittest.TestCase):
                 "GITHUB_REF_NAME": version, "GITHUB_RUN_NUMBER": "8"}, "abc")
             self.assertEqual((result["publish"], result["prerelease"]), ("true", prerelease))
 
+    def test_compose_assets_pin_same_release_and_offline_never_pulls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            release.write_compose(folder, "v1.2.3-rc.1")
+            online = (folder / "compose.yml").read_text(encoding="utf-8")
+            offline = (folder / "compose.offline.yml").read_text(encoding="utf-8")
+            self.assertIn("image: ghcr.io/ym040923/ymreader:v1.2.3-rc.1", online)
+            self.assertIn("image: ymreader:v1.2.3-rc.1\n    pull_policy: never", offline)
+            self.assertNotIn("ghcr.io", offline)
+            for text in (online, offline):
+                self.assertNotIn("build:", text)
+                self.assertIn("./ymreader-storage/data:/data", text)
+            with self.assertRaises(ValueError):
+                release.write_compose(folder, "v1.2.3\n    build: .")
+
     def test_branch_or_mismatching_tag_cannot_publish(self):
         for ref, kind in (("main", "branch"), ("v1.2.3", "tag")):
             with self.assertRaises(ValueError):

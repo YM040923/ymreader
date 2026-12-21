@@ -26,7 +26,15 @@ I mostly read comics. Some of my books come as one file per volume, others as on
 
 ## First installation
 
-**Start with the source on `main`.** You need Git, Docker and Compose V2. The initial build downloads base images and dependencies, not a prebuilt YMReader image.
+Choose one method from the [available releases](https://github.com/YM040923/ymreader/releases). If a package is not available, build from source below.
+
+| System | Installation | Port |
+| --- | --- | --- |
+| fnOS | Install the `ymreader-native` x86_64 or arm64 FPK from App Center. No Docker required. | `6683` |
+| Docker | Download `compose.yml` and run `docker compose up -d` in its directory. | `6682` |
+| Offline Docker | Download the `linux-amd64` or `linux-arm64` image archive and `compose.offline.yml`. See [offline installation](./docs/INSTALL.en.md). | `6682` |
+
+**Build from source** with Git, Docker and Compose V2:
 
 ```sh
 git clone --branch main https://github.com/YM040923/ymreader.git
@@ -34,8 +42,8 @@ cd ymreader
 docker compose up -d --build
 ```
 
-1. Open `http://localhost:6682` on the host, or replace `localhost` with its address. Create the administrator account on a trusted network before deciding whether to allow registration.
-2. Put comics you are entitled to use in `ymreader-storage/comics` and novels in `ymreader-storage/novels`. For an existing collection, mount a folder and select its **container path** in library management.
+1. Use the fnOS desktop shortcut or open `http://localhost:6682` for Docker. Create the administrator account on a trusted network before enabling external access.
+2. Put comics in `comics` and novels in `novels` under the `ymreader-native` share (fnOS) or `ymreader-storage` (Docker). For an existing collection, grant access or mount the folder before adding it in library management.
 3. Choose metadata sources in settings. Neither a 115 account nor an AI service is required for local reading.
 
 See [installation](./docs/INSTALL.en.md) for NAS, reverse-proxy subpaths and building a binary. [Container notes](./DOCKERHUB.md) and [fnOS packaging](./docs/FNOS-APP.md) are in Chinese. Templates, tags and client sources do not imply that binaries are available. Check [YMReader Releases](https://github.com/YM040923/ymreader/releases) for actual published artifacts.

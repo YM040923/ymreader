@@ -1,11 +1,11 @@
-# YMReader NAS 新安装：核对卷路径，YMREADER_VERSION 填已发布稳定版 X.Y.Z（不带 v）。
+# YMReader NAS 新安装：核对卷路径，默认使用 GHCR 的 latest；可用 YMREADER_VERSION 固定 X.Y.Z，或指定 YMREADER_IMAGE。
 # docker compose -f docker-compose.nas.yml up -d
 # 尚无正式镜像时，在完整源码根目录调整 docker-compose.yml 的挂载后执行 docker compose up -d --build
 # 已有实例保留原配置及挂载；不要迁移、共用或合并原版数据库、缓存及书库。
 name: ymreader
 services:
   ymreader:
-    image: "ghcr.io/ym040923/ymreader:v${YMREADER_VERSION:?Set published stable X.Y.Z or build from source with docker-compose.yml}"
+    image: "${YMREADER_IMAGE:-ghcr.io/ym040923/ymreader:${YMREADER_VERSION:+v}${YMREADER_VERSION:-latest}}"
     container_name: ymreader
     restart: unless-stopped
     ports:

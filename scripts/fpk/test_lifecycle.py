@@ -120,6 +120,23 @@ class PackageIdentityTests(unittest.TestCase):
         self.assertIn("NowenReader", description)
         self.assertIn("GPL-3.0", description)
 
+    def test_native_manifest_uses_fnpack_numeric_versions(self):
+        for version, expected in [("0.1.0-local", "0.1.0"), ("1.2.3", "1.2.3"), ("1.2.3-rc.2", "1.2.3-2002")]:
+            self.assertEqual(self.build.native_manifest_version(version), expected)
+        for invalid in ["1.2.3-rc", "1.2.3-beta.1000", "1.2", "bad\nappname=override"]:
+            with self.assertRaises(ValueError):
+                self.build.native_manifest_version(invalid)
+
+    def test_native_elf_rejects_cross_arch_and_non_linux_binaries(self):
+        from native.runtime import check_elf
+        for platform, machine in [("x86", 62), ("arm", 183)]:
+            elf = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+            check_elf(elf, platform, "server")
+            with self.assertRaises(ValueError):
+                check_elf(elf, "arm" if platform == "x86" else "x86", "server")
+            with self.assertRaises(ValueError):
+                check_elf(b"MZ", platform, "server")
+
     def test_image_requires_matching_stable_release_and_digest(self):
         self.assertNotIn("image", self.release)
         self.assertNotIn("version", self.release)

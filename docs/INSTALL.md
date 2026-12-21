@@ -2,7 +2,7 @@
 
 [English](./INSTALL.en.md) · 简体中文
 
-以下命令供**新安装**使用，在 [YMReader](https://github.com/YM040923/ymreader) 完整源码根目录执行。选择一种方式即可。默认容器名和 Compose 项目名为 `ymreader`，宿主机端口 `6682`，容器内端口 `3000`。
+**新安装**请先看 [YMReader Releases](https://github.com/YM040923/ymreader/releases)。选择一种方式即可。飞牛用户可选[原生 FPK](./FNOS-APP.md)，端口 `6683`，无需容器。Docker 方案默认容器和项目名为 `ymreader`，宿主机 `6682` 映射到容器 `3000`。
 
 **已有用户请保留原实例、端口、数据库文件名、配置和挂载。** 不要用新模板覆盖旧配置，不要迁移、合并或共用 NowenReader 的数据库、缓存和书库。升级前先备份应用数据和书籍，核对实际挂载。容器内 `/data/nowen-reader.db` 是兼容路径，不代表连接原版实例。
 
@@ -18,17 +18,13 @@ docker compose up -d --build
 
 该文件只从源码构建，按主机架构选择平台。构建仍需要基础镜像和依赖。更新源码后用同一命令重建。若下载依赖失败，可在构建时按需设置 `NPM_REGISTRY`、`GOPROXY` 或 `APK_FALLBACK` 构建参数；不要关闭校验。
 
-## 已发布的稳定镜像
+## 直接拉取或离线导入
 
-仅在 [YMReader 发布页](https://github.com/YM040923/ymreader/releases) 确认存在适合本机的正式镜像后使用。仓库为 `ghcr.io/ym040923/ymreader`，标签格式为 `vX.Y.Z`，不是具体版本承诺。把真实版本号（不带 `v`）写入 Compose 项目环境变量 `YMREADER_VERSION`。例如在 Bash 中：
+- **在线**：将发布页的 `compose.yml` 下载到一个新目录，在该目录执行 `docker compose up -d`。文件已固定到对应版本，无需 Git 或编译环境。
+- **离线**：下载同一版本的 `compose.offline.yml` 和一份镜像（Intel/AMD 64 位选 `linux-amd64`，ARM 64 位选 `linux-arm64`）。先用 `docker load -i 实际镜像文件名.tar.gz` 导入，再执行 `docker compose -f compose.offline.yml up -d`。该模板不联网拉取镜像。
+- **仓库模板**：`docker compose -f docker-compose.prod.yml up -d` 默认使用 GHCR 的 `latest`。可设 `YMREADER_VERSION` 固定版本（不带 `v`），也可将 `YMREADER_IMAGE` 设为发布页中的完整 Docker Hub 或 GHCR 镜像名，后者优先。
 
-```bash
-read -r -p '已发布版本号 X.Y.Z: ' YMREADER_VERSION
-export YMREADER_VERSION
-docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
-```
-
-生产、NAS 和飞牛模板都要求显式设置版本，缺失时停止。升级时先确认新版本和备份，更新变量，再对同一个文件执行 `pull` 和 `up -d`。
+升级前先备份，用原有目录和挂载，确认新版本再替换标签。
 
 ## NAS 与飞牛
 
@@ -39,7 +35,7 @@ docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compo
 | `docker-compose.nas.yml` | `/volume1/docker/ymreader` | `docker compose -f docker-compose.nas.yml up -d` |
 | `docker-compose.fnos.yml` | `/vol1/1000/docker/ymreader` | `docker compose -f docker-compose.fnos.yml up -d` |
 
-Docker 自动匹配设备架构。飞牛 Compose 与 [应用中心 FPK](./FNOS-APP.md) 是不同安装方式，默认容器名和端口相同，不能同时部署。NAS 模板默认限制内存为 512 MB，可按设备调整。
+在线拉取时 Docker 自动匹配设备架构。飞牛 Compose 和[原生 FPK](./FNOS-APP.md) 独立运行，书库与数据库不会自动迁移。NAS 模板默认限制内存为 512 MB，可按设备调整。
 
 ### 持久化与权限
 

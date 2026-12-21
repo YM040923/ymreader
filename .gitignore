@@ -11,6 +11,10 @@
 **/*.keystore
 **/*.jks
 *.fpk
+*.key
+*.crt
+*.pem
+scripts/fpk/native/__pycache__/
 *.apk
 *.aab
 

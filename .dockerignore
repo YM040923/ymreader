@@ -1,3 +1,7 @@
+dist/
+**/*.key
+**/*.crt
+**/*.fpk
 ymreader-storage/
 novels/
 .env

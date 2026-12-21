@@ -1,47 +1,31 @@
-# YMReader 飞牛应用包说明
+# 在飞牛安装 YMReader 原生版
 
-YMReader 是由 [YM040923](https://github.com/YM040923/ymreader) 独立维护的自托管漫画与小说阅读应用。支持书库扫描、封面与标签整理、单页与双页阅读、条漫模式、小说章节阅读、进度同步、OPDS 和多用户权限。在线元数据和可选 AI 服务需要联网，第三方服务可能收费。
+原生版直接在 fnOS 上运行，不需要安装 Docker，也不在首次启动时拉取镜像。书库阅读可在本地进行，115、在线刮削和 AI 等功能仍需访问对应服务。
 
-感谢原作者 cropflre 和 [Nowen Reader](https://github.com/cropflre/nowen-reader) 贡献者。沿用 [GPL-3.0](../LICENSE) 授权。本分支的构建、发布和支持由 YM040923 负责，请到 [YMReader Issues](https://github.com/YM040923/ymreader/issues) 反馈问题。
+## 选包和安装
 
-## 安装方式
+1. 在 [YMReader Releases](https://github.com/YM040923/ymreader/releases) 找到同一版本的原生 FPK 和校验文件。Intel 或 AMD 64 位设备选 `x86_64.fpk`，ARM 64 位设备选 `arm64.fpk`。未提供签名包时请用[容器或源码安装](./INSTALL.md)。标有 `unsigned` 的包只供本地调试，不是正式分发或上架包。
+2. 确认 `6683` 未占用，在「应用中心 → 手动安装」选择对应 FPK，确认存储位置和目录权限。启动后从桌面打开 **YMReader 原生版**，或访问 `http://飞牛IP:6683`。请先在可信网络创建管理员账号，再考虑外网访问。
+3. 将漫画放到 `ymreader-native/comics`，小说放到 `ymreader-native/novels`。使用已有目录时，先在飞牛给应用授权，再到「设置 → 书库管理」添加实际目录。不要用原版或容器的数据库目录作为书库。
 
-这里描述的是 Docker 型 FPK 模板，不代表已有正式包或通过应用中心审核。未发布稳定镜像或 FPK 时，请在完整源码根目录执行 `docker compose up -d --build`，详见[安装指南](./INSTALL.md)。普通 Compose 和 FPK 默认都使用 `ymreader` 容器和 `6682` 端口，请二选一。
+## 升级与备份
 
-**原版用户请保留原实例及配置，不要把本包作为原版升级包，不要迁移、合并或共用原版数据库、缓存和书库。** 升级已有 YMReader 实例时先核对身份、端口和挂载，备份应用数据及书籍。卸载前核实飞牛的数据清理选项。
+- 原生版的应用 ID 和运行身份为 `ymreader-native`。旧 Docker 型 FPK 使用 `ymreader`，普通 Docker 默认端口 `6682`。它们是独立实例，不会互相接管或自动迁移。
+- 数据库在应用数据 `TRIM_PKGVAR/data/ymreader.db`，配置、授权及缓存位于 `TRIM_PKGVAR/cache`。更换应用程序不会清空这两个目录。原件在共享目录，需另行备份。不要公开日志、备份或授权文件。
+- 升级前停止应用并备份完整数据。请使用同架构、同应用 ID 的升级流程，不要先卸载。卸载脚本不主动删除数据，仍须核对系统清理选项。详情见[升级与回退](./UPGRADING.md)。
 
-- FPK 安装依赖 Docker 和可联网拉取的匹配架构镜像。首次打开飞牛桌面入口或 `http://飞牛IP:6682`，按引导创建管理员账号。
-- 默认应用 ID、Docker 项目、容器和共享目录为 `ymreader`，应用用户与组为 `docker-ymreader`，桌面入口为 `ymreader.Application`。
-- 共享目录下的 `comics` 和 `novels` 分别用于漫画和小说。只挂载应用自己的书籍共享目录，其他书库不会自动接入。需要额外挂载时优先采用普通 Compose 并核对授权。
-- 数据库和缓存分开保存在应用自己的 `TRIM_PKGVAR/data` 和 `TRIM_PKGVAR/cache` 下。`install_init` 不提前创建目录；平台完成授权后，`install_callback` 以应用用户身份准备数据目录及 `cache/thumbnails`、`cache/pages`。同一应用升级沿用已有数据目录。
+## 维护者构建
 
-## 维护者打包
+发布工作流从同一版 Linux 镜像导出原生程序、7-Zip、PDF 渲染、WebP、FFmpeg 和对应动态库。容器仅用于构建，FPK 没有 Docker 项目、挂载或镜像拉取步骤。每个架构使用独立的 Linux runner 测试服务、启停、重复启动和数据保留。这不能代替飞牛真机的应用中心安装、打开桌面入口、目录授权、升级和卸载验收。
 
-使用 Python 3.10+ 和飞牛官方 `fnpack`。`scripts/fpk/release.json` 仅保存默认身份和图标前缀，不预置镜像、版本或摘要。应用中心简介来自 `scripts/fpk/app-description.html`。目前沿用上游 `docs/assets/nowen-reader-fnos-icon-{64,256}.png` 图标素材；使用自有素材时通过 `--icon-prefix` 指定 `docs/assets` 下不含 `-尺寸.png` 的文件名前缀。
-
-先确认自建镜像已发布至 `ghcr.io/ym040923/ymreader`，取得与稳定标签 `vX.Y.Z` 对应的注册表摘要和实际架构。不能使用本地镜像 ID、容器 ID 或 FPK 校验值替代。多架构包须使用覆盖目标架构的镜像索引摘要；只有确认同时覆盖 amd64、arm64 才能选 `all`。单架构分别选 `x86` 或 `arm`。
-
-在 Bash 中逐项提供真实值（`fnpack` 已在 PATH 中，或另传 `--fnpack` 绝对路径）：
+本地测试需要 Python 3.12、[官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/index.md) 和从干净的同版 YMReader 镜像通过 `docker export` 得到的 `rootfs.tar`，不是 `docker save` 文件。不要从生产容器导出。下例以 x86_64 为例，ARM64 改为 `--platform arm` 并选用对应归档：
 
 ```bash
-read -r -p '已发布稳定版 X.Y.Z（不带 v）: ' YMREADER_VERSION
-read -r -p '注册表摘要（含 sha256: 前缀）: ' YMREADER_DIGEST
-read -r -p '已核实的目标平台 x86/arm/all: ' FPK_PLATFORM
-python3 scripts/fpk/build-fpk.py --version "$YMREADER_VERSION" --platform "$FPK_PLATFORM" --image "ghcr.io/ym040923/ymreader:v${YMREADER_VERSION}@${YMREADER_DIGEST}"
-```
-
-`--image` 必填，仓库必须匹配，标签必须与 `--version` 一致，摘要必须是 `sha256:` 加 64 位小写十六进制。脚本在调用 fnpack 前拒绝缺失和格式错误的参数；离线检查不能证明镜像存在、摘要归属或平台支持，须由发布者核实。
-
-`--appname` 会同时影响共享目录、应用身份、容器、FPK 数据库文件名和桌面入口，不能用于覆盖原版。`--display-name` 仅改展示名，`--port` 改宿主机端口。包内仍监听 `3000`。
-
-脚本校验归档内的身份、镜像、入口、权限和图标，输出 `dist/fpk/ymreader-<版本>.fpk`、`SHA256SUMS` 和 `package-info.json`。本地包不等于签名上架包。
-
-## 本地回归测试
-
-```bash
+python3 -m pip install --require-hashes -r scripts/fpk/native/requirements.txt
+python3 scripts/fpk/build-fpk.py --rootfs rootfs.tar --platform x86 --version 0.1.0 --nosign
 python3 -B scripts/fpk/test_lifecycle.py -v
 ```
 
-身份、模板和摘要校验可离线测试。安装时序、目录权限和升级数据保留用例需 Linux 与 Bash。模板测试不能替代真机安装、启动、升级和卸载验收。
+本地调试产物在 `dist/fpk/`。Windows 上的调试构建仅修正未签名包的 Linux 执行权限。正式打包使用 Linux 和飞牛开发者证书，见[发布指南](./RELEASING.md)。旧 `--image` 参数仅供维护旧 Docker 模板，需要匹配版本的 GHCR 标签与完整摘要，不适用于原生版。
 
-飞牛参考资料：[Docker 应用案例](https://developer.fnnas.com/docs/examples/docker/)、[Manifest](https://developer.fnnas.com/docs/core-concepts/manifest/)、[应用资源](https://developer.fnnas.com/docs/core-concepts/resource/)。
+[YMReader](https://github.com/YM040923/ymreader) 由 YM040923 独立维护，感谢 cropflre 和 [Nowen Reader](https://github.com/cropflre/nowen-reader) 贡献者。沿用 [GPL-3.0](../LICENSE)，问题请反馈到 [YMReader Issues](https://github.com/YM040923/ymreader/issues)。飞牛参考：[原生应用案例](https://developer.fnnas.com/docs/examples/native/index.md) · [应用签名](https://developer.fnnas.com/docs/quick-started/app-signing/index.md)。

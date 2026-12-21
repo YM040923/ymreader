@@ -11,6 +11,9 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'scripts/*.py'
+      - 'scripts/fpk/**'
+      - 'scripts/package-server.sh'
+      - 'docker-compose*.yml'
       - 'Dockerfile'
       - '.dockerignore'
       - '.github/workflows/server-ci.yml'
@@ -29,7 +32,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/test-release-tools.py
+      - run: python3 -B scripts/test-release-tools.py
+      - run: python3 -B scripts/fpk/test_lifecycle.py
+      - run: |
+          for script in scripts/fpk/native/main scripts/fpk/native/fetch-fnpack.sh scripts/package-server.sh; do
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/fpk/native/runtime.py scripts/fpk/native/smoke.py
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

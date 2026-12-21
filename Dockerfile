@@ -33,7 +33,7 @@ RUN BUILD_TIME=${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)} && \
       -X main.GitCommit=${GIT_COMMIT}" \
     -o nowen-reader ./cmd/server
 
-FROM alpine:3.20
+FROM alpine:3.23
 LABEL org.opencontainers.image.title="YMReader" \
       org.opencontainers.image.authors="YM040923" \
       org.opencontainers.image.source="https://github.com/YM040923/ymreader" \
@@ -44,14 +44,17 @@ LABEL org.opencontainers.image.title="YMReader" \
 # mirror if the index or a package download fails; never persist the fallback.
 ARG APK_FALLBACK=https://mirrors.aliyun.com/alpine
 RUN set -eu; \
-    set -- p7zip mupdf-tools poppler-utils libwebp-tools ffmpeg tini su-exec ca-certificates tzdata; \
+    set -- 7zip mupdf-tools poppler-utils libwebp-tools ffmpeg tini su-exec ca-certificates tzdata; \
     if ! apk add --no-cache "$@"; then \
         sed "s|https://dl-cdn.alpinelinux.org/alpine|${APK_FALLBACK}|g" /etc/apk/repositories > /tmp/apk-repositories; \
         apk --repositories-file /tmp/apk-repositories add --no-cache "$@"; \
         rm /tmp/apk-repositories; \
     fi
 
-RUN addgroup -g 1001 -S appgroup && adduser -u 1001 -S appuser -G appgroup
+RUN addgroup -g 1001 -S appgroup && adduser -u 1001 -S appuser -G appgroup && \
+    mkdir -p /usr/share/doc/ymreader && \
+    apk info -v | sort > /usr/share/doc/ymreader/packages.txt && \
+    for tool in 7z mutool pdftoppm pdfinfo cwebp ffmpeg flock; do command -v "$tool" || exit 1; done
 WORKDIR /app
 COPY --from=builder /build/nowen-reader .
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/ymreader/

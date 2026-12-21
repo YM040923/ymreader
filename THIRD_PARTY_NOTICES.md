@@ -31,7 +31,7 @@
 | Mozilla PDF.js · Copyright 2024 Mozilla Foundation | [pdfjs-dist](./licenses/web/pdfjs-dist-LICENSE.txt)，Apache License 2.0 |
 | Tailwind CSS | [Tailwind Labs](./licenses/web/tailwindcss-LICENSE.txt)，MIT |
 
-镜像还包含基础系统和外部程序，如 7-Zip、Poppler、MuPDF、WebP 工具和 FFmpeg。它们不是本项目重新授权的代码。发布镜像时须核对实际包版本、构建选项、对应许可证和源码提供要求；以上清单不能代替对最终产物的核对。
+2026-12-21 增加原生飞牛打包与离线镜像。镜像还包含基础系统和外部程序，如 7-Zip、Poppler、MuPDF、WebP 工具和 FFmpeg。原生 FPK 使用同一镜像里的工具、musl 和所需动态库，不运行容器。包内 `licenses` 与 `packages.txt` 分别保留项目许可和构建环境的软件包版本；Alpine 对应构建配方见 [aports](https://gitlab.alpinelinux.org/alpine/aports)。它们不是本项目重新授权的代码。发布镜像时须核对实际包版本、构建选项、对应许可证和源码提供要求；以上清单不能代替对最终产物的核对。
 
 ## 服务、内容与分发边界
 
