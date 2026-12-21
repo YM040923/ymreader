@@ -12,15 +12,13 @@ I mostly read comics. Some of my books come as one file per volume, others as on
 
 [YMReader](https://github.com/YM040923/ymreader) is an **unofficial fork maintained independently by YM040923**. Development and support are separate from upstream. See [project history](./docs/PROJECT_HISTORY.md) for the decisions and commits behind this fork.
 
-## What changes for comic readers?
+## Comic reader highlights
 
-| Task | How YMReader handles it |
-| --- | --- |
-| Find the right cover and metadata | Bilibili Manga and Tencent Comic join AniList, Bangumi, MangaDex, MangaUpdates and Kitsu. Choose sources and priority per library, compare translated titles and covers, and decide which fields to replace. |
-| Read local and cloud collections | Mount local folders or authorize a 115 account and select an existing subfolder. The cloud library is read-only. Syncing the directory and filling missing covers are separate actions. Some archives require a full read, depending on the format and provider response. |
-| Organize a series | Switch between a dimensional shelf, flat cover grid and list. Browse volumes, chapters and extras. If the automatic grouping is wrong, preview a different rule for that folder before applying it. |
-| Switch screens | The web reader supports single pages, spreads, vertical scrolling and horizontal strips. Choose a reading direction, continue across chapters and use page transitions. Realistic page turns are experimental and limited to larger screens with image comics. |
-| Connect another app | Series browsing and continuous reading extend the upstream OPDS catalog. Komga and original-client compatibility let more readers use the same library. |
+- **Direct 115 access:** Scan to authorize, then select a cloud folder for a read-only library.
+- **Comic metadata:** Supports Bilibili Comics and Tencent Comics.
+- **Dynamic UI effects**
+- **Multiple reading modes:** Continuous reading and horizontal infinite scrolling.
+- **Multiple protocols:** Compatible with Komga and OPDS.
 
 ## First installation
 
