@@ -24,6 +24,14 @@
 
 ### 多种协议：兼容 Komga 和 OPDS
 
+## 界面实拍
+
+| 首页 · 层叠书架 | 书库 · 封面悬停 |
+| :---: | :---: |
+| ![首页层叠书架](docs/screenshots/ymreader-shelf.jpg) | ![立体书库与封面悬停效果](docs/screenshots/ymreader-library.jpg) |
+
+![作品详情 · 悬浮书封](docs/screenshots/ymreader-detail.jpg)
+
 ## 第一次安装
 
 先打开 [下载与安装包](https://github.com/YM040923/ymreader/releases)，按设备选一种方式。没有对应附件时，可用下方源码构建。

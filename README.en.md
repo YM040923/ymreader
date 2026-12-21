@@ -24,6 +24,14 @@ I mostly read comics. Some of my books come as one file per volume, others as on
 
 ### Multiple protocols: Komga and OPDS compatibility
 
+## Screenshots
+
+| Home · Stacked covers | Library · Cover on hover |
+| :---: | :---: |
+| ![Stacked bookshelf on the home page](docs/screenshots/ymreader-shelf.jpg) | ![Library with a cover raised on hover](docs/screenshots/ymreader-library.jpg) |
+
+![Floating book cover on the title page](docs/screenshots/ymreader-detail.jpg)
+
 ## First installation
 
 Choose one method from the [available releases](https://github.com/YM040923/ymreader/releases). If a package is not available, build from source below.
